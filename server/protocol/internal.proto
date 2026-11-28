@@ -220,7 +220,7 @@ message LeaderEpochOffsetRequest {
 
 message LeaderEpochOffsetResponse {
     int64 endOffset = 1;
-    bool  notLeader = 2; // Responder is not the partition leader for currentLeaderEpoch; endOffset is unset
+    reserved 2; // Was notLeader during development; never released
 }
 
 message PropagatedRequest {

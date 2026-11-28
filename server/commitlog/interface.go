@@ -2,6 +2,11 @@ package commitlog
 
 // CommitLog is the durable write-ahead log interface used to back each stream.
 type CommitLog interface {
+	// CheckpointHW writes the current high watermark to disk now, rather than
+	// waiting for the periodic checkpoint. It returns ErrCommitLogClosed if the
+	// log is closed.
+	CheckpointHW() error
+
 	// Delete closes the log and removes all data associated with it from the
 	// filesystem.
 	Delete() error

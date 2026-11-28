@@ -26,9 +26,19 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   still reported after `clustering.replica.max.leader.timeout`.
 - **Old leaders could answer for the new leader**: a server that had lost
   leadership but not yet applied the change still answered leader epoch offset
-  requests with its own log end, which could include uncommitted messages. Only
-  the leader for the requester's leader epoch answers now; others reply "not
-  leader". Replicas on earlier versions get the previous behavior.
+  requests with its own log end, which could include uncommitted messages.
+  Requests now carry the requester's leader epoch, and only a server leading in
+  that epoch (or a later one) answers; anyone else stays silent, so a stale
+  server can't beat the real leader's answer either. Requests from replicas on
+  earlier versions are answered if leading, as before.
+- **A follower term that never reconciled with its leader ends by truncating
+  to the high watermark.** A follower that never reached its leader (and so
+  never truncated) could otherwise carry an uncommitted tail that diverges from
+  what that leader wrote into whatever comes next: leading, following a later
+  leader, or a restart. The partition truncates to its high watermark when such
+  a term ends, and a marker file in the partition directory makes a restart do
+  the same if the server stopped before that. This matches the previous
+  behavior for that case.
 - **Leader changes no longer block metadata updates**: follower truncation used
   to run inside the Raft FSM, blocking all metadata changes on the server while
   it waited for the new leader. It now runs in the follower's own goroutine.
@@ -37,9 +47,15 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   delaying commits for `AckPolicy_ALL` publishes. It now retries with a short
   backoff (50 ms up to 1 s).
 - **Stopping a follower now waits for its replication loop**, so it never
-  overlaps the next leader or follower term, and partitions stop leading or
-  following before their log is closed or deleted. A follower appending to a
-  closed log during shutdown or stream deletion could panic.
+  overlaps the next leader or follower term. Closing or deleting a partition
+  stops it and, if that succeeded, waits for all of its leader and follower
+  goroutines (including a term being stopped concurrently by a leader change)
+  before closing or deleting the log. A follower appending to a closed log during shutdown or
+  stream deletion could panic.
+- **Leader failover needed a fresh quorum only once**: after a partition or
+  consumer group failover, the witnesses that triggered it were kept, so a
+  single report about the next leader triggered another failover without a
+  quorum. Witnesses now reset after each failover.
 - **Partition leader step-down didn't wait for its goroutines**: the helpers
   that register partition goroutines took their `sync.WaitGroup` by value
   (since 2022), so a partition stepping down as leader returned without waiting
