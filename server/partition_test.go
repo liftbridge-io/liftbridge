@@ -2,6 +2,11 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	"github.com/liftbridge-io/liftbridge/server/commitlog"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 
@@ -744,4 +750,368 @@ func TestPartitionBecomeLeaderNotInISR(t *testing.T) {
 	// Verify leader was added to ISR.
 	require.Contains(t, p.GetISR(), "a")
 	require.Contains(t, p.GetISR(), "b")
+}
+
+// Ensure startGoroutineWG and startGoroutineWithArgsWG register the goroutine
+// on the WaitGroup the caller passes in, so that Wait on it blocks until the
+// goroutine exits. These helpers previously took the WaitGroup by value, so
+// Add/Done applied to a copy and the caller's Wait returned immediately.
+func TestStartGoroutineWGTracksCallerWaitGroup(t *testing.T) {
+	server := createServer()
+
+	assertWaitBlocksUntilRelease := func(start func(wg *sync.WaitGroup, release chan struct{})) {
+		var (
+			wg      sync.WaitGroup
+			release = make(chan struct{})
+			waited  = make(chan struct{})
+		)
+		start(&wg, release)
+		go func() {
+			wg.Wait()
+			close(waited)
+		}()
+
+		select {
+		case <-waited:
+			t.Fatal("WaitGroup.Wait returned before the goroutine exited")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case <-waited:
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitGroup.Wait did not return after the goroutine exited")
+		}
+	}
+
+	assertWaitBlocksUntilRelease(func(wg *sync.WaitGroup, release chan struct{}) {
+		server.startGoroutineWG(func() { <-release }, wg)
+	})
+	assertWaitBlocksUntilRelease(func(wg *sync.WaitGroup, release chan struct{}) {
+		server.startGoroutineWithArgsWG(func(args ...interface{}) {
+			<-args[0].(chan struct{})
+		}, wg, release)
+	})
+}
+
+// startLeaderWithBlockedLoop makes the partition leader and registers an extra
+// goroutine on the partition's leader WaitGroup that blocks until release is
+// called. It simulates a leader loop that is slow to observe the stop signal.
+// release is idempotent; callers must defer it after deferring server.Stop so
+// it runs first, otherwise a failing test hangs in Stop instead of failing.
+func startLeaderWithBlockedLoop(t *testing.T, server *Server) (*partition, func()) {
+	p, err := server.newPartition(&proto.Partition{
+		Subject:  "foo",
+		Stream:   "foo",
+		Replicas: []string{"a", "b"},
+		Leader:   "a",
+		Isr:      []string{"a", "b"},
+	}, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.SetLeader("a", 1))
+	require.True(t, p.IsLeader())
+
+	var (
+		blocked = make(chan struct{})
+		once    sync.Once
+	)
+	server.startGoroutineWG(func() { <-blocked }, &p.shutdown)
+	return p, func() { once.Do(func() { close(blocked) }) }
+}
+
+// waitForStepDown waits until stopLeading has relinquished leadership and
+// released the partition mutex to wait on the leader goroutines.
+func waitForStepDown(t *testing.T, p *partition) {
+	deadline := time.Now().Add(5 * time.Second)
+	for p.IsLeader() {
+		if time.Now().After(deadline) {
+			stackFatalf(t, "stopLeading did not relinquish leadership")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// partitionSegmentBytes returns the total size of the partition's log segment
+// files on disk.
+func partitionSegmentBytes(t *testing.T, server *Server, stream string, id int32) int64 {
+	dir := filepath.Join(server.config.DataDir, "streams", stream, strconv.Itoa(int(id)))
+	files, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	var total int64
+	for _, f := range files {
+		info, err := os.Stat(f)
+		require.NoError(t, err)
+		total += info.Size()
+	}
+	return total
+}
+
+// Ensure stopLeading waits for the leader goroutines to exit before returning.
+func TestPartitionStopLeadingWaitsForLeaderGoroutines(t *testing.T) {
+	defer cleanupStorage(t)
+
+	server := createServer()
+	require.NoError(t, server.Start())
+	defer server.Stop()
+
+	p, release := startLeaderWithBlockedLoop(t, server)
+	defer release()
+	defer p.Close()
+
+	stopped := make(chan error, 1)
+	go func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		stopped <- p.stopLeading()
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("stopLeading returned before leader goroutines exited")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopLeading did not return after leader goroutines exited")
+	}
+	require.False(t, p.IsLeader())
+}
+
+// Ensure a Close that arrives while a leader change is stepping the partition
+// down (Close waits on nothing; the step-down is waiting for leader goroutines)
+// succeeds, and the step-down then does not start a follower term on the closed
+// partition. Truncating the closed log would replace its segment with an empty
+// one. Server shutdown closes partitions while the Raft FSM may be applying a
+// leader change.
+func TestPartitionCloseDuringStepDownToFollower(t *testing.T) {
+	defer cleanupStorage(t)
+
+	server := createServer()
+	require.NoError(t, server.Start())
+	defer server.Stop()
+
+	p, release := startLeaderWithBlockedLoop(t, server)
+	defer release()
+
+	// Write messages, only some of them committed, so that a follower term
+	// would truncate the log down to the HW.
+	for i := 0; i < 10; i++ {
+		_, err := p.log.Append([]*commitlog.Message{{
+			Value:       []byte(strconv.Itoa(i)),
+			Timestamp:   time.Now().UnixNano(),
+			LeaderEpoch: 1,
+		}})
+		require.NoError(t, err)
+	}
+	p.log.SetHighWatermark(4)
+	sizeBefore := partitionSegmentBytes(t, server, "foo", 0)
+	require.NotZero(t, sizeBefore)
+
+	// Leader change to "b": this server becomes follower. The step-down waits
+	// on the blocked leader goroutine with the partition mutex released.
+	stepped := make(chan error, 1)
+	go func() { stepped <- p.SetLeader("b", 2) }()
+	waitForStepDown(t, p)
+
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked while the step-down was waiting")
+	}
+
+	release()
+	select {
+	case err := <-stepped:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("step-down did not return after leader goroutines exited")
+	}
+
+	p.mu.Lock()
+	following, leading := p.isFollowing, p.isLeading
+	if following {
+		// Stop the leaked follower loop so server.Stop doesn't hang.
+		p.stopFollowing()
+	}
+	p.mu.Unlock()
+	require.False(t, following, "closed partition started a follower term")
+	require.False(t, leading)
+	require.Equal(t, sizeBefore, partitionSegmentBytes(t, server, "foo", 0),
+		"closed partition's log segment was modified")
+}
+
+// Ensure a leader change applied while Close is waiting for leader goroutines
+// doesn't start a new term on the partition being closed.
+func TestPartitionLeaderChangeDuringClose(t *testing.T) {
+	defer cleanupStorage(t)
+
+	server := createServer()
+	require.NoError(t, server.Start())
+	defer server.Stop()
+
+	p, release := startLeaderWithBlockedLoop(t, server)
+	defer release()
+
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	waitForStepDown(t, p)
+
+	// Becoming leader again must not start a new leader term.
+	require.NoError(t, p.SetLeader("a", 2))
+	p.mu.Lock()
+	leading := p.isLeading
+	if leading {
+		// Stop the leaked leader term's goroutines so server.Stop doesn't hang.
+		p.isLeading = false
+		close(p.stopLeader)
+	}
+	p.mu.Unlock()
+	require.False(t, leading, "closing partition started a leader term")
+
+	// Becoming follower must not start a follower term either.
+	require.NoError(t, p.SetLeader("b", 3))
+	p.mu.Lock()
+	following := p.isFollowing
+	if following {
+		// Stop the leaked follower loop so server.Stop doesn't hang.
+		p.stopFollowing()
+	}
+	p.mu.Unlock()
+	require.False(t, following, "closing partition started a follower term")
+
+	release()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after leader goroutines exited")
+	}
+}
+
+// Ensure startGoroutineWG doesn't register a goroutine it doesn't start once
+// the server is shutting down. Registering it would leave an Add without a
+// Done, and Wait would hang forever (the server-stop deadlock fixed in 2022).
+func TestStartGoroutineWGSkipsAfterShutdown(t *testing.T) {
+	server := createServer()
+	close(server.shutdownCh)
+
+	var wg sync.WaitGroup
+	ran := make(chan struct{}, 2)
+	server.startGoroutineWG(func() { ran <- struct{}{} }, &wg)
+	server.startGoroutineWithArgsWG(func(...interface{}) { ran <- struct{}{} }, &wg)
+
+	waited := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitGroup.Wait hung for goroutines that were never started")
+	}
+	require.Len(t, ran, 0)
+}
+
+// Ensure that when becomeLeader fails after starting the leader goroutines,
+// it stops them instead of leaving them registered on p.shutdown with no way
+// to stop them (the next stopLeading would wait on them forever).
+func TestPartitionBecomeLeaderFailureStopsGoroutines(t *testing.T) {
+	defer cleanupStorage(t)
+
+	server := createServer()
+	require.NoError(t, server.Start())
+	defer server.Stop()
+
+	p, err := server.newPartition(&proto.Partition{
+		Subject:  "foo",
+		Stream:   "foo",
+		Replicas: []string{"a", "b"},
+		Leader:   "a",
+		Isr:      []string{"a", "b"},
+	}, false, nil)
+	require.NoError(t, err)
+	defer p.Close()
+
+	// Wait for metadata leadership first: it subscribes on the server's NATS
+	// connections, and failing that makes the server panic on step-down.
+	getMetadataLeader(t, 10*time.Second, server)
+
+	// Make the replication subscription in becomeLeader fail, after the
+	// partition subject subscription has already succeeded.
+	server.ncRepl.Close()
+	require.Error(t, p.SetLeader("a", 1))
+	require.False(t, p.IsLeader())
+
+	// The partition subject subscription made before the failure must be gone.
+	require.NotNil(t, p.sub)
+	require.False(t, p.sub.IsValid(), "partition subject subscription leaked")
+
+	waited := make(chan struct{})
+	go func() {
+		p.shutdown.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		// Stop the leaked goroutines so server.Stop doesn't hang.
+		close(p.stopLeader)
+		t.Fatal("leader goroutines kept running after becomeLeader failed")
+	}
+}
+
+// Ensure repeatedly flipping a partition between leader and follower neither
+// deadlocks nor races now that stopLeading actually waits for leader
+// goroutines. Auto-pause is enabled (with a time long enough that it never
+// fires) so its goroutine is started on every leader term too.
+func TestPartitionLeaderFollowerFlipFlop(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 0)
+	config.Streams.AutoPauseTime = time.Hour
+	server := New(config)
+	require.NoError(t, server.Start())
+	defer server.Stop()
+
+	p, err := server.newPartition(&proto.Partition{
+		Subject:  "foo",
+		Stream:   "foo",
+		Replicas: []string{"a", "b"},
+		Leader:   "a",
+		Isr:      []string{"a", "b"},
+	}, false, nil)
+	require.NoError(t, err)
+	defer p.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		for epoch := uint64(1); epoch <= 40; epoch++ {
+			leader := "a"
+			if epoch%2 == 0 {
+				leader = "b"
+			}
+			if err := p.SetLeader(leader, epoch); err != nil {
+				done <- fmt.Errorf("epoch %d: %w", epoch, err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(60 * time.Second):
+		t.Fatal("leader/follower transitions deadlocked")
+	}
 }

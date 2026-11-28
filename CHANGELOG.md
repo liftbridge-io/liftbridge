@@ -11,6 +11,32 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 
 ---
 
+## Unreleased
+
+### Bug Fixes
+- **Partition leader step-down didn't wait for its goroutines**: the helpers
+  that register partition goroutines took their `sync.WaitGroup` by value
+  (since 2022), so a partition stepping down as leader returned without waiting
+  for its message processing loop, commit loop and replicators to exit. Stepping
+  down now waits for them.
+- **Log segment could be wiped on shutdown during a leader change**: if server
+  shutdown closed a partition while the Raft FSM was stepping it down, the
+  step-down could continue on the closed partition and truncate its closed log,
+  replacing the segment on disk with an empty one. A closing partition no longer
+  starts a new leader or follower term, and truncating a closed commit log now
+  returns `ErrCommitLogClosed`.
+- **Failed leader transition leaked goroutines**: if becoming leader failed after
+  the leader goroutines started (e.g. a NATS subscription error), they kept
+  running with no way to stop them. They are now stopped and any subscriptions
+  already made are removed.
+- **Duplicate replication and auto-pause loops**: becoming follower (and the
+  auto-pause timer on becoming leader) started goroutines that read the leader,
+  epoch and stop channel after the partition lock was released. Under rapid
+  leader changes a late goroutine could pick up the next term's values, leaving
+  two loops running for that term.
+
+---
+
 ## v26.01.1 (2026-01-21)
 
 ### Breaking Changes
