@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Workiva/go-datastructures/queue"
@@ -24,6 +25,23 @@ import (
 // recvChannelSize specifies the size of the channel that feeds the leader
 // message processing loop.
 const recvChannelSize = 64 * 1024
+
+const (
+	// replicaRetryMinBackoff and replicaRetryMaxBackoff bound the backoff a
+	// follower uses when a request to the partition leader fails.
+	replicaRetryMinBackoff = 50 * time.Millisecond
+	replicaRetryMaxBackoff = time.Second
+)
+
+var (
+	// errNotLeader is returned when the server asked for a leader epoch offset
+	// is not the partition leader for the requester's leader epoch.
+	errNotLeader = errors.New("not the partition leader for this leader epoch")
+
+	// errMalformedLeaderOffsetResponse is returned when a leader epoch offset
+	// response can't be decoded.
+	errMalformedLeaderOffsetResponse = errors.New("malformed leader epoch offset response")
+)
 
 // timestamp returns the current time in Unix nanoseconds. This function exists
 // for mocking purposes.
@@ -130,6 +148,7 @@ type partition struct {
 	isLeading                     bool
 	isFollowing                   bool
 	isClosed                      bool
+	followerShutdown              sync.WaitGroup // Tracks the follower replication loop so stopFollowing can wait for it
 	closing                       bool // Set when close() begins; any path that starts a leader/follower term must check it after stopLeadingOrFollowing (which may release mu)
 	replicas                      map[string]struct{}
 	isr                           map[string]*replica
@@ -286,12 +305,19 @@ func (p *partition) close() error {
 	// we are about to close, or have just closed).
 	p.closing = true
 
+	// Stop leading or following before closing the log, so the leader and
+	// follower goroutines (which stopLeadingOrFollowing waits for) never write
+	// to a closed log. A follower appending replicated data to a closed log
+	// panics. Close the log even if stopping failed (e.g. a NATS unsubscribe
+	// error during shutdown): an open log keeps its background checkpointing
+	// running after the partition is gone.
+	stopErr := p.stopLeadingOrFollowing()
+
 	if err := p.log.Close(); err != nil {
 		return err
 	}
-
-	if err := p.stopLeadingOrFollowing(); err != nil {
-		return err
+	if stopErr != nil {
+		return stopErr
 	}
 
 	p.isClosed = true
@@ -359,11 +385,16 @@ func (p *partition) Delete() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// As in close: no new term may start, and stop leading or following before
+	// deleting the log so the partition goroutines never write to it once it's
+	// closed. Delete the log even if stopping failed.
+	p.closing = true
+	stopErr := p.stopLeadingOrFollowing()
+
 	if err := p.log.Delete(); err != nil {
 		return err
 	}
-
-	return p.stopLeadingOrFollowing()
+	return stopErr
 }
 
 // Subscribe sets up a subscription on the partition and begins sending
@@ -871,8 +902,14 @@ func (p *partition) becomeLeader(epoch uint64) error {
 
 	// Subscribe to the NATS subject and begin sequencing messages.
 	// TODO: This should be drained on shutdown.
+	// The send is bounded by stop: once the processing loop has exited nobody
+	// receives, and a blocked send would block NATS dispatch forever.
+	leaderStop := p.stopLeader
 	sub, err := p.srv.nc.QueueSubscribe(p.getSubject(), p.Group, func(m *nats.Msg) {
-		recvChan <- m
+		select {
+		case recvChan <- m:
+		case <-leaderStop:
+		}
 	})
 	if err != nil {
 		return abort(errors.Wrap(err, "failed to subscribe to NATS"))
@@ -985,12 +1022,11 @@ func (p *partition) becomeFollower() error {
 		return nil
 	}
 
-	// Truncate potentially uncommitted messages from the log.
-	if err := p.truncateUncommitted(); err != nil {
-		return errors.Wrap(err, "failed to truncate log")
-	}
-
-	// Start fetching messages from the leader's log starting at the HW.
+	// Start the follower loop. It first truncates potentially uncommitted
+	// messages from the log, then fetches from the leader. Truncation happens
+	// there rather than here because it has to ask the leader, which may not
+	// be ready yet, and this runs on the Raft FSM goroutine: waiting here would
+	// stall all metadata changes on this server.
 	p.stopFollower = make(chan struct{})
 	// Capture the leader, epoch and stop channel while holding the partition
 	// mutex. Reading them inside the goroutine races with later leader
@@ -1003,9 +1039,9 @@ func (p *partition) becomeFollower() error {
 		stop   = p.stopFollower
 	)
 	p.srv.logger.Debugf("Replicating partition %s from leader %s", p, leader)
-	p.srv.startGoroutine(func() {
+	p.srv.startGoroutineWG(func() {
 		p.replicationRequestLoop(leader, epoch, stop)
-	})
+	}, &p.followerShutdown)
 
 	p.isFollowing = true
 	p.isLeading = false
@@ -1016,10 +1052,22 @@ func (p *partition) becomeFollower() error {
 // stopFollowing causes the partition to step down as a follower by stopping
 // replication requests and the leader failure detector.
 func (p *partition) stopFollowing() error {
-	// Stop replication request and leader failure detector loop.
-	// TODO: Do graceful shutdown similar to stopLeading().
+	// Stop the replication request loop and mark the partition as no longer
+	// following before releasing the mutex, so a concurrent caller (e.g. Close
+	// from server shutdown) sees it already stopped.
 	close(p.stopFollower)
 	p.isFollowing = false
+
+	// Wait for the loop to exit, so a new term never runs concurrently with an
+	// in-progress truncation or append from this one. Release the mutex while
+	// waiting since the loop acquires it. The loop's blocking calls are bounded
+	// by the stop channel (requests use a context cancelled on stop), and it
+	// reports the leader asynchronously, because this may run on the Raft FSM
+	// goroutine with the metadata mutex held (e.g. DeleteStream). Callers that
+	// resume after this returns must re-check p.closing (see close).
+	p.mu.Unlock()
+	p.followerShutdown.Wait()
+	p.mu.Lock()
 	return nil
 }
 
@@ -1030,15 +1078,37 @@ func (p *partition) stopFollowing() error {
 // start offset of the first leader epoch larger than the requested leader
 // epoch or the log end offset if the leader's current epoch is equal to the
 // one requested.
+//
+// Only the current leader answers. A server that is no longer leading (e.g. an
+// old leader that hasn't applied the leader change yet, while still subscribed)
+// replies NotLeader so the follower retries, instead of handing the follower
+// its own log end, which may include uncommitted entries.
 func (p *partition) handleLeaderOffsetRequest(msg *nats.Msg) {
 	req, err := proto.UnmarshalLeaderEpochOffsetRequest(msg.Data)
 	if err != nil {
 		p.srv.logger.Errorf("Invalid leader epoch offset request for partition %s: %v", p, err)
 		return
 	}
-	resp, err := proto.MarshalLeaderEpochOffsetResponse(&proto.LeaderEpochOffsetResponse{
-		EndOffset: p.log.LastOffsetForLeaderEpoch(req.LeaderEpoch),
-	})
+	p.mu.RLock()
+	leading, leaderEpoch := p.isLeading, p.LeaderEpoch
+	p.mu.RUnlock()
+
+	response := &proto.LeaderEpochOffsetResponse{}
+	switch {
+	case req.CurrentLeaderEpoch == 0:
+		// Older replicas don't send their leader epoch, and would read a
+		// NotLeader response as end offset 0 and truncate their whole log. Keep
+		// the previous behavior for them: answer if leading, else stay silent.
+		if !leading {
+			return
+		}
+		response.EndOffset = p.log.LastOffsetForLeaderEpoch(req.LeaderEpoch)
+	case !leading || req.CurrentLeaderEpoch != leaderEpoch:
+		response.NotLeader = true
+	default:
+		response.EndOffset = p.log.LastOffsetForLeaderEpoch(req.LeaderEpoch)
+	}
+	resp, err := proto.MarshalLeaderEpochOffsetResponse(response)
 	if err != nil {
 		panic(err)
 	}
@@ -1571,7 +1641,31 @@ func (p *partition) sendTooLargeNack(msg *commitlog.Message) {
 // requests to the partition leader, handles replicating messages, and checks
 // the health of the leader.
 func (p *partition) replicationRequestLoop(leader string, epoch uint64, stop <-chan struct{}) {
-	leaderLastSeen := time.Now()
+	// Requests use a context cancelled when stop closes, so stopFollowing
+	// (which waits for this loop) doesn't wait out request timeouts.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.srv.startGoroutine(func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	})
+
+	var (
+		leaderLastSeen = time.Now()
+		reporting      int32
+	)
+
+	// Truncate potentially uncommitted messages before fetching anything.
+	// Fetching from a log that may have diverged from the leader would extend
+	// the divergence.
+	if !p.truncateUncommitted(ctx, leader, epoch, stop, &leaderLastSeen, &reporting) {
+		return
+	}
+
+	backoff := replicaRetryMinBackoff
 	for {
 		select {
 		case <-stop:
@@ -1579,11 +1673,8 @@ func (p *partition) replicationRequestLoop(leader string, epoch uint64, stop <-c
 		default:
 		}
 
-		replicated, err := p.sendReplicationRequest(epoch)
+		replicated, err := p.sendReplicationRequest(ctx, epoch)
 		if err != nil {
-			p.srv.logger.Errorf(
-				"Error sending replication request for partition %s: %v", p, err)
-
 			// Check if the loop has since been stopped. This is possible, for
 			// example, if another leader was since elected.
 			select {
@@ -1591,12 +1682,25 @@ func (p *partition) replicationRequestLoop(leader string, epoch uint64, stop <-c
 				return
 			default:
 			}
+			p.srv.logger.Errorf(
+				"Error sending replication request for partition %s: %v", p, err)
 		} else {
 			leaderLastSeen = time.Now()
+			backoff = replicaRetryMinBackoff
 		}
 
 		// Check if leader has exceeded max leader timeout.
-		p.checkLeaderHealth(leader, epoch, leaderLastSeen)
+		p.checkLeaderHealth(leader, epoch, leaderLastSeen, &reporting)
+
+		if err != nil {
+			// Retry soon rather than after the idle wait: a leader that just
+			// took over may not be subscribed yet, and commits wait on us.
+			if !sleepOrStop(stop, backoff) {
+				return
+			}
+			backoff = nextReplicaRetryBackoff(backoff)
+			continue
+		}
 
 		// If there is more data, continue replicating.
 		if replicated > 0 {
@@ -1618,28 +1722,63 @@ func (p *partition) replicationRequestLoop(leader string, epoch uint64, stop <-c
 	}
 }
 
+// sleepOrStop sleeps for d and returns true, or returns false as soon as stop
+// is closed.
+func sleepOrStop(stop <-chan struct{}, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-stop:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// nextReplicaRetryBackoff doubles the given backoff, capped at
+// replicaRetryMaxBackoff.
+func nextReplicaRetryBackoff(backoff time.Duration) time.Duration {
+	backoff *= 2
+	if backoff > replicaRetryMaxBackoff {
+		backoff = replicaRetryMaxBackoff
+	}
+	return backoff
+}
+
 // checkLeaderHealth checks if the leader has responded within
 // ReplicaMaxLeaderTimeout and, if not, reports the leader to the controller.
-func (p *partition) checkLeaderHealth(leader string, epoch uint64, leaderLastSeen time.Time) {
+// The report runs asynchronously, at most one at a time per follower loop
+// (tracked by reporting): it can block on the metadata mutex and on Raft, and
+// the follower loop must stay stoppable because stopFollowing waits for it,
+// possibly on the Raft FSM goroutine with the metadata mutex held.
+func (p *partition) checkLeaderHealth(leader string, epoch uint64, leaderLastSeen time.Time, reporting *int32) {
 	lastSeenElapsed := time.Since(leaderLastSeen)
-	if lastSeenElapsed > p.srv.config.Clustering.ReplicaMaxLeaderTimeout {
-		// Leader has not sent a response in ReplicaMaxLeaderTimeout, so report
-		// it to controller.
-		p.srv.logger.Errorf("Leader %s for partition %s exceeded max leader timeout "+
-			"(last seen: %s), reporting leader to controller",
-			leader, p, lastSeenElapsed)
-		req := &proto.ReportLeaderOp{
-			Stream:      p.Stream,
-			Partition:   p.Id,
-			Replica:     p.srv.config.Clustering.ServerID,
-			Leader:      leader,
-			LeaderEpoch: epoch,
-		}
+	if lastSeenElapsed <= p.srv.config.Clustering.ReplicaMaxLeaderTimeout {
+		return
+	}
+	if !atomic.CompareAndSwapInt32(reporting, 0, 1) {
+		// A report is already in flight.
+		return
+	}
+	// Leader has not sent a response in ReplicaMaxLeaderTimeout, so report it
+	// to controller.
+	p.srv.logger.Errorf("Leader %s for partition %s exceeded max leader timeout "+
+		"(last seen: %s), reporting leader to controller",
+		leader, p, lastSeenElapsed)
+	req := &proto.ReportLeaderOp{
+		Stream:      p.Stream,
+		Partition:   p.Id,
+		Replica:     p.srv.config.Clustering.ServerID,
+		Leader:      leader,
+		LeaderEpoch: epoch,
+	}
+	p.srv.startGoroutine(func() {
+		defer atomic.StoreInt32(reporting, 0)
 		if err := p.srv.metadata.ReportLeader(context.Background(), req); err != nil {
 			p.srv.logger.Errorf("Failed to report leader %s for partition %s: %s",
 				leader, p, err.Err())
 		}
-	}
+	})
 }
 
 // computeReplicaFetchSleep calculates the time to backoff before sending
@@ -1654,7 +1793,7 @@ func (p *partition) computeReplicaFetchSleep() time.Duration {
 // and processes the response. It returns an int indicating the number of
 // messages that were replicated. Zero (without an error) indicates the
 // follower is caught up with the leader.
-func (p *partition) sendReplicationRequest(leaderEpoch uint64) (int, error) {
+func (p *partition) sendReplicationRequest(ctx context.Context, leaderEpoch uint64) (int, error) {
 	data, err := proto.MarshalReplicationRequest(&proto.ReplicationRequest{
 		ReplicaID:   p.srv.config.Clustering.ServerID,
 		Offset:      p.log.NewestOffset(),
@@ -1663,11 +1802,9 @@ func (p *partition) sendReplicationRequest(leaderEpoch uint64) (int, error) {
 	if err != nil {
 		panic(err)
 	}
-	resp, err := p.srv.ncRepl.Request(
-		p.getReplicationRequestInbox(),
-		data,
-		p.srv.config.Clustering.ReplicaFetchTimeout,
-	)
+	ctx, cancel := context.WithTimeout(ctx, p.srv.config.Clustering.ReplicaFetchTimeout)
+	defer cancel()
+	resp, err := p.srv.ncRepl.RequestWithContext(ctx, p.getReplicationRequestInbox(), data)
 	if err != nil {
 		return 0, err
 	}
@@ -1675,59 +1812,96 @@ func (p *partition) sendReplicationRequest(leaderEpoch uint64) (int, error) {
 }
 
 // truncateUncommitted truncates the log up to the start offset of the first
-// leader epoch larger than the current epoch. This removes any potentially
-// uncommitted messages in the log.
-func (p *partition) truncateUncommitted() error {
-	// Request the last offset for the epoch from the leader.
-	var (
-		lastOffset  int64
-		err         error
-		leaderEpoch = p.log.LastLeaderEpoch()
-	)
-	for i := 0; i < 3; i++ {
-		lastOffset, err = p.sendLeaderOffsetRequest(leaderEpoch)
-		// Retry timeouts.
-		if err == nats.ErrTimeout {
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-		break
-	}
-	if err != nil {
-		p.srv.logger.Errorf(
-			"Failed to fetch last offset for leader epoch for partition %s: %v",
-			p, err)
-		// Fall back to HW truncation if we fail to fetch last offset for
-		// leader epoch.
-		// TODO: Should this be configurable since there is potential for data
-		// loss or replica divergence?
-		return p.truncateToHW()
-	}
+// leader epoch larger than the follower's latest leader epoch, as reported by
+// the leader. This removes any potentially uncommitted messages in the log.
+//
+// It retries until the leader answers or stop is closed. A leader that just
+// took over may not be subscribed yet (no responders), may be slow (timeout),
+// or another server may still think it leads (not leader); none of these is a
+// reason to give up. Falling back to HW truncation on such transient errors
+// can lose acknowledged messages if this follower is later elected leader
+// (issue #38). Failed attempts don't count as hearing from the leader, so a
+// leader that never answers is still reported after ReplicaMaxLeaderTimeout.
+// It returns false if stop was closed before the log was truncated.
+func (p *partition) truncateUncommitted(ctx context.Context, leader string, epoch uint64,
+	stop <-chan struct{}, leaderLastSeen *time.Time, reporting *int32) bool {
 
-	p.srv.logger.Debugf("Truncating log for partition %s to %d", p, lastOffset)
-	// Add 1 because we don't want to truncate the last offset itself.
-	return p.log.Truncate(lastOffset + 1)
+	var (
+		lastLogEpoch = p.log.LastLeaderEpoch()
+		backoff      = replicaRetryMinBackoff
+	)
+	for {
+		lastOffset, err := p.sendLeaderOffsetRequest(ctx, lastLogEpoch, epoch)
+		if err == nil {
+			p.srv.logger.Debugf("Truncating log for partition %s to %d", p, lastOffset)
+			// Add 1 because we don't want to truncate the last offset itself.
+			p.truncateLog(lastOffset + 1)
+			*leaderLastSeen = time.Now()
+			return true
+		}
+		select {
+		case <-stop:
+			return false
+		default:
+		}
+		if errors.Is(err, errMalformedLeaderOffsetResponse) {
+			// Not something a retry fixes. Fall back to HW truncation.
+			// TODO: Should this be configurable since there is potential for
+			// data loss or replica divergence?
+			p.srv.logger.Errorf("Falling back to HW truncation for partition %s: %v", p, err)
+			p.truncateLog(p.log.HighWatermark() + 1)
+			return true
+		}
+		p.srv.logger.Warnf("Failed to fetch last offset for leader epoch for partition %s "+
+			"from leader %s, retrying: %v", p, leader, err)
+		p.checkLeaderHealth(leader, epoch, *leaderLastSeen, reporting)
+		if !sleepOrStop(stop, backoff) {
+			return false
+		}
+		backoff = nextReplicaRetryBackoff(backoff)
+	}
 }
 
-// sendLeaderOffsetRequest sends a request to the leader for the last offset
-// for the current leader epoch.
-func (p *partition) sendLeaderOffsetRequest(leaderEpoch uint64) (int64, error) {
-	data, err := proto.MarshalLeaderEpochOffsetRequest(
-		&proto.LeaderEpochOffsetRequest{LeaderEpoch: leaderEpoch})
+// truncateLog truncates the log at the given offset unless it's already at or
+// below it. A closed log means the partition is closing, which also stops this
+// follower; any other failure leaves the log in an unknown state, so it is
+// fatal, as it was when truncation ran during the leader change itself.
+func (p *partition) truncateLog(offset int64) {
+	if p.log.NewestOffset() < offset {
+		return
+	}
+	if err := p.log.Truncate(offset); err != nil {
+		if errors.Is(err, commitlog.ErrCommitLogClosed) {
+			return
+		}
+		panic(fmt.Errorf("failed to truncate log %s to offset %d: %v", p, offset, err))
+	}
+}
+
+// sendLeaderOffsetRequest asks the partition leader for the last offset of the
+// given leader epoch in its log. currentEpoch is this follower's view of the
+// partition leader epoch; a server that isn't the leader for it answers with
+// errNotLeader.
+func (p *partition) sendLeaderOffsetRequest(ctx context.Context, leaderEpoch, currentEpoch uint64) (int64, error) {
+	data, err := proto.MarshalLeaderEpochOffsetRequest(&proto.LeaderEpochOffsetRequest{
+		LeaderEpoch:        leaderEpoch,
+		CurrentLeaderEpoch: currentEpoch,
+	})
 	if err != nil {
 		panic(err)
 	}
-	resp, err := p.srv.ncRepl.Request(
-		p.getLeaderOffsetRequestInbox(),
-		data,
-		time.Second,
-	)
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	resp, err := p.srv.ncRepl.RequestWithContext(ctx, p.getLeaderOffsetRequestInbox(), data)
 	if err != nil {
 		return 0, err
 	}
 	offsetResp, err := proto.UnmarshalLeaderEpochOffsetResponse(resp.Data)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %v", errMalformedLeaderOffsetResponse, err)
+	}
+	if offsetResp.NotLeader {
+		return 0, errNotLeader
 	}
 	return offsetResp.EndOffset, nil
 }

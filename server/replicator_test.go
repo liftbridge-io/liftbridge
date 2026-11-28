@@ -913,9 +913,11 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 		follower = s1
 	}
 
-	// At this point, the follower is caught up with the leader since there
-	// aren't any messages. Set up a NATS subscription to intercept
-	// notifications.
+	// Wait until the leader has seen the follower caught up (it registers a
+	// data waiter for it then). The follower first truncates its log against
+	// the leader, retrying while the new leader subscribes, so it may not
+	// have fetched yet. Set up a NATS subscription to intercept notifications.
+	waitForReplicaCaughtUp(t, 5*time.Second, leader, name, 0, follower.config.Clustering.ServerID)
 	var (
 		notifications = make(chan *proto.PartitionNotification, 1)
 		inbox         = follower.getPartitionNotificationInbox(
@@ -1024,4 +1026,31 @@ func TestShrinkExpandISR(t *testing.T) {
 
 	// Wait for ISR to expand to 3.
 	waitForISR(t, 10*time.Second, name, 0, 3, servers...)
+}
+
+// waitForReplicaCaughtUp waits until the leader's replicator for the given
+// replica has seen it caught up with the leader's log, i.e. it registered a
+// waiter to notify the replica of new data.
+func waitForReplicaCaughtUp(t *testing.T, timeout time.Duration, leader *Server,
+	stream string, partitionID int32, replica string) {
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		partition := leader.metadata.GetPartition(stream, partitionID)
+		if partition != nil {
+			partition.mu.RLock()
+			r := partition.replicators[replica]
+			partition.mu.RUnlock()
+			if r != nil {
+				r.mu.RLock()
+				caughtUp := r.waiter != nil
+				r.mu.RUnlock()
+				if caughtUp {
+					return
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stackFatalf(t, "Replica %s for partition %d of stream %s did not catch up", replica, partitionID, stream)
 }
