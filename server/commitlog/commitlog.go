@@ -548,6 +548,11 @@ func (l *commitLog) IsClosed() bool {
 func (l *commitLog) Truncate(offset int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Truncating a closed log can't read the closed segment's index, so it
+	// would replace the segment with an empty one and destroy its data.
+	if l.IsClosed() {
+		return ErrCommitLogClosed
+	}
 	seg, idx := findSegment(l.segments, offset)
 	if seg == nil {
 		// Nothing to truncate.

@@ -130,6 +130,7 @@ type partition struct {
 	isLeading                     bool
 	isFollowing                   bool
 	isClosed                      bool
+	closing                       bool // Set when close() begins; any path that starts a leader/follower term must check it after stopLeadingOrFollowing (which may release mu)
 	replicas                      map[string]struct{}
 	isr                           map[string]*replica
 	minISR                        int
@@ -277,6 +278,13 @@ func (p *partition) close() error {
 	if p.isClosed {
 		return nil
 	}
+
+	// Mark the partition as closing before stopping it. Stopping a leader
+	// releases the partition mutex while it waits for the leader goroutines,
+	// so a leader change applied by the Raft FSM can run in that window. It
+	// must not start a new leader or follower term (e.g. truncating the log
+	// we are about to close, or have just closed).
+	p.closing = true
 
 	if err := p.log.Close(); err != nil {
 		return err
@@ -805,6 +813,12 @@ func (p *partition) becomeLeader(epoch uint64) error {
 	if err := p.stopLeadingOrFollowing(); err != nil {
 		return err
 	}
+	// stopLeadingOrFollowing may release the partition mutex while it waits
+	// for leader goroutines. If the partition started closing meanwhile, don't
+	// start leading on a closed log.
+	if p.closing {
+		return nil
+	}
 
 	if !p.recovered {
 		// Update leader epoch on log if this isn't a recovered partition. A
@@ -840,14 +854,30 @@ func (p *partition) becomeLeader(epoch uint64) error {
 	// Start replicating to followers.
 	p.startReplicating(epoch, p.stopLeader)
 
+	// If a subscription below fails, stop the goroutines started above and
+	// drop the subscriptions made so far. Otherwise they stay registered on
+	// p.shutdown with no way to stop them, and the next stopLeading would
+	// wait on them forever. We don't wait for them here: outside of shutdown
+	// an error from becomeLeader makes the Raft FSM panic, so this only has to
+	// leave the partition safe to close.
+	var subs []*nats.Subscription
+	abort := func(err error) error {
+		for _, sub := range subs {
+			sub.Unsubscribe()
+		}
+		close(p.stopLeader)
+		return err
+	}
+
 	// Subscribe to the NATS subject and begin sequencing messages.
 	// TODO: This should be drained on shutdown.
 	sub, err := p.srv.nc.QueueSubscribe(p.getSubject(), p.Group, func(m *nats.Msg) {
 		recvChan <- m
 	})
 	if err != nil {
-		return errors.Wrap(err, "failed to subscribe to NATS")
+		return abort(errors.Wrap(err, "failed to subscribe to NATS"))
 	}
+	subs = append(subs, sub)
 	sub.SetPendingLimits(-1, -1)
 	p.sub = sub
 	p.srv.nc.Flush()
@@ -855,24 +885,30 @@ func (p *partition) becomeLeader(epoch uint64) error {
 	// Subscribe to the partition replication subject.
 	sub, err = p.srv.ncRepl.Subscribe(p.getReplicationRequestInbox(), p.handleReplicationRequest)
 	if err != nil {
-		return errors.Wrap(err, "failed to subscribe to replication inbox")
+		return abort(errors.Wrap(err, "failed to subscribe to replication inbox"))
 	}
+	subs = append(subs, sub)
 	sub.SetPendingLimits(-1, -1)
 	p.leaderReplSub = sub
 
 	// Also subscribe to leader epoch offset requests subject.
 	sub, err = p.srv.ncRepl.Subscribe(p.getLeaderOffsetRequestInbox(), p.handleLeaderOffsetRequest)
 	if err != nil {
-		return errors.Wrap(err, "failed to subscribe to replication inbox")
+		return abort(errors.Wrap(err, "failed to subscribe to replication inbox"))
 	}
 	sub.SetPendingLimits(-1, -1)
 	p.leaderOffsetSub = sub
 	p.srv.ncRepl.Flush()
 
-	// Start auto-pause timer if enabled.
+	// Start auto-pause timer if enabled. Capture the stop channel now: reading
+	// p.stopLeader inside the goroutine races with later leader changes. Like
+	// replicator.tick, this goroutine proposes Raft operations (PauseStream),
+	// so it must not be registered on p.shutdown: the Raft FSM goroutine waits
+	// on p.shutdown in stopLeading and would deadlock with it.
 	if p.autoPauseTime > 0 {
+		stop := p.stopLeader
 		p.srv.startGoroutine(func() {
-			p.autoPauseLoop(p.stopLeader)
+			p.autoPauseLoop(stop)
 		})
 	}
 
@@ -915,16 +951,23 @@ func (p *partition) stopLeading() error {
 	// which can run concurrently with the Raft FSM) may acquire the mutex and
 	// must see that leadership has already been relinquished. Otherwise it
 	// would attempt to stop leading a second time, fail to unsubscribe, and
-	// return an error.
+	// return an error. Callers that resume after this returns must re-check
+	// p.closing before starting a new term (see close).
 	p.isLeading = false
 
+	// Capture the commit queue of the term being stopped, so we never dispose
+	// a queue created by a term started while the mutex is released.
+	commitQueue := p.commitQueue
+
 	// Wait for loops to shutdown. Release mutex while we wait to avoid
-	// deadlocks, since the loops acquire it.
+	// deadlocks, since the loops acquire it. Goroutines that propose Raft
+	// operations (replicator.tick, autoPauseLoop) are deliberately not
+	// registered on p.shutdown: this may run on the Raft FSM goroutine.
 	p.mu.Unlock()
 	p.shutdown.Wait()
 	p.mu.Lock()
 
-	p.commitQueue.Dispose()
+	commitQueue.Dispose()
 
 	return nil
 }
@@ -935,6 +978,12 @@ func (p *partition) becomeFollower() error {
 	if err := p.stopLeadingOrFollowing(); err != nil {
 		return err
 	}
+	// stopLeadingOrFollowing may release the partition mutex while it waits
+	// for leader goroutines. If the partition started closing meanwhile, don't
+	// start following: truncating a closed log destroys the segment on disk.
+	if p.closing {
+		return nil
+	}
 
 	// Truncate potentially uncommitted messages from the log.
 	if err := p.truncateUncommitted(); err != nil {
@@ -943,16 +992,17 @@ func (p *partition) becomeFollower() error {
 
 	// Start fetching messages from the leader's log starting at the HW.
 	p.stopFollower = make(chan struct{})
-	p.srv.logger.Debugf("Replicating partition %s from leader %s", p, p.Leader)
 	// Capture the leader, epoch and stop channel while holding the partition
 	// mutex. Reading them inside the goroutine races with later leader
-	// changes, and a goroutine scheduled late could pick up the next term's
-	// stop channel and never stop, leaving two replication loops running.
+	// changes: a goroutine scheduled late could pick up the next term's leader,
+	// epoch and stop channel, leaving two replication loops running for that
+	// term.
 	var (
 		leader = p.Leader
 		epoch  = p.LeaderEpoch
 		stop   = p.stopFollower
 	)
+	p.srv.logger.Debugf("Replicating partition %s from leader %s", p, leader)
 	p.srv.startGoroutine(func() {
 		p.replicationRequestLoop(leader, epoch, stop)
 	})

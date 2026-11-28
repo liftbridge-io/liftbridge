@@ -793,3 +793,31 @@ func tempDir(t require.TestingT) string {
 func remove(t require.TestingT, path string) {
 	require.NoError(t, os.RemoveAll(path))
 }
+
+// Ensure Truncate refuses to operate on a closed log. Truncating a closed log
+// can't read the closed segment's index, so it would replace the segment with
+// an empty one and destroy its data.
+func TestTruncateClosedLog(t *testing.T) {
+	path := tempDir(t)
+	defer remove(t, path)
+	l, err := New(Options{Path: path, MaxSegmentBytes: 1024})
+	require.NoError(t, err)
+
+	for i := 0; i < 10; i++ {
+		_, err := l.Append([]*Message{{
+			Value:       []byte(strconv.Itoa(i)),
+			Timestamp:   time.Now().UnixNano(),
+			LeaderEpoch: 1,
+		}})
+		require.NoError(t, err)
+	}
+	require.NoError(t, l.Close())
+
+	require.Equal(t, ErrCommitLogClosed, l.Truncate(5))
+
+	// Reopen and verify nothing was lost.
+	l, err = New(Options{Path: path, MaxSegmentBytes: 1024})
+	require.NoError(t, err)
+	defer l.Close()
+	require.Equal(t, int64(9), l.NewestOffset())
+}
