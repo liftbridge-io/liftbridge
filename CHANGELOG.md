@@ -11,6 +11,23 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 
 ---
 
+## Unreleased
+
+### Bug Fixes
+- **Partition leader shutdown didn't wait for its goroutines**: the helpers that
+  register partition goroutines took their `sync.WaitGroup` by value, so a
+  partition stepping down as leader returned without waiting for its message
+  processing loop, commit loop and replicators to exit. Stepping down now waits
+  for them. A concurrent close during step-down (e.g. server shutdown while a
+  leader change is applied) now sees leadership already relinquished instead of
+  failing.
+- **Duplicate follower replication loops**: a partition becoming follower started
+  its replication goroutine with values read after the partition lock was
+  released. Under rapid leader changes, a late goroutine could pick up the next
+  term's stop channel and never stop, leaving two replication loops running.
+
+---
+
 ## v26.01.1 (2026-01-21)
 
 ### Breaking Changes

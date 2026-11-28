@@ -835,7 +835,7 @@ func (p *partition) becomeLeader(epoch uint64) error {
 	p.srv.startGoroutineWithArgsWG(func(args ...interface{}) {
 		stop := args[0].(chan struct{})
 		p.messageProcessingLoop(recvChan, stop, epoch)
-	}, p.shutdown, p.stopLeader)
+	}, &p.shutdown, p.stopLeader)
 
 	// Start replicating to followers.
 	p.startReplicating(epoch, p.stopLeader)
@@ -910,14 +910,21 @@ func (p *partition) stopLeading() error {
 	// Stop processing messages and replicating.
 	close(p.stopLeader)
 
+	// Mark the partition as no longer leading before releasing the mutex.
+	// While we wait below, another caller (e.g. Close from server shutdown,
+	// which can run concurrently with the Raft FSM) may acquire the mutex and
+	// must see that leadership has already been relinquished. Otherwise it
+	// would attempt to stop leading a second time, fail to unsubscribe, and
+	// return an error.
+	p.isLeading = false
+
 	// Wait for loops to shutdown. Release mutex while we wait to avoid
-	// deadlocks.
+	// deadlocks, since the loops acquire it.
 	p.mu.Unlock()
 	p.shutdown.Wait()
 	p.mu.Lock()
 
 	p.commitQueue.Dispose()
-	p.isLeading = false
 
 	return nil
 }
@@ -937,8 +944,17 @@ func (p *partition) becomeFollower() error {
 	// Start fetching messages from the leader's log starting at the HW.
 	p.stopFollower = make(chan struct{})
 	p.srv.logger.Debugf("Replicating partition %s from leader %s", p, p.Leader)
+	// Capture the leader, epoch and stop channel while holding the partition
+	// mutex. Reading them inside the goroutine races with later leader
+	// changes, and a goroutine scheduled late could pick up the next term's
+	// stop channel and never stop, leaving two replication loops running.
+	var (
+		leader = p.Leader
+		epoch  = p.LeaderEpoch
+		stop   = p.stopFollower
+	)
 	p.srv.startGoroutine(func() {
-		p.replicationRequestLoop(p.Leader, p.LeaderEpoch, p.stopFollower)
+		p.replicationRequestLoop(leader, epoch, stop)
 	})
 
 	p.isFollowing = true
@@ -1374,7 +1390,7 @@ func (p *partition) startReplicating(epoch uint64, stop chan struct{}) {
 	p.commitQueue = queue.New(100)
 	p.srv.startGoroutineWG(func() {
 		p.commitLoop(stop)
-	}, p.shutdown)
+	}, &p.shutdown)
 
 	p.replicators = make(map[string]*replicator, len(p.replicas)-1)
 	for replica := range p.replicas {
@@ -1386,7 +1402,7 @@ func (p *partition) startReplicating(epoch uint64, stop chan struct{}) {
 		p.replicators[replica] = r
 		p.srv.api.startGoroutineWithArgsWG(func(args ...interface{}) {
 			args[0].(*replicator).start(stop)
-		}, p.shutdown, r)
+		}, &p.shutdown, r)
 	}
 }
 
