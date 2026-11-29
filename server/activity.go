@@ -103,6 +103,8 @@ func (a *activityManager) dispatch() {
 		select {
 		case <-a.leadershipLostCh:
 			return
+		case <-a.shutdownCh:
+			return
 		default:
 		}
 
@@ -120,6 +122,12 @@ func (a *activityManager) dispatch() {
 		}
 		log := new(raft.Log)
 		if err := raftNode.store.GetLog(index, log); err != nil {
+			// The Raft store is closed on shutdown, possibly while this runs.
+			select {
+			case <-a.shutdownCh:
+				return
+			default:
+			}
 			panic(err)
 		}
 		if log.Type != raft.LogCommand {

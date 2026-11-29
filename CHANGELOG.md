@@ -14,6 +14,15 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 ## Unreleased
 
 ### Bug Fixes
+- **Shutdown races with the Raft FSM**: `Stop` closed every stream before
+  shutting down Raft, and didn't wait for Raft to stop before closing its log
+  store. Metadata changes could still be applied while (or after) streams were
+  closed, recreating partitions or racing their shutdown, and an in-flight apply
+  could panic with "database not open". Raft is now shut down first, and `Stop`
+  waits for it before closing streams and its store. The activity stream
+  dispatcher and the metadata leadership loop no longer panic or hang when
+  Raft shuts down under them, and `Stop` runs every step even if one fails
+  (closing all streams and partitions), returning the combined errors.
 - **Followers could truncate acknowledged messages after a leader change**: a
   replica becoming follower asks the new leader where its log ends before
   fetching. If the new leader hadn't subscribed yet (which is common: the Raft

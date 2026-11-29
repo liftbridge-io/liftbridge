@@ -110,11 +110,10 @@ func (s *Server) Apply(l *raft.Log) interface{} {
 	}
 	value, err := s.apply(log, l.Index, recovered)
 	if err != nil {
-		if s.isShutdown() {
-			// Don't panic if the server is shutting down, just return the
-			// error.
-			return err
-		}
+		// Stop shuts Raft down before tearing anything down, so an apply
+		// error is never an artifact of shutdown. Continuing would leave this
+		// node's state missing the entry (and a snapshot taken meanwhile would
+		// persist that), so fail hard.
 		panic(err)
 	}
 	s.activity.SignalCommit()

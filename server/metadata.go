@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1401,9 +1402,12 @@ func (m *metadataAPI) GetConsumerGroup(id string) *consumerGroup {
 func (m *metadataAPI) Reset() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Close every stream even if some fail, so a failure doesn't leave the
+	// rest running (and their logs open) on shutdown.
+	var errs []error
 	for _, stream := range m.getStreams() {
 		if err := stream.Close(); err != nil {
-			return err
+			errs = append(errs, errors.Wrapf(err, "failed to close stream %s", stream.GetName()))
 		}
 	}
 	m.streams = make(map[string]*stream)
@@ -1414,7 +1418,7 @@ func (m *metadataAPI) Reset() error {
 	}
 	m.consumerGroups = make(map[string]*consumerGroup)
 	m.resetFailovers()
-	return nil
+	return stderrors.Join(errs...)
 }
 
 // resetFailovers cancels all in-flight failovers and clears the failover state
@@ -1902,8 +1906,11 @@ func (m *metadataAPI) waitForPartitionLeader(ctx context.Context, partition *pro
 	if partition.Leader == m.config.Clustering.ServerID {
 		// If we're the partition leader, there's no need to make a status
 		// request. We can just apply a Raft barrier since the FSM is local.
+		// The barrier's timeout only bounds enqueueing; bound the wait too,
+		// since a barrier queued as Raft shuts down is never answered.
 		deadline, _ := ctx.Deadline()
-		if err := m.getRaft().Barrier(time.Until(deadline)).Error(); err != nil {
+		barrier := newTimeoutFuture(deadline, m.getRaft().Barrier(time.Until(deadline)))
+		if err := barrier.Error(); err != nil {
 			m.logger.Warnf("Failed to apply Raft barrier: %v", err)
 		}
 		return

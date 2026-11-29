@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -132,12 +133,15 @@ func (s *stream) GetCreationTime() time.Time {
 func (s *stream) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Close every partition even if some fail, so a failure doesn't leave the
+	// rest running with open logs.
+	var errs []error
 	for _, partition := range s.partitions {
 		if err := partition.Close(); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Pause some or all the partitions of this stream. Returns a list of the
