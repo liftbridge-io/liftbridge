@@ -216,7 +216,9 @@ func (s *Server) Start() (err error) {
 		return errors.Wrap(err, "failed to subscribe to partition notification subject")
 	}
 
-	s.handleSignals()
+	if !s.config.DisableSignalHandling {
+		s.handleSignals()
+	}
 
 	if err := s.startAPIServer(); err != nil {
 		return errors.Wrap(err, "failed to start API server")

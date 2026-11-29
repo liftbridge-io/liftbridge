@@ -393,6 +393,13 @@ type Config struct {
 	CursorsStream        CursorsStreamConfig
 	Groups               GroupsConfig
 	Telemetry            TelemetryConfig
+
+	// DisableSignalHandling stops the server from installing its process-wide
+	// signal handlers (SIGINT/SIGTERM: graceful shutdown then exit, SIGHUP:
+	// reload authorization permissions). Applications embedding the server
+	// that handle signals themselves should set it and call Stop. Not
+	// settable from the configuration file.
+	DisableSignalHandling bool
 }
 
 // NewDefaultConfig creates a new Config with default settings.
