@@ -100,6 +100,13 @@ func (r *replica) updateLatestOffset(offset int64) (updated bool) {
 }
 
 // getLatestOffset returns the replica's latest log offset.
+// setLatestOffset sets the replica's latest log offset.
+func (r *replica) setLatestOffset(offset int64) {
+	r.mu.Lock()
+	r.offset = offset
+	r.mu.Unlock()
+}
+
 func (r *replica) getLatestOffset() int64 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -891,19 +898,27 @@ func (p *partition) becomeLeader(epoch uint64) error {
 		return errors.Wrap(err, "failed to update leader epoch on log")
 	}
 
-	// Update this replica's latest offset to ensure it's up to date.
-	rep, ok := p.isr[p.srv.config.Clustering.ServerID]
-	if !ok {
-		// This shouldn't happen - a leader should always be in the ISR.
-		// Handle gracefully for corrupt snapshots (see #354).
-		p.srv.logger.Warnf("Leader %s not found in ISR for partition %s, adding self to ISR",
-			p.srv.config.Clustering.ServerID, p)
-		rep = &replica{offset: -1}
-		p.isr[p.srv.config.Clustering.ServerID] = rep
-		// Also update the protobuf ISR list for persistence.
-		p.Isr = append(p.Isr, p.srv.config.Clustering.ServerID)
+	// Start the term with this replica's offset at its log end and every
+	// other ISR member's unknown. Offsets from an earlier term (this server
+	// may have led before, and followers may have truncated since) must not
+	// count toward the HW: followers report their offset again in this
+	// epoch, after reconciling their log with this leader's.
+	for id, r := range p.isr {
+		if id != p.srv.config.Clustering.ServerID {
+			r.setLatestOffset(-1)
+		}
 	}
-	rep.updateLatestOffset(p.log.NewestOffset())
+	if rep, ok := p.isr[p.srv.config.Clustering.ServerID]; ok {
+		rep.setLatestOffset(p.log.NewestOffset())
+	} else {
+		// This shouldn't happen - a leader should always be in the ISR
+		// (corrupt snapshots, see #354). Don't add it: the ISR is part of the
+		// metadata every server must agree on, which only Raft entries may
+		// change. Leaving the leader out of the commit minimum is safe, it
+		// has every message it commits.
+		p.srv.logger.Warnf("Leader %s not found in ISR for partition %s",
+			p.srv.config.Clustering.ServerID, p)
+	}
 
 	// Start message processing loop.
 	recvChan := make(chan *nats.Msg, recvChannelSize)
@@ -1165,7 +1180,7 @@ func (p *partition) handleReplicationRequest(msg *nats.Msg) {
 	if p.pause {
 		return
 	}
-	if req.LeaderEpoch != 0 && req.LeaderEpoch != p.LeaderEpoch {
+	if req.LeaderEpoch != p.LeaderEpoch {
 		// This could indicate either another leader was elected (e.g. if this
 		// node was somehow partitioned from the rest of the ISR) or the
 		// follower is still trying to replicate from a previous leader. In

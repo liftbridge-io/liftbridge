@@ -151,6 +151,10 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			replica   = log.ShrinkISROp.ReplicaToRemove
 			partition = log.ShrinkISROp.Partition
 		)
+		if skipped := s.checkISRChange(log.ShrinkISROp.Checked, stream, partition, log.ShrinkISROp.Leader,
+			log.ShrinkISROp.LeaderEpoch, replica, false, index); skipped != nil {
+			return skipped, nil
+		}
 		if err := s.applyShrinkISR(stream, replica, partition, index); err != nil {
 			return nil, err
 		}
@@ -160,6 +164,9 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			leader    = log.ChangeLeaderOp.Leader
 			partition = log.ChangeLeaderOp.Partition
 		)
+		if skipped := s.checkLeaderChange(log.ChangeLeaderOp, index); skipped != nil {
+			return skipped, nil
+		}
 		if err := s.applyChangePartitionLeader(stream, leader, partition, index); err != nil {
 			return nil, err
 		}
@@ -169,6 +176,10 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			replica   = log.ExpandISROp.ReplicaToAdd
 			partition = log.ExpandISROp.Partition
 		)
+		if skipped := s.checkISRChange(log.ExpandISROp.Checked, stream, partition, log.ExpandISROp.Leader,
+			log.ExpandISROp.LeaderEpoch, replica, true, index); skipped != nil {
+			return skipped, nil
+		}
 		if err := s.applyExpandISR(stream, replica, partition, index); err != nil {
 			return nil, err
 		}
@@ -456,6 +467,49 @@ func (s *Server) applyCreateStream(protoStream *proto.Stream, recovered bool, ep
 		return errors.Wrap(err, "failed to add stream to metadata store")
 	}
 	s.logger.Debugf("fsm: Created stream %s", stream)
+	return nil
+}
+
+// checkISRChange re-checks an ISR shrink or expand entry when it's applied,
+// if it was written with checked set: the state may have changed after its
+// precondition ran. Every server applies the same entries in the same order,
+// so they all skip the same ones. Entries from earlier versions (checked
+// unset) and entries already applied are not checked, so replaying a log or
+// restoring a snapshot gives the same state as before. It returns a non-nil
+// result if the entry must be skipped.
+func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, leader string,
+	leaderEpoch uint64, replica string, add bool, index uint64) *opSkipped {
+
+	if !checked {
+		return nil
+	}
+	p := s.metadata.GetPartition(stream, partitionID)
+	if p == nil || p.GetEpoch() >= index {
+		return nil
+	}
+	if problem := isrChangeProblem(p, leader, leaderEpoch, replica, add); problem != "" {
+		s.logger.Warnf("fsm: Skipping ISR change for partition [stream=%s, partition=%d]: %s",
+			stream, partitionID, problem)
+		return &opSkipped{reason: problem}
+	}
+	return nil
+}
+
+// checkLeaderChange re-checks a leader change entry when it's applied, if it
+// was written with the leader it replaces (see checkISRChange).
+func (s *Server) checkLeaderChange(op *proto.ChangeLeaderOp, index uint64) *opSkipped {
+	if op.ExpectedLeaderEpoch == 0 {
+		return nil
+	}
+	p := s.metadata.GetPartition(op.Stream, op.Partition)
+	if p == nil || p.GetEpoch() >= index {
+		return nil
+	}
+	if problem := leaderChangeProblem(p, op.ExpectedLeader, op.ExpectedLeaderEpoch, op.Leader); problem != "" {
+		s.logger.Warnf("fsm: Skipping leader change for partition [stream=%s, partition=%d]: %s",
+			op.Stream, op.Partition, problem)
+		return &opSkipped{reason: problem}
+	}
 	return nil
 }
 

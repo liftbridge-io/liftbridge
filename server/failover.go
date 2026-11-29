@@ -96,17 +96,17 @@ func (f *failoverStatus) cancel() {
 // leader. When a majority of a partition's ISR report the leader as failed, a
 // new leader is selected.
 type partitionFailover struct {
-	partition  *partition
+	isrSize    func() int
 	timeout    time.Duration
 	onExpired  failoverExpiredHandler
 	onFailover failoverHandler
 }
 
-func newPartitionFailoverStatus(partition *partition, timeout time.Duration,
+func newPartitionFailoverStatus(isrSize func() int, timeout time.Duration,
 	onExpired failoverExpiredHandler, onFailover failoverHandler) *failoverStatus {
 
 	return newFailoverStatus(&partitionFailover{
-		partition:  partition,
+		isrSize:    isrSize,
 		timeout:    timeout,
 		onExpired:  onExpired,
 		onFailover: onFailover,
@@ -116,7 +116,7 @@ func newPartitionFailoverStatus(partition *partition, timeout time.Duration,
 // Quorum returns (partition ISR size - 1) / 2. One is subtracted from the ISR
 // size to exclude the leader.
 func (p *partitionFailover) Quorum() int {
-	return (p.partition.ISRSize() - 1) / 2
+	return (p.isrSize() - 1) / 2
 }
 
 // Timeout returns the configured ReplicaMaxLeaderTimeout.
