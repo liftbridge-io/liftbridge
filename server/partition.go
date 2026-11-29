@@ -881,8 +881,15 @@ func (p *partition) becomeLeader(epoch uint64) error {
 		return nil
 	}
 
-	// The log records the new leader epoch when the first message in it is
-	// written (an epoch starts at its first message).
+	// Record the new leader epoch at the log end before answering any leader
+	// epoch offset request (the handler checks isLeading under the same lock).
+	// Otherwise an answer about an earlier epoch read while the first message
+	// of this epoch is being written could include that message, and a
+	// follower would keep its own entry at that offset. A recovered partition
+	// continuing its epoch already has it (unless it had no messages yet).
+	if err := p.log.NewLeaderEpoch(epoch); err != nil {
+		return errors.Wrap(err, "failed to update leader epoch on log")
+	}
 
 	// Update this replica's latest offset to ensure it's up to date.
 	rep, ok := p.isr[p.srv.config.Clustering.ServerID]
@@ -1099,10 +1106,10 @@ func (p *partition) stopFollowing() error {
 // handleLeaderOffsetRequest is a NATS handler that's invoked when the leader
 // receives a leader epoch offset request from a follower. The request will
 // contain the latest leader epoch in the follower's leader epoch sequence.
-// This will send the last offset for the requested leader epoch, i.e. the
-// start offset of the first leader epoch larger than the requested leader
-// epoch or the log end offset if the leader's current epoch is equal to the
-// one requested.
+// This sends the largest leader epoch in the leader's log at most the
+// requested one and that epoch's last offset (see
+// CommitLog.LastOffsetForLeaderEpoch), or epoch 0 if the log has no epoch at
+// or below it.
 //
 // Only the current leader answers; anyone else stays silent. A server that
 // is no longer leading but still subscribed (an old leader that hasn't applied
@@ -1857,6 +1864,7 @@ func (p *partition) truncateUncommitted(ctx context.Context, leader string, epoc
 		for {
 			leaderEpoch, endOffset, err := p.sendLeaderOffsetRequest(ctx, asked, epoch)
 			if err == nil {
+				*leaderLastSeen = time.Now()
 				return leaderEpoch, endOffset, nil
 			}
 			select {
@@ -1889,8 +1897,8 @@ func (p *partition) truncateUncommitted(ctx context.Context, leader string, epoc
 	case errors.Is(err, errReconcileStopped):
 		return false
 	default:
-		// A malformed response isn't something a retry fixes. Fall back to
-		// HW truncation.
+		// A malformed response (or one with an epoch above the asked one)
+		// isn't something a retry fixes. Fall back to HW truncation.
 		// TODO: Should this be configurable since there is potential for
 		// data loss or replica divergence?
 		p.srv.logger.Errorf("Falling back to HW truncation for partition %s: %v", p, err)
@@ -1914,9 +1922,10 @@ func (p *partition) truncateLog(offset int64) {
 }
 
 // sendLeaderOffsetRequest asks the partition leader for the largest leader
-// epoch in its log at most the given one, and that epoch's last offset. currentEpoch is this follower's view of the
-// partition leader epoch; servers not leading in it (or a later epoch) don't
-// answer, so the request times out or finds no responders.
+// epoch in its log at most the given one, and that epoch's last offset.
+// currentEpoch is this follower's view of the partition leader epoch; servers
+// not leading in it (or a later epoch) don't answer, so the request times out
+// or finds no responders.
 func (p *partition) sendLeaderOffsetRequest(ctx context.Context, leaderEpoch, currentEpoch uint64) (uint64, int64, error) {
 	data, err := proto.MarshalLeaderEpochOffsetRequest(&proto.LeaderEpochOffsetRequest{
 		LeaderEpoch:        leaderEpoch,
@@ -1936,25 +1945,6 @@ func (p *partition) sendLeaderOffsetRequest(ctx context.Context, leaderEpoch, cu
 		return 0, 0, fmt.Errorf("%w: %v", errMalformedLeaderOffsetResponse, err)
 	}
 	return offsetResp.LeaderEpoch, offsetResp.EndOffset, nil
-}
-
-// truncateToHW truncates the log up to the latest high watermark. This removes
-// any potentially uncommitted messages in the log. It's only used when a
-// follower term ends (or the server restarted) without having truncated
-// against its leader, as a fallback for epoch-based truncation. There are a
-// couple edge cases with this method of truncating the log that could result
-// in data loss or replica divergence (see issue #38).
-func (p *partition) truncateToHW() error {
-	var (
-		newestOffset = p.log.NewestOffset()
-		hw           = p.log.HighWatermark()
-	)
-	if newestOffset == hw {
-		return nil
-	}
-	p.srv.logger.Debugf("Truncating log for partition %s to HW %d", p, hw)
-	// Add 1 because we don't want to truncate the HW itself.
-	return p.log.Truncate(hw + 1)
 }
 
 // inISR indicates if the given replica is in the current in-sync replicas set.

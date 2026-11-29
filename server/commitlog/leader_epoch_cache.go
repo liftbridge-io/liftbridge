@@ -26,8 +26,9 @@ const (
 	// epochs as their first message's offset. Such files are discarded on
 	// load and the cache is rebuilt from the log.
 	leaderEpochFileV0 = 0
-	// leaderEpochFileV1 records every epoch's start offset as its first
-	// message's offset.
+	// leaderEpochFileV1 records every epoch's start offset as the offset
+	// after the previous epoch's last message (the epoch's first message's
+	// offset unless compaction removed it).
 	leaderEpochFileV1 = 1
 )
 
@@ -105,8 +106,8 @@ func (l *leaderEpochCache) Assign(epoch uint64, offset int64) error {
 // epochEnd returns the largest cached leader epoch at most the given one and
 // the start offset of the epoch after it, or -1 if it's the latest epoch (its
 // end is the log end). If no cached epoch is at most the given one, it returns
-// the given epoch and the first cached epoch's start offset. ok is false if
-// the cache is empty.
+// epoch 0 and the first cached epoch's start offset. ok is false if the cache
+// is empty.
 func (l *leaderEpochCache) epochEnd(epoch uint64) (uint64, int64, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -118,7 +119,7 @@ func (l *leaderEpochCache) epochEnd(epoch uint64) (uint64, int64, bool) {
 		return l.epochOffsets[i].leaderEpoch > epoch
 	})
 	if i == 0 {
-		return epoch, l.epochOffsets[0].startOffset, true
+		return 0, l.epochOffsets[0].startOffset, true
 	}
 	if i == len(l.epochOffsets) {
 		return l.epochOffsets[i-1].leaderEpoch, -1, true
@@ -230,6 +231,19 @@ func (l *leaderEpochCache) findEpoch(epoch uint64) *epochOffset {
 	return nil
 }
 
+// AssignAfterGap assigns a new leader epoch whose first message follows a gap
+// (offsets removed by compaction) at the gap's start, offset, but no earlier
+// than the latest cached epoch's start: that epoch may have lost all its
+// messages to compaction, and epochs can't start before earlier ones.
+func (l *leaderEpochCache) AssignAfterGap(epoch uint64, offset int64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if latest := l.latestOffset(); offset < latest {
+		offset = latest
+	}
+	return l.assign(epoch, offset)
+}
+
 func (l *leaderEpochCache) assign(epoch uint64, offset int64) error {
 	var (
 		latestEpoch  = l.latestEpoch()
@@ -252,9 +266,9 @@ func (l *leaderEpochCache) assign(epoch uint64, offset int64) error {
 	return nil
 }
 
-// flush writes the cached epoch offsets to disk in the following format:
+// flush writes the cached epoch offsets to disk in the following format
+// (version 1):
 //
-// v0:
 // version
 // num_entries
 // leader_epoch start_offset

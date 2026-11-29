@@ -113,7 +113,7 @@ func TestLeaderEpochCacheEpochEnd(t *testing.T) {
 		wantEpoch uint64
 		wantNext  int64
 	}{
-		{3, 3, 5},     // before the first epoch
+		{3, 0, 5},     // before the first epoch
 		{10, 10, 12},  // exact
 		{15, 10, 12},  // between epochs
 		{20, 20, 20},  // exact

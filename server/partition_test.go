@@ -1155,12 +1155,17 @@ func newFollowerPartitionWithLog(t *testing.T, server *Server) *partition {
 }
 
 // respondLeaderOffset answers leader epoch offset requests on behalf of a mock
-// leader whose log ends at endOffset, and counts requests.
+// leader that has the requested epoch, ending at endOffset, and counts
+// requests.
 func respondLeaderOffset(t *testing.T, nc *nats.Conn, p *partition, endOffset int64, count *int32) *nats.Subscription {
 	sub, err := nc.Subscribe(p.getLeaderOffsetRequestInbox(), func(msg *nats.Msg) {
 		atomic.AddInt32(count, 1)
+		req, err := proto.UnmarshalLeaderEpochOffsetRequest(msg.Data)
+		if err != nil {
+			return
+		}
 		resp, err := proto.MarshalLeaderEpochOffsetResponse(
-			&proto.LeaderEpochOffsetResponse{EndOffset: endOffset})
+			&proto.LeaderEpochOffsetResponse{EndOffset: endOffset, LeaderEpoch: req.LeaderEpoch})
 		if err == nil {
 			msg.Respond(resp)
 		}
@@ -1494,9 +1499,6 @@ func testStopFollowingWaitsForLoop(t *testing.T, stopPartition func(*partition) 
 	}
 }
 
-// Ensure a replica that becomes leader without having truncated against its
-// previous leader (it couldn't reach it) truncates to the HW before leading,
-// so a divergent uncommitted tail doesn't become authoritative. A replica that
 // Ensure a replica elected leader without having reconciled with its
 // previous leader (it couldn't reach it) leads with its log as is, rather than
 // truncating to its HW (which could drop committed messages above a stale
@@ -1520,6 +1522,8 @@ func TestPartitionBecomeLeaderAfterUnreconciledFollowerTerm(t *testing.T) {
 	require.NoError(t, p.SetLeader("a", 4))
 	require.True(t, p.IsLeader())
 	require.Equal(t, int64(9), p.log.NewestOffset(), "truncated the log on becoming leader")
+	// The new epoch is recorded before any message is written in it.
+	require.Equal(t, uint64(4), p.log.LastLeaderEpoch())
 }
 
 // Ensure Close arriving while a leader change is stopping the follower term
