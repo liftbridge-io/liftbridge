@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,4 +45,48 @@ func TestFailoverStatusQuorumResetsAfterFailover(t *testing.T) {
 	require.Nil(t, status.report(ctx, "c"))
 	require.Equal(t, int32(2), atomic.LoadInt32(&f.failovers))
 	status.cancel()
+}
+
+// lockingFailover takes a lock to compute its quorum, as the partition
+// failover takes the metadata store's lock to read the ISR size.
+type lockingFailover struct {
+	testFailover
+	mu *sync.RWMutex
+}
+
+func (f *lockingFailover) Quorum() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.quorum
+}
+
+// Ensure report doesn't hold the failover's lock while computing the quorum:
+// code holding the lock the quorum needs (the metadata store's) cancels
+// failovers, which takes the failover's lock.
+func TestFailoverStatusReportDoesNotDeadlockWithCancel(t *testing.T) {
+	var mu sync.RWMutex
+	f := &lockingFailover{testFailover: testFailover{quorum: 5}, mu: &mu}
+	fs := newFailoverStatus(f)
+
+	mu.Lock() // Held like LostLeadership holds the metadata lock.
+	reported := make(chan struct{})
+	go func() {
+		fs.report(context.Background(), "a")
+		close(reported)
+	}()
+	time.Sleep(50 * time.Millisecond) // Let report block on the quorum.
+
+	cancelled := make(chan struct{})
+	go func() {
+		fs.cancel()
+		close(cancelled)
+	}()
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel blocked behind a report waiting for the quorum lock")
+	}
+	mu.Unlock()
+	<-reported
+	fs.cancel()
 }

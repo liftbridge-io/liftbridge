@@ -379,7 +379,10 @@ func (s *Server) Snapshot() (raft.FSMSnapshot, error) {
 			protoStream.CreationTimestamp = creationTime.UnixNano()
 		}
 		for j, partition := range partitions {
-			protoStream.Partitions[j] = partition.Partition
+			// Copy: the snapshot is persisted on another goroutine while
+			// later entries are applied (Snapshot itself runs between
+			// applies, so the copy is consistent with one log index).
+			protoStream.Partitions[j] = partition.snapshotProto()
 		}
 		protoStreams[i] = protoStream
 	}
@@ -484,7 +487,14 @@ func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, 
 		return nil
 	}
 	p := s.metadata.GetPartition(stream, partitionID)
-	if p == nil || p.GetEpoch() >= index {
+	if p == nil {
+		// Deleted after the precondition ran. Applying would fail (and
+		// panic) on every server.
+		s.logger.Warnf("fsm: Skipping ISR change for partition [stream=%s, partition=%d]: no such partition",
+			stream, partitionID)
+		return &opSkipped{reason: "no such partition"}
+	}
+	if p.GetEpoch() >= index {
 		return nil
 	}
 	if problem := isrChangeProblem(p, leader, leaderEpoch, replica, add); problem != "" {
@@ -502,7 +512,12 @@ func (s *Server) checkLeaderChange(op *proto.ChangeLeaderOp, index uint64) *opSk
 		return nil
 	}
 	p := s.metadata.GetPartition(op.Stream, op.Partition)
-	if p == nil || p.GetEpoch() >= index {
+	if p == nil {
+		s.logger.Warnf("fsm: Skipping leader change for partition [stream=%s, partition=%d]: no such partition",
+			op.Stream, op.Partition)
+		return &opSkipped{reason: "no such partition"}
+	}
+	if p.GetEpoch() >= index {
 		return nil
 	}
 	if problem := leaderChangeProblem(p, op.ExpectedLeader, op.ExpectedLeaderEpoch, op.Leader); problem != "" {

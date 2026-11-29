@@ -100,17 +100,28 @@ func (r *replica) updateLatestOffset(offset int64) (updated bool) {
 }
 
 // getLatestOffset returns the replica's latest log offset.
+func (r *replica) getLatestOffset() int64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.offset
+}
+
+// snapshotProto returns a copy of the partition's metadata for a Raft
+// snapshot.
+func (p *partition) snapshotProto() *proto.Partition {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	cp := *p.Partition
+	cp.Replicas = append([]string(nil), p.Partition.Replicas...)
+	cp.Isr = append([]string(nil), p.Partition.Isr...)
+	return &cp
+}
+
 // setLatestOffset sets the replica's latest log offset.
 func (r *replica) setLatestOffset(offset int64) {
 	r.mu.Lock()
 	r.offset = offset
 	r.mu.Unlock()
-}
-
-func (r *replica) getLatestOffset() int64 {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.offset
 }
 
 // EventTimestamps contains the first and latest times when an event has
@@ -908,21 +919,28 @@ func (p *partition) becomeLeader(epoch uint64) error {
 			r.setLatestOffset(-1)
 		}
 	}
-	if rep, ok := p.isr[p.srv.config.Clustering.ServerID]; ok {
+	rep, inISR := p.isr[p.srv.config.Clustering.ServerID]
+	if inISR {
 		rep.setLatestOffset(p.log.NewestOffset())
 	} else {
 		// This shouldn't happen - a leader should always be in the ISR
-		// (corrupt snapshots, see #354). Don't add it: the ISR is part of the
+		// (corrupt snapshots, see #354, or stale ISR changes applied by
+		// earlier versions). Don't add it here: the ISR is part of the
 		// metadata every server must agree on, which only Raft entries may
-		// change. Leaving the leader out of the commit minimum is safe, it
-		// has every message it commits.
-		p.srv.logger.Warnf("Leader %s not found in ISR for partition %s",
+		// change. Request it through Raft below (until then the leader is
+		// left out of the commit minimum, which is safe: it has every message
+		// it commits, but a minimum ISR size may block commits).
+		p.srv.logger.Warnf("Leader %s not found in ISR for partition %s, requesting to be added",
 			p.srv.config.Clustering.ServerID, p)
 	}
 
 	// Start message processing loop.
 	recvChan := make(chan *nats.Msg, recvChannelSize)
 	p.stopLeader = make(chan struct{})
+	if !inISR {
+		stop := p.stopLeader
+		p.srv.startGoroutine(func() { p.requestLeaderInISR(epoch, stop) })
+	}
 	p.srv.startGoroutineWithArgsWG(func(args ...interface{}) {
 		stop := args[0].(chan struct{})
 		p.messageProcessingLoop(recvChan, stop, epoch)
@@ -1136,7 +1154,8 @@ func (p *partition) stopFollowing() error {
 // A request carries the requester's partition leader epoch. The answer is
 // valid if this server leads in that epoch or a later one (the requester is
 // just behind on the leader change). A server leading in an older epoch is
-// stale. Requests without an epoch (older replicas) are answered if leading.
+// stale. Requests without an epoch (earlier versions, unsupported) aren't
+// answered.
 func (p *partition) handleLeaderOffsetRequest(msg *nats.Msg) {
 	req, err := proto.UnmarshalLeaderEpochOffsetRequest(msg.Data)
 	if err != nil {
@@ -1146,7 +1165,7 @@ func (p *partition) handleLeaderOffsetRequest(msg *nats.Msg) {
 	// Hold the read lock while reading the log so the answer comes from a
 	// log this server is leading, not one it just started following.
 	p.mu.RLock()
-	if !p.isLeading || req.CurrentLeaderEpoch > p.LeaderEpoch {
+	if !p.isLeading || req.CurrentLeaderEpoch == 0 || req.CurrentLeaderEpoch > p.LeaderEpoch {
 		p.mu.RUnlock()
 		return
 	}
@@ -2098,6 +2117,46 @@ func (p *partition) GetReplicas() []string {
 		replicas = append(replicas, replica)
 	}
 	return replicas
+}
+
+// requestLeaderInISR asks the metadata leader to add this server, leading the
+// partition in the given epoch, to the partition's ISR, retrying until it's
+// added, the request is refused for good, or stop is closed.
+func (p *partition) requestLeaderInISR(epoch uint64, stop <-chan struct{}) {
+	backoff := replicaRetryMinBackoff
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		go func() {
+			// Don't hold up the term ending (or server shutdown, which
+			// waits for this goroutine) for the whole timeout.
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		st := p.srv.metadata.ExpandISR(ctx, &proto.ExpandISROp{
+			Stream:       p.Stream,
+			Partition:    p.Id,
+			ReplicaToAdd: p.srv.config.Clustering.ServerID,
+			Leader:       p.srv.config.Clustering.ServerID,
+			LeaderEpoch:  epoch,
+		})
+		cancel()
+		if st == nil {
+			return
+		}
+		if st.Code() == codes.FailedPrecondition {
+			// Already in the ISR, or no longer leading in this epoch.
+			p.srv.logger.Debugf("Not adding leader to ISR for partition %s: %s", p, st.Message())
+			return
+		}
+		p.srv.logger.Warnf("Failed to add leader to ISR for partition %s, retrying: %s", p, st.Message())
+		if !sleepOrStop(stop, backoff) {
+			return
+		}
+		backoff = nextReplicaRetryBackoff(backoff)
+	}
 }
 
 // updateISRLatestOffset updates the given replica's latest log offset. When a

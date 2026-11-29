@@ -216,4 +216,82 @@ func TestBecomeLeaderResetsReplicaOffsets(t *testing.T) {
 	p.updateISRLatestOffset("a", p.log.NewestOffset())
 	time.Sleep(200 * time.Millisecond)
 	require.Equal(t, int64(4), p.log.HighWatermark())
+
+	// Once b reports in this term, it commits.
+	p.updateISRLatestOffset("b", p.log.NewestOffset())
+	deadline := time.Now().Add(5 * time.Second)
+	for p.log.HighWatermark() != p.log.NewestOffset() {
+		require.True(t, time.Now().Before(deadline), "HW didn't advance after b reported")
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Ensure a checked entry whose partition was deleted after its precondition
+// ran is skipped instead of failing (which panics every server).
+func TestCheckedEntryForMissingPartitionSkipped(t *testing.T) {
+	s, _ := newCommitSafetyServer(t)
+	for _, op := range []*proto.RaftLog{
+		changeLeaderOp("b", "a", 5),
+		shrinkOp("b", "a", 5, true),
+		expandOp("b", "a", 5, true),
+	} {
+		switch {
+		case op.ChangeLeaderOp != nil:
+			op.ChangeLeaderOp.Stream = "gone"
+		case op.ShrinkISROp != nil:
+			op.ShrinkISROp.Stream = "gone"
+		default:
+			op.ExpandISROp.Stream = "gone"
+		}
+		_, ok := applyTestOp(t, s, op, 10).(*opSkipped)
+		require.True(t, ok)
+	}
+}
+
+// Ensure a Raft snapshot holds a copy of each partition's metadata, not the
+// live one, which later entries change while the snapshot is persisted.
+func TestSnapshotCopiesPartitionMetadata(t *testing.T) {
+	_, p := newCommitSafetyServer(t)
+	cp := p.snapshotProto()
+	require.NoError(t, p.RemoveFromISR("b"))
+	p.SetEpoch(9)
+	require.ElementsMatch(t, []string{"a", "b", "c"}, cp.Isr)
+	require.Equal(t, uint64(5), cp.Epoch)
+}
+
+// Ensure a leader that isn't in its own ISR asks to be added through Raft
+// rather than adding itself locally.
+func TestLeaderNotInISRRequestsExpand(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	config.Clustering.ReplicaMaxIdleWait = time.Hour
+	server := runServerWithConfig(t, config)
+	defer server.Stop()
+	getMetadataLeader(t, 10*time.Second, server)
+
+	_, err := server.metadata.AddStream(&proto.Stream{
+		Name:    "foo",
+		Subject: "foo",
+		Partitions: []*proto.Partition{{
+			Stream: "foo", Subject: "foo", Id: 0,
+			Replicas: []string{"a", "b"}, Isr: []string{"b"},
+			Leader: "a", LeaderEpoch: 2, Epoch: 2,
+		}},
+	}, false, 2)
+	require.NoError(t, err)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		p := server.metadata.GetPartition("foo", 0)
+		if p != nil {
+			isr := p.GetISR()
+			if len(isr) == 2 {
+				require.ElementsMatch(t, []string{"a", "b"}, isr)
+				return
+			}
+		}
+		require.True(t, time.Now().Before(deadline), "leader never added to its ISR")
+		time.Sleep(50 * time.Millisecond)
+	}
 }

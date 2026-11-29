@@ -729,7 +729,18 @@ func (m *metadataAPI) newPartitionFailoverExpiredHandler(key partitionFailoverKe
 
 func (m *metadataAPI) newPartitionFailoverHandler(key partitionFailoverKey) failoverHandler {
 	return func(ctx context.Context) *status.Status {
-		return m.electNewPartitionLeader(ctx, key.stream, key.partition, key.leader, key.leaderEpoch)
+		st := m.electNewPartitionLeader(ctx, key.stream, key.partition, key.leader, key.leaderEpoch)
+		if st == nil {
+			// That leader is replaced; reports about it are refused from now
+			// on, so its failover would never expire.
+			m.mu.Lock()
+			if f, ok := m.partitionFailovers[key]; ok {
+				f.cancel()
+				delete(m.partitionFailovers, key)
+			}
+			m.mu.Unlock()
+		}
+		return st
 	}
 }
 
@@ -1939,9 +1950,10 @@ func (m *metadataAPI) waitForMetadataLeader(ctx context.Context) (bool, error) {
 			}
 			break
 		}
-		// Wait up to deadline for a metadata leader to be established.
+		// Wait up to deadline for a metadata leader to be established, unless
+		// the context is cancelled.
 		deadline, _ := ctx.Deadline()
-		if time.Now().Before(deadline) {
+		if ctx.Err() == nil && time.Now().Before(deadline) {
 			time.Sleep(2 * time.Millisecond)
 			continue
 		}
@@ -2087,49 +2099,63 @@ func (m *metadataAPI) checkResumeStreamPreconditions(op *proto.RaftLog) error {
 	return nil
 }
 
-// checkShrinkISRPreconditions checks if the partition whose ISR is being
-// shrunk exists. If the stream doesn't exist, it returns ErrStreamNotFound. If
-// the partition doesn't exist, it returns ErrPartitionNotFound. Otherwise, it
-// returns nil.
+// checkShrinkISRPreconditions checks that the partition whose ISR is being
+// shrunk exists (else ErrStreamNotFound or ErrPartitionNotFound), that the
+// requester is still its leader in the same leader epoch, and that the replica
+// is an ISR member other than the leader.
 func (m *metadataAPI) checkShrinkISRPreconditions(op *proto.RaftLog) error {
 	req := op.ShrinkISROp
-	if err := m.partitionExists(req.Stream, req.Partition); err != nil {
+	p, err := m.existingPartition(req.Stream, req.Partition)
+	if err != nil {
 		return err
 	}
-	if problem := isrChangeProblem(m.GetPartition(req.Stream, req.Partition),
-		req.Leader, req.LeaderEpoch, req.ReplicaToRemove, false); problem != "" {
+	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToRemove, false); problem != "" {
 		return errors.New(problem)
 	}
 	return nil
 }
 
-// checkExpandISRPreconditions checks if the partition whose ISR is being
-// expanded exists. If the stream doesn't exist, it returns ErrStreamNotFound.
-// If the partition doesn't exist, it returns ErrPartitionNotFound. Otherwise,
-// it returns nil.
+// existingPartition returns the partition, or ErrStreamNotFound or
+// ErrPartitionNotFound.
+func (m *metadataAPI) existingPartition(streamName string, partitionID int32) (*partition, error) {
+	if err := m.partitionExists(streamName, partitionID); err != nil {
+		return nil, err
+	}
+	p := m.GetPartition(streamName, partitionID)
+	if p == nil {
+		// Removed since partitionExists looked.
+		return nil, ErrPartitionNotFound
+	}
+	return p, nil
+}
+
+// checkExpandISRPreconditions checks that the partition whose ISR is being
+// expanded exists (else ErrStreamNotFound or ErrPartitionNotFound), that the
+// requester is still its leader in the same leader epoch, and that the replica
+// is one of its replicas and not already in the ISR.
 func (m *metadataAPI) checkExpandISRPreconditions(op *proto.RaftLog) error {
 	req := op.ExpandISROp
-	if err := m.partitionExists(req.Stream, req.Partition); err != nil {
+	p, err := m.existingPartition(req.Stream, req.Partition)
+	if err != nil {
 		return err
 	}
-	if problem := isrChangeProblem(m.GetPartition(req.Stream, req.Partition),
-		req.Leader, req.LeaderEpoch, req.ReplicaToAdd, true); problem != "" {
+	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToAdd, true); problem != "" {
 		return errors.New(problem)
 	}
 	return nil
 }
 
-// checkChangeLeaderPreconditions checks if the partition whose leader is being
-// changed exists. If the stream doesn't exist, it returns ErrStreamNotFound.
-// If the partition doesn't exist, it returns ErrPartitionNotFound. Otherwise,
-// it returns nil.
+// checkChangeLeaderPreconditions checks that the partition whose leader is
+// being changed exists (else ErrStreamNotFound or ErrPartitionNotFound), that
+// its leader is still the one being replaced, in the same leader epoch, and
+// that the new leader is in its ISR.
 func (m *metadataAPI) checkChangeLeaderPreconditions(op *proto.RaftLog) error {
 	req := op.ChangeLeaderOp
-	if err := m.partitionExists(req.Stream, req.Partition); err != nil {
+	p, err := m.existingPartition(req.Stream, req.Partition)
+	if err != nil {
 		return err
 	}
-	if problem := leaderChangeProblem(m.GetPartition(req.Stream, req.Partition),
-		req.ExpectedLeader, req.ExpectedLeaderEpoch, req.Leader); problem != "" {
+	if problem := leaderChangeProblem(p, req.ExpectedLeader, req.ExpectedLeaderEpoch, req.Leader); problem != "" {
 		return errors.New(problem)
 	}
 	return nil

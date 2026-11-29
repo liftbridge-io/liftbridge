@@ -51,7 +51,7 @@ message ShrinkISROp {
     string replicaToRemove = 3;
     string leader          = 4;
     uint64 leaderEpoch     = 5;
-    bool   checked         = 6; // Applying checks leader, epoch and ISR membership (unset in entries from earlier versions, which apply unchecked)
+    bool   checked         = 6; // Applying checks the leader and epoch, and that the replica is an ISR member other than the leader (unset in entries from earlier versions, which apply unchecked)
 }
 
 message ExpandISROp {
@@ -60,7 +60,7 @@ message ExpandISROp {
     string replicaToAdd = 3;
     string leader       = 4;
     uint64 leaderEpoch  = 5;
-    bool   checked      = 6; // Applying checks leader, epoch and ISR membership (unset in entries from earlier versions, which apply unchecked)
+    bool   checked      = 6; // Applying checks the leader and epoch, and that the replica is a replica not in the ISR (unset in entries from earlier versions, which apply unchecked)
 }
 
 message DeleteStreamOp {

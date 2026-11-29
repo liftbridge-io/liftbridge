@@ -91,6 +91,28 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   discarded and rebuilt from the log when it opens. Earlier versions can't
   read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
   each partition directory first. Mixed-version clusters aren't supported.
+- **Leader elections and ISR changes can no longer lose committed messages**
+  ([#478](https://github.com/liftbridge-io/liftbridge/issues/478),
+  [#486](https://github.com/liftbridge-io/liftbridge/issues/486)): an
+  election picked its candidate from the ISR before proposing the change and
+  nothing checked it again, so a replica removed from the ISR in between (while
+  the leader committed messages without it) could still become leader; a report
+  about an earlier leader could start an election against a later one; an ISR
+  shrink or expand from a leader that had just been replaced could still apply
+  (a stale shrink could remove the new leader from its own ISR); and a leader
+  re-elected after its followers truncated counted their offsets from its
+  previous term toward the high watermark, committing and acknowledging
+  messages they no longer had. Elections and ISR changes are now validated
+  after the Raft barrier and again when applied (entries written by earlier
+  versions apply as before, so replaying their logs gives the same state), and
+  a leader term counts only offsets its followers report in it (after a leader
+  change, commits wait for each ISR follower's first fetch). A leader that isn't
+  in its own ISR (corrupt snapshots, #354, or stale ISR changes applied by
+  earlier versions) asks to be added through Raft instead of adding itself on
+  one server, and replication requests must carry the current leader epoch.
+  **Upgrading:** stop every server, upgrade, then start them; don't run this
+  version alongside earlier ones (servers would disagree on which metadata
+  changes apply) and don't roll back once it has run.
 - **Leader changes no longer block metadata updates**: follower truncation used
   to run inside the Raft FSM, blocking all metadata changes on the server while
   it waited for the new leader. It now runs in the follower's own goroutine.
