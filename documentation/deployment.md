@@ -109,3 +109,20 @@ To tear down your local environment, run:
 ```shell
 $ make kind-down
 ```
+
+## Shutdown
+
+Liftbridge shuts down gracefully on `SIGTERM` (what `docker stop`, Kubernetes
+and systemd send) and `SIGINT` (Ctrl-C): it stops accepting client requests,
+shuts down its Raft node, closes its streams and exits with status 0, or 1 if
+an error occurred while shutting down. A second `SIGTERM` or `SIGINT` while it
+is shutting down makes it exit immediately with status 1.
+
+When running Liftbridge from a wrapper script, start it with `exec` so it
+receives these signals (a shell running as PID 1 in a container doesn't forward
+them). Under systemd, a shutdown that fails (exit status 1) marks the unit as
+failed.
+
+Applications embedding the server that handle signals themselves can set
+`Config.DisableSignalHandling` so the server doesn't install signal handlers,
+and call `Stop` themselves.

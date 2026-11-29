@@ -14,6 +14,19 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 ## Unreleased
 
 ### Bug Fixes
+- **Graceful shutdown on SIGTERM**: only SIGINT and SIGHUP were handled, so
+  `docker stop`, Kubernetes and systemd (which send SIGTERM) killed the server
+  without shutting it down. SIGTERM now shuts down gracefully like SIGINT, and
+  a second SIGTERM or SIGINT while shutting down exits immediately with status
+  1. The Kubernetes entrypoint script now `exec`s Liftbridge so it receives the
+  signal (bash as PID 1 didn't forward it, and pods waited for SIGKILL).
+  Applications embedding the server that handle signals themselves can set
+  the new `Config.DisableSignalHandling` (Go API only) so the server installs
+  no signal handlers; otherwise SIGTERM now stops the server and exits the
+  process, as SIGINT already did.
+- **SIGHUP without authorization no longer crashes the server**: it
+  dereferenced the authorization enforcer, which only exists when TLS client
+  authorization is configured.
 - **Shutdown races with the Raft FSM**: `Stop` closed every stream before
   shutting down Raft, and didn't wait for Raft to stop before closing its log
   store. Metadata changes could still be applied while (or after) streams were
