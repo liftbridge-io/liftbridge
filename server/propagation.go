@@ -39,6 +39,8 @@ func (s *Server) handlePropagatedRequest(m *nats.Msg) {
 		resp = s.handleExpandISR(req)
 	case proto.Op_REPORT_LEADER:
 		resp = s.handleReportLeader(req)
+	case proto.Op_CHANGE_LEADER:
+		resp = s.handleHandOffPartitionLeader(req)
 	case proto.Op_DELETE_STREAM:
 		resp = s.handleDeleteStream(req)
 	case proto.Op_PAUSE_STREAM:
@@ -101,6 +103,16 @@ func (s *Server) handleReportLeader(req *proto.PropagatedRequest) *proto.Propaga
 		Op: req.Op,
 	}
 	if err := s.metadata.ReportLeader(context.Background(), req.ReportLeaderOp); err != nil {
+		resp.Error = &proto.Error{Code: uint32(err.Code()), Msg: err.Message()}
+	}
+	return resp
+}
+
+func (s *Server) handleHandOffPartitionLeader(req *proto.PropagatedRequest) *proto.PropagatedResponse {
+	resp := &proto.PropagatedResponse{
+		Op: req.Op,
+	}
+	if err := s.metadata.HandOffPartitionLeader(context.Background(), req.ChangeLeaderOp); err != nil {
 		resp.Error = &proto.Error{Code: uint32(err.Code()), Msg: err.Message()}
 	}
 	return resp

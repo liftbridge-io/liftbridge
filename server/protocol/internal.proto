@@ -241,6 +241,7 @@ message PropagatedRequest {
     JoinConsumerGroupOp              joinConsumerGroupOp              = 10;
     LeaveConsumerGroupOp             leaveConsumerGroupOp             = 11;
     ReportConsumerGroupCoordinatorOp reportConsumerGroupCoordinatorOp = 12;
+    ChangeLeaderOp                   changeLeaderOp                   = 13; // Hand off partition leadership (expectedLeader is the requester)
 }
 
 message Error {

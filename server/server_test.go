@@ -54,6 +54,8 @@ func getTestConfig(id string, bootstrap bool, port int) *Config {
 	config.LogSilent = true
 	config.Port = port
 	config.Telemetry.Enabled = false
+	// Tests stop servers to simulate failures; handoff tests enable this.
+	config.Clustering.ShutdownHandoffTimeout = 0
 	return config
 }
 

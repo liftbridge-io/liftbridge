@@ -37,6 +37,7 @@ const (
 	defaultConnectionAddress              = "localhost"
 	defaultReplicaMaxLagTime              = 15 * time.Second
 	defaultReplicaMaxLeaderTimeout        = 15 * time.Second
+	defaultShutdownHandoffTimeout         = 5 * time.Second
 	defaultReplicaMaxIdleWait             = 10 * time.Second
 	defaultReplicationMaxBytes            = 1024 * 1024 // 1MB
 	defaultRaftSnapshots                  = 2
@@ -118,6 +119,7 @@ const (
 	configClusteringRaftMaxQuorumSize       = "clustering.raft.max.quorum.size"
 	configClusteringReplicaMaxLagTime       = "clustering.replica.max.lag.time"
 	configClusteringReplicaMaxLeaderTimeout = "clustering.replica.max.leader.timeout"
+	configClusteringShutdownHandoffTimeout  = "clustering.shutdown.handoff.timeout"
 	configClusteringReplicaMaxIdleWait      = "clustering.replica.max.idle.wait"
 	configClusteringReplicaFetchTimeout     = "clustering.replica.fetch.timeout"
 	configClusteringMinInsyncReplicas       = "clustering.min.insync.replicas"
@@ -187,6 +189,7 @@ var configKeys = map[string]struct{}{
 	configClusteringRaftMaxQuorumSize:          {},
 	configClusteringReplicaMaxLagTime:          {},
 	configClusteringReplicaMaxLeaderTimeout:    {},
+	configClusteringShutdownHandoffTimeout:     {},
 	configClusteringReplicaMaxIdleWait:         {},
 	configClusteringReplicaFetchTimeout:        {},
 	configClusteringMinInsyncReplicas:          {},
@@ -330,9 +333,13 @@ type ClusteringConfig struct {
 	ReplicaMaxLagTime       time.Duration
 	ReplicaMaxLeaderTimeout time.Duration
 	ReplicaFetchTimeout     time.Duration
-	ReplicaMaxIdleWait      time.Duration
-	MinISR                  int
-	ReplicationMaxBytes     int64
+	// ShutdownHandoffTimeout bounds how long a graceful stop spends handing
+	// off the leadership of partitions this server leads (and leaving the ISR
+	// of those it follows) before shutting down. 0 disables it.
+	ShutdownHandoffTimeout time.Duration
+	ReplicaMaxIdleWait     time.Duration
+	MinISR                 int
+	ReplicationMaxBytes    int64
 }
 
 // ActivityStreamConfig contains settings for controlling activity stream
@@ -417,6 +424,7 @@ func NewDefaultConfig() *Config {
 	config.Clustering.Namespace = DefaultNamespace
 	config.Clustering.ReplicaMaxLagTime = defaultReplicaMaxLagTime
 	config.Clustering.ReplicaMaxLeaderTimeout = defaultReplicaMaxLeaderTimeout
+	config.Clustering.ShutdownHandoffTimeout = defaultShutdownHandoffTimeout
 	config.Clustering.ReplicaMaxIdleWait = defaultReplicaMaxIdleWait
 	config.Clustering.ReplicaFetchTimeout = defaultReplicaFetchTimeout
 	config.Clustering.RaftSnapshots = defaultRaftSnapshots
@@ -806,6 +814,9 @@ func parseClusteringConfig(config *Config, v *viper.Viper) error { // nolint: go
 
 	if v.IsSet(configClusteringReplicaMaxLeaderTimeout) {
 		config.Clustering.ReplicaMaxLeaderTimeout = v.GetDuration(configClusteringReplicaMaxLeaderTimeout)
+	}
+	if v.IsSet(configClusteringShutdownHandoffTimeout) {
+		config.Clustering.ShutdownHandoffTimeout = v.GetDuration(configClusteringShutdownHandoffTimeout)
 	}
 
 	if v.IsSet(configClusteringReplicaMaxIdleWait) {

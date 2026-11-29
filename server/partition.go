@@ -174,6 +174,7 @@ type partition struct {
 	isr                           map[string]*replica
 	minISR                        int
 	replicators                   map[string]*replicator
+	recvChan                      chan *nats.Msg // Publishes received in the current leader term, waiting to be appended
 	commitQueue                   *queue.Queue
 	commitCheck                   chan struct{}
 	recovered                     bool
@@ -936,6 +937,7 @@ func (p *partition) becomeLeader(epoch uint64) error {
 
 	// Start message processing loop.
 	recvChan := make(chan *nats.Msg, recvChannelSize)
+	p.recvChan = recvChan
 	p.stopLeader = make(chan struct{})
 	if !inISR {
 		stop := p.stopLeader
@@ -1029,9 +1031,13 @@ func (p *partition) becomeLeader(epoch uint64) error {
 // and replication, and disposing the commit queue. Must be called within the
 // scope of the partition mutex.
 func (p *partition) stopLeading() error {
-	// Unsubscribe from NATS subject.
-	if err := p.sub.Unsubscribe(); err != nil {
-		return err
+	// Unsubscribe from NATS subject (unless a leadership handoff already
+	// did).
+	if p.sub != nil {
+		if err := p.sub.Unsubscribe(); err != nil {
+			return err
+		}
+		p.sub = nil
 	}
 
 	// Unsubscribe from replication subject.
@@ -2274,4 +2280,80 @@ func min(v []int64) (m int64) {
 		}
 	}
 	return
+}
+
+// handoffCandidate returns the ISR member (other than this leader) best suited
+// to take over the leadership when this server shuts down: one its replicator
+// heard from recently, with the highest offset reported in this term, at or
+// past the HW. It returns "" if there's none, and the leader epoch.
+func (p *partition) handoffCandidate() (string, uint64) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.isLeading {
+		return "", 0
+	}
+	var (
+		self       = p.srv.config.Clustering.ServerID
+		hw         = p.log.HighWatermark()
+		recent     = p.srv.config.Clustering.ReplicaMaxIdleWait + time.Second
+		best       string
+		bestOffset int64 = -1
+	)
+	for id, rep := range p.isr {
+		if id == self {
+			continue
+		}
+		r, ok := p.replicators[id]
+		if !ok || !r.fetchedRecently(recent) {
+			continue
+		}
+		offset := rep.getLatestOffset()
+		if offset < hw || offset <= bestOffset {
+			continue
+		}
+		best, bestOffset = id, offset
+	}
+	return best, p.LeaderEpoch
+}
+
+// drainForHandoff stops taking publishes for the partition in the given leader
+// epoch and waits, until ctx is done, for those already received to be
+// appended and committed, so that handing off the leadership loses as few
+// messages as possible. It returns false if this server no longer leads the
+// partition in that epoch.
+func (p *partition) drainForHandoff(ctx context.Context, epoch uint64) bool {
+	p.mu.Lock()
+	if !p.isLeading || p.LeaderEpoch != epoch {
+		p.mu.Unlock()
+		return false
+	}
+	if p.sub != nil {
+		if err := p.sub.Unsubscribe(); err != nil {
+			p.srv.logger.Warnf("Failed to stop taking publishes for partition %s: %v", p, err)
+		}
+		p.sub = nil
+	}
+	recvChan := p.recvChan
+	p.mu.Unlock()
+
+	// Wait for the received publishes to be appended (the buffer is empty
+	// and the log end stays put), then for them to be committed.
+	var (
+		lastEnd     = p.log.NewestOffset()
+		stableSince = time.Now()
+	)
+	for {
+		end := p.log.NewestOffset()
+		if end != lastEnd || len(recvChan) > 0 {
+			lastEnd, stableSince = end, time.Now()
+		}
+		if time.Since(stableSince) >= 100*time.Millisecond && p.log.HighWatermark() >= end {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return true
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }

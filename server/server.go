@@ -63,6 +63,8 @@ type authzEnforcer struct {
 // Server is the main Liftbridge object. Create it by calling New or
 // RunServerWithConfig.
 type Server struct {
+	started            int32     // Atomic: Start completed
+	handoffOnce        sync.Once // Hands off partition leadership on the first Stop
 	config             *Config
 	listener           net.Listener
 	port               int
@@ -231,12 +233,19 @@ func (s *Server) Start() (err error) {
 		s.telemetry.Start()
 	}
 
+	atomic.StoreInt32(&s.started, 1)
 	return nil
 }
 
 // Stop will attempt to gracefully shut the Server down by signaling the stop
 // and waiting for all goroutines to return.
 func (s *Server) Stop() error {
+	// Hand off partition leadership first, while Raft, NATS and the
+	// partitions still run. Only once, and only if Start completed.
+	if atomic.LoadInt32(&s.started) == 1 {
+		s.handoffOnce.Do(s.handOffLeadership)
+	}
+
 	health.SetNotServing()
 
 	// Stop telemetry collector.

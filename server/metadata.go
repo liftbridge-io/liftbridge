@@ -729,7 +729,7 @@ func (m *metadataAPI) newPartitionFailoverExpiredHandler(key partitionFailoverKe
 
 func (m *metadataAPI) newPartitionFailoverHandler(key partitionFailoverKey) failoverHandler {
 	return func(ctx context.Context) *status.Status {
-		st := m.electNewPartitionLeader(ctx, key.stream, key.partition, key.leader, key.leaderEpoch)
+		st := m.electNewPartitionLeader(ctx, key.stream, key.partition, key.leader, key.leaderEpoch, "")
 		if st == nil {
 			// That leader is replaced; reports about it are refused from now
 			// on, so its failover would never expire.
@@ -1640,7 +1640,7 @@ func (m *metadataAPI) getClusterServerIDs() ([]string, error) {
 // earlier leader must not depose a later one), if there's no other ISR
 // member, or if this server is not the metadata leader.
 func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, stream string, partitionID int32,
-	expectedLeader string, expectedEpoch uint64) *status.Status {
+	expectedLeader string, expectedEpoch uint64, candidate string) *status.Status {
 
 	partition := m.GetPartition(stream, partitionID)
 	if partition == nil {
@@ -1669,8 +1669,12 @@ func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, stream string
 		return status.New(codes.FailedPrecondition, "No ISR candidates")
 	}
 
-	// Select a new leader.
-	leader := m.selectPartitionLeader(candidates)
+	// Select a new leader, unless the caller chose one (it must be an ISR
+	// member; the precondition checks it again).
+	leader := candidate
+	if leader == "" {
+		leader = m.selectPartitionLeader(candidates)
+	}
 
 	// Replicate leader change through Raft. The precondition (after a
 	// barrier, serialized with other operations) and applying the entry
@@ -1700,6 +1704,34 @@ func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, stream string
 	}
 
 	return nil
+}
+
+// HandOffPartitionLeader moves the leadership of a partition from its current
+// leader, which requests it (op.ExpectedLeader, in op.ExpectedLeaderEpoch),
+// to op.Leader, which must be in the ISR, if this server is the metadata
+// leader. If it is not, it forwards the request to the leader. A server
+// shutting down uses it to hand off the partitions it leads. Propagated
+// requests carry no sender identity: any server in the cluster could send
+// one, as with other propagated operations.
+func (m *metadataAPI) HandOffPartitionLeader(ctx context.Context, op *proto.ChangeLeaderOp) *status.Status {
+	if !m.IsLeader() {
+		propagate := &proto.PropagatedRequest{
+			Op:             proto.Op_CHANGE_LEADER,
+			ChangeLeaderOp: op,
+		}
+		_, isLeader, st := m.propagateRequest(ctx, propagate)
+		if st != nil {
+			return st
+		}
+		if !isLeader {
+			return nil
+		}
+	}
+	if op.Leader == "" || op.ExpectedLeader == "" || op.ExpectedLeaderEpoch == 0 {
+		return status.New(codes.InvalidArgument, "Leader handoff needs the new leader and the current leader and epoch")
+	}
+	return m.electNewPartitionLeader(ctx, op.Stream, op.Partition, op.ExpectedLeader,
+		op.ExpectedLeaderEpoch, op.Leader)
 }
 
 // electNewGroupCoordinator selects a new coordinator for the given consumer
