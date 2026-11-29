@@ -53,13 +53,23 @@ type CommitLog interface {
 	// HighWatermark returns the high watermark for the log.
 	HighWatermark() int64
 
-	// NewLeaderEpoch indicates the log is entering a new leader epoch.
+	// NewLeaderEpoch records that the given leader epoch starts at the next
+	// offset, if it's newer than the log's latest epoch. A new leader calls it
+	// before answering leader epoch offset requests, so its answers about
+	// earlier epochs don't change when it writes its first message.
 	NewLeaderEpoch(epoch uint64) error
 
-	// LastOffsetForLeaderEpoch returns the start offset of the first leader
-	// epoch larger than the provided one or the log end offset if the current
-	// epoch equals the provided one.
-	LastOffsetForLeaderEpoch(epoch uint64) int64
+	// LastOffsetForLeaderEpoch returns the largest leader epoch in the log
+	// that is at most the given one, and the last offset (inclusive) of that
+	// epoch: the offset before the next epoch's start offset, or the log end
+	// offset if it's the latest epoch. If no epoch in the log is at most the
+	// given one (or the log has no epochs), it returns epoch 0, which is never
+	// a real leader epoch, and the offset before the log's first epoch (or the
+	// log end offset). An epoch's start offset is the offset after the last
+	// message of the epoch before it (where compaction removed messages, a
+	// replica may record an earlier start than the leader did, never a later
+	// one), or the log's start offset for its oldest epoch.
+	LastOffsetForLeaderEpoch(epoch uint64) (uint64, int64)
 
 	// LastLeaderEpoch returns the latest leader epoch for the log.
 	LastLeaderEpoch() uint64

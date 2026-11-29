@@ -2,8 +2,12 @@ package commitlog
 
 import (
 	"context"
+	"fmt"
+	"math/rand"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,7 +251,7 @@ func TestCleanerDeleteLeaderEpochOffsets(t *testing.T) {
 	defer cleanup()
 
 	require.Equal(t, uint64(0), l.LastLeaderEpoch())
-	require.Equal(t, int64(-1), l.LastOffsetForLeaderEpoch(0))
+	requireEpochEnd(t, l, 0, 0, -1)
 
 	// Add some messages.
 	for i := 0; i < 5; i++ {
@@ -281,10 +285,10 @@ func TestCleanerDeleteLeaderEpochOffsets(t *testing.T) {
 
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 0, 0, -1)
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 
 	// Force a clean.
 	require.NoError(t, l.Clean())
@@ -294,15 +298,24 @@ func TestCleanerDeleteLeaderEpochOffsets(t *testing.T) {
 	require.Equal(t, int64(14), l.NewestOffset())
 	require.Equal(t, 1, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	// Epochs 1 and 2 are gone: no epoch at or below them (epoch 0), ending
+	// before the first remaining epoch.
+	requireEpochEnd(t, l, 0, 0, 9)
+	requireEpochEnd(t, l, 1, 0, 9)
+	requireEpochEnd(t, l, 2, 0, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 }
 
-// Ensure Clean replaces leader epoch offsets in the cache when segments are
-// compacted.
-func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
+func requireEpochEnd(t *testing.T, l *commitLog, epoch, wantEpoch uint64, wantEnd int64) {
+	t.Helper()
+	gotEpoch, gotEnd := l.LastOffsetForLeaderEpoch(epoch)
+	require.Equal(t, wantEpoch, gotEpoch, "epoch for %d", epoch)
+	require.Equal(t, wantEnd, gotEnd, "end offset for %d", epoch)
+}
+
+// Ensure compaction doesn't move leader epoch start offsets to the first
+// message of each epoch that survives it: followers truncate against them.
+func TestCleanerKeepsLeaderEpochOffsetsOnCompaction(t *testing.T) {
 	l, cleanup := setupWithOptions(t, Options{
 		Path:            tempDir(t),
 		MaxSegmentBytes: 6,
@@ -312,7 +325,7 @@ func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
 	defer cleanup()
 
 	require.Equal(t, uint64(0), l.LastLeaderEpoch())
-	require.Equal(t, int64(-1), l.LastOffsetForLeaderEpoch(0))
+	requireEpochEnd(t, l, 0, 0, -1)
 
 	// Add some messages.
 	for i := 0; i < 5; i++ {
@@ -352,10 +365,9 @@ func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
 
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 
 	// Force a clean.
 	require.NoError(t, l.Clean())
@@ -363,12 +375,15 @@ func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
 	require.Equal(t, 3, len(l.Segments()))
 	require.Equal(t, int64(4), l.OldestOffset())
 	require.Equal(t, int64(14), l.NewestOffset())
+	// Epoch 1's messages before the oldest remaining offset are gone, so its
+	// start moves to it; epochs 2 and 3 keep their starts (5 and 10) even
+	// though compaction removed their first messages.
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(4), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(9), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 0, 0, 3)
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 }
 
 // Ensure EarliestOffsetAfterTimestamp returns the earliest offset whose
@@ -537,18 +552,60 @@ func TestTruncate(t *testing.T) {
 	require.Equal(t, int64(14), l.NewestOffset())
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 0, 0, -1)
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 
 	require.NoError(t, l.Truncate(7))
 
 	require.Equal(t, int64(6), l.NewestOffset())
 	require.Equal(t, 2, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(2), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 6)
+	requireEpochEnd(t, l, 3, 2, 6)
+
+	// Truncating past the end leaves messages alone but drops epochs that
+	// start at or after the offset.
+	require.NoError(t, l.leaderEpochCache.Assign(9, 8))
+	require.NoError(t, l.Truncate(8))
+	require.Equal(t, int64(6), l.NewestOffset())
+	require.Equal(t, 2, len(l.leaderEpochCache.epochOffsets))
+	require.Equal(t, uint64(2), l.LastLeaderEpoch())
+}
+
+// Ensure a version 0 leader epoch checkpoint is discarded when the log opens
+// and the cache is rebuilt from the messages, with every epoch starting at its
+// first message.
+func TestLeaderEpochCheckpointV0Rebuilt(t *testing.T) {
+	dir := tempDir(t)
+	defer remove(t, dir)
+	opts := Options{Path: dir, MaxSegmentBytes: 64}
+	l, err := New(opts)
+	require.NoError(t, err)
+	for i, epoch := range []uint64{1, 1, 4, 4, 4, 9} {
+		_, err := l.Append([]*Message{{
+			Value: []byte(strconv.Itoa(i)), Timestamp: time.Now().UnixNano(), LeaderEpoch: epoch,
+		}})
+		require.NoError(t, err)
+	}
+	require.NoError(t, l.Close())
+
+	// What an earlier leader wrote: epochs it led start one offset early.
+	path := filepath.Join(dir, leaderEpochFileName)
+	require.NoError(t, os.WriteFile(path, []byte("0\n3\n1 -1\n4 1\n9 4\n"), 0o644))
+
+	l2, err := New(opts)
+	require.NoError(t, err)
+	cl := l2.(*commitLog)
+	defer cl.Close()
+	requireEpochEnd(t, cl, 1, 1, 1)
+	requireEpochEnd(t, cl, 4, 4, 4)
+	requireEpochEnd(t, cl, 9, 9, 5)
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "1\n3\n1 0\n4 2\n9 5\n", string(b))
 }
 
 // Ensure NotifyLEO returns a closed channel when the given offset is not the
@@ -820,4 +877,224 @@ func TestTruncateClosedLog(t *testing.T) {
 	require.NoError(t, err)
 	defer l.Close()
 	require.Equal(t, int64(9), l.NewestOffset())
+}
+
+func appendEpochs(t *testing.T, l CommitLog, epochs ...uint64) {
+	for _, epoch := range epochs {
+		_, err := l.Append([]*Message{{
+			Key:         []byte(strconv.Itoa(int(l.NewestOffset() + 1))),
+			Value:       []byte("v"),
+			Timestamp:   time.Now().UnixNano(),
+			LeaderEpoch: epoch,
+		}})
+		require.NoError(t, err)
+	}
+}
+
+// Ensure NewLeaderEpoch assigns the epoch at the next offset, so answers about
+// earlier epochs are fixed before the new leader writes anything, and that
+// it ignores epochs that aren't newer.
+func TestNewLeaderEpoch(t *testing.T) {
+	l, cleanup := setupWithOptions(t, Options{Path: tempDir(t), MaxSegmentBytes: 64})
+	defer l.Close()
+	defer cleanup()
+
+	appendEpochs(t, l, 3, 3, 3)
+	require.NoError(t, l.NewLeaderEpoch(7))
+	requireEpochEnd(t, l, 3, 3, 2)
+	requireEpochEnd(t, l, 7, 7, 2)
+	requireEpochEnd(t, l, 100, 7, 2)
+
+	// The leader's first write in the epoch doesn't change the answers about
+	// earlier epochs.
+	appendEpochs(t, l, 7, 7)
+	requireEpochEnd(t, l, 3, 3, 2)
+	requireEpochEnd(t, l, 7, 7, 4)
+
+	require.NoError(t, l.NewLeaderEpoch(7))
+	require.NoError(t, l.NewLeaderEpoch(5))
+	require.Equal(t, 2, len(l.leaderEpochCache.epochOffsets))
+}
+
+// Ensure a replica appending a range with offset gaps (fetched from a
+// compacted leader) assigns a new epoch after its previous message, not at
+// the epoch's first message it received.
+func TestAppendMessageSetEpochAfterGap(t *testing.T) {
+	src, cleanupSrc := setupWithOptions(t, Options{Path: tempDir(t), MaxSegmentBytes: 1 << 20})
+	defer src.Close()
+	defer cleanupSrc()
+	appendEpochs(t, src, 1, 1, 1, 2, 2, 2, 2, 3)
+
+	dst, cleanupDst := setupWithOptions(t, Options{Path: tempDir(t), MaxSegmentBytes: 1 << 20})
+	defer dst.Close()
+	defer cleanupDst()
+
+	// Copy offsets 0..1 and 5..7: epoch 2's first messages (3, 4) and the
+	// last epoch-1 message (2) are missing, as after compaction.
+	r, err := src.NewReader(0, true)
+	require.NoError(t, err)
+	headers := make([]byte, msgSetHeaderLen)
+	for i := 0; i < 8; i++ {
+		m, offset, _, _, err := r.ReadMessage(context.Background(), headers)
+		require.NoError(t, err)
+		if offset >= 2 && offset <= 4 {
+			continue
+		}
+		_, err = dst.AppendMessageSet(append(append([]byte{}, headers...), m...))
+		require.NoError(t, err)
+	}
+	// Epoch 2 starts after offset 1 (the gap's start), not at 5.
+	requireEpochEnd(t, dst, 1, 1, 1)
+	requireEpochEnd(t, dst, 2, 2, 6)
+	requireEpochEnd(t, dst, 3, 3, 7)
+}
+
+// Ensure reopening a compacted log doesn't move the start of an epoch whose
+// first messages were compacted away.
+func TestReopenCompactedLogKeepsEpochStart(t *testing.T) {
+	msg := func(i int, epoch uint64) []*Message {
+		return []*Message{{
+			Key: []byte(fmt.Sprintf("k%d", i%8)), Value: []byte(fmt.Sprintf("%02d", i)),
+			Timestamp: 1, LeaderEpoch: epoch,
+		}}
+	}
+	// Size segments to hold exactly 8 messages.
+	probeDir := tempDir(t)
+	defer remove(t, probeDir)
+	probe, err := New(Options{Path: probeDir})
+	require.NoError(t, err)
+	_, err = probe.Append(msg(0, 1))
+	require.NoError(t, err)
+	size := probe.(*commitLog).activeSegment().Position()
+	require.NoError(t, probe.Close())
+
+	dir := tempDir(t)
+	defer remove(t, dir)
+	opts := Options{Path: dir, MaxSegmentBytes: 8 * size, Compact: true}
+	l, err := New(opts)
+	require.NoError(t, err)
+	// Segment 1: epoch 3 at 0..3, epoch 5 at 4..7. Segment 2 supersedes keys
+	// of 0..5, so compaction leaves only 6 and 7 in segment 1.
+	for i := 0; i < 14; i++ {
+		epoch := uint64(5)
+		if i < 4 {
+			epoch = 3
+		}
+		_, err := l.Append(msg(i, epoch))
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(8), l.(*commitLog).Segments()[1].BaseOffset)
+	l.SetHighWatermark(l.NewestOffset())
+	require.NoError(t, l.Clean())
+	require.Equal(t, int64(6), l.OldestOffset())
+	requireEpochEnd(t, l.(*commitLog), 3, 3, 3)
+	require.NoError(t, l.Close())
+
+	l2, err := New(opts)
+	require.NoError(t, err)
+	defer l2.Close()
+	requireEpochEnd(t, l2.(*commitLog), 3, 3, 3)
+	requireEpochEnd(t, l2.(*commitLog), 5, 5, 13)
+}
+
+// Ensure repairLeaderEpochs rebuilds the same epoch starts as appending did,
+// across many segments and epochs (it binary-searches segments for epoch
+// changes), including epochs whose first messages were compacted away.
+func TestRepairLeaderEpochsMatchesAppend(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for round := 0; round < 20; round++ {
+		dir := tempDir(t)
+		opts := Options{Path: dir, MaxSegmentBytes: int64(64 + rng.Intn(400)), Compact: true}
+		l, err := New(opts)
+		require.NoError(t, err)
+		cl := l.(*commitLog)
+		epoch := uint64(1 + rng.Intn(3))
+		for i := 0; i < 200; i++ {
+			if rng.Intn(15) == 0 {
+				epoch += uint64(1 + rng.Intn(4))
+			}
+			_, err := l.Append([]*Message{{
+				Key: []byte(strconv.Itoa(rng.Intn(20))), Value: []byte("v"),
+				Timestamp: time.Now().UnixNano(), LeaderEpoch: epoch,
+			}})
+			require.NoError(t, err)
+		}
+		if round%2 == 0 {
+			l.SetHighWatermark(l.NewestOffset())
+			require.NoError(t, l.Clean())
+		}
+		want := cl.leaderEpochCache.epochOffsets
+		require.NoError(t, l.Close())
+
+		// Drop the checkpoint (or keep only its first entries) and reopen.
+		path := filepath.Join(dir, leaderEpochFileName)
+		keep := rng.Intn(len(want) + 1)
+		content := fmt.Sprintf("1\n%d\n", keep)
+		for _, e := range want[:keep] {
+			content += fmt.Sprintf("%d %d\n", e.leaderEpoch, e.startOffset)
+		}
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+		l2, err := New(opts)
+		require.NoError(t, err)
+		got := l2.(*commitLog).leaderEpochCache.epochOffsets
+		// Kept entries stay as they were; the rest are rebuilt from the log
+		// (epochs whose messages were all compacted can't be recovered).
+		expected := append([]*epochOffset{}, want[:keep]...)
+		for _, e := range rebuiltEpochs(t, l2.(*commitLog)) {
+			if keep == 0 || e.leaderEpoch > want[keep-1].leaderEpoch {
+				// No earlier than the latest epoch's start (it may have lost
+				// all its messages to compaction).
+				if n := len(expected); n > 0 && e.startOffset < expected[n-1].startOffset {
+					e.startOffset = expected[n-1].startOffset
+				}
+				expected = append(expected, e)
+			}
+		}
+		require.Equal(t, fmtEpochs(expected), fmtEpochs(got), "round %d keep %d of %s", round, keep, fmtEpochs(want))
+		// Against what appending recorded: the same without compaction; with
+		// it, no epoch starts later than appending had it (earlier is the
+		// safe direction: followers truncate more, never less).
+		if round%2 == 1 {
+			require.Equal(t, fmtEpochs(want), fmtEpochs(got), "round %d keep %d", round, keep)
+		}
+		for _, g := range got {
+			for _, w := range want {
+				if w.leaderEpoch == g.leaderEpoch {
+					require.LessOrEqual(t, g.startOffset, w.startOffset,
+						"round %d: epoch %d starts later than appended", round, g.leaderEpoch)
+				}
+			}
+		}
+		require.NoError(t, l2.Close())
+		remove(t, dir)
+	}
+}
+
+// rebuiltEpochs reads the whole log and returns each epoch with a message in
+// it, starting after the previous message (the first at the log's start).
+func rebuiltEpochs(t *testing.T, l *commitLog) []*epochOffset {
+	r, err := l.NewReader(0, true)
+	require.NoError(t, err)
+	headers := make([]byte, msgSetHeaderLen)
+	var epochs []*epochOffset
+	prev := l.segments[0].BaseOffset - 1
+	for prev < l.NewestOffset() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, offset, _, epoch, err := r.ReadMessage(ctx, headers)
+		cancel()
+		require.NoError(t, err)
+		if len(epochs) == 0 || epoch > epochs[len(epochs)-1].leaderEpoch {
+			epochs = append(epochs, &epochOffset{leaderEpoch: epoch, startOffset: prev + 1})
+		}
+		prev = offset
+	}
+	return epochs
+}
+
+func fmtEpochs(epochs []*epochOffset) string {
+	var b strings.Builder
+	for _, e := range epochs {
+		fmt.Fprintf(&b, "%d@%d ", e.leaderEpoch, e.startOffset)
+	}
+	return b.String()
 }

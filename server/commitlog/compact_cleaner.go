@@ -38,19 +38,15 @@ func newCompactCleaner(opts compactCleanerOptions) *compactCleaner {
 // Compact performs log compaction by rewriting segments such that they contain
 // only the last message for a given key. Compaction is applied to all segments
 // up to but excluding the active (last) segment or the provided HW, whichever
-// comes first. This returns the compacted segments and a leaderEpochCache
-// containing the earliest offsets for each leader epoch or nil if nothing was
-// compacted.
-func (c *compactCleaner) Compact(hw int64, segments []*segment) ([]*segment,
-	*leaderEpochCache, error) {
-
+// comes first. This returns the compacted segments.
+func (c *compactCleaner) Compact(hw int64, segments []*segment) ([]*segment, error) {
 	if len(segments) <= 1 {
-		return segments, nil, nil
+		return segments, nil
 	}
 
 	c.Logger.Debugf("Compacting log %s", c.Name)
 	before := time.Now()
-	compacted, epochCache, removed, err := c.compact(hw, segments)
+	compacted, removed, err := c.compact(hw, segments)
 	if err == nil {
 		c.Logger.Debugf("Finished compacting log %s\n"+
 			"\tMessages Removed: %d\n"+
@@ -59,7 +55,7 @@ func (c *compactCleaner) Compact(hw int64, segments []*segment) ([]*segment,
 			c.Name, removed, len(segments), len(compacted), time.Since(before))
 	}
 
-	return compacted, epochCache, errors.Wrap(err, "failed to compact log")
+	return compacted, errors.Wrap(err, "failed to compact log")
 
 }
 
@@ -82,15 +78,12 @@ func (k *keyOffset) get() int64 {
 	return k.offset
 }
 
-func (c *compactCleaner) compact(hw int64, segments []*segment) ([]*segment,
-	*leaderEpochCache, int, error) {
-
+func (c *compactCleaner) compact(hw int64, segments []*segment) ([]*segment, int, error) {
 	// Compact messages up to the last segment or HW, whichever is first, by
 	// scanning keys and retaining only the latest.
 	// TODO: Implement option for configuring minimum compaction lag.
 	var (
 		compacted  = make([]*segment, 0, len(segments))
-		epochCache = newLeaderEpochCacheNoFile(c.Name, c.Logger)
 		removed    = 0
 		keyOffsets = c.scanKeys(hw, segments)
 	)
@@ -98,9 +91,9 @@ func (c *compactCleaner) compact(hw int64, segments []*segment) ([]*segment,
 	// Write new segments. Skip the last segment since we will not compact it.
 	// TODO: Join segments that are below the bytes limit.
 	for _, seg := range segments[:len(segments)-1] {
-		cleaned, msgsRemoved, err := c.cleanSegment(seg, keyOffsets, hw, epochCache)
+		cleaned, msgsRemoved, err := c.cleanSegment(seg, keyOffsets, hw)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, 0, err
 		}
 		if cleaned != nil {
 			compacted = append(compacted, cleaned)
@@ -109,25 +102,12 @@ func (c *compactCleaner) compact(hw int64, segments []*segment) ([]*segment,
 	}
 
 	// Add the last segment back in to the compacted list.
-	last := segments[len(segments)-1]
-	compacted = append(compacted, last)
+	compacted = append(compacted, segments[len(segments)-1])
 
-	// Maintain start offset for each new leader epoch for the last segment.
-	ss := newSegmentScanner(last)
-	for ms, _, err := ss.Scan(); err == nil; ms, _, err = ss.Scan() {
-		leaderEpoch := ms.LeaderEpoch()
-		if leaderEpoch > epochCache.LastLeaderEpoch() {
-			if err := epochCache.Assign(leaderEpoch, ms.Offset()); err != nil {
-				return nil, nil, 0, err
-			}
-		}
-	}
-
-	return compacted, epochCache, removed, nil
+	return compacted, removed, nil
 }
 
-func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int64,
-	epochCache *leaderEpochCache) (*segment, int, error) {
+func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int64) (*segment, int, error) {
 
 	cleaned, err := seg.Cleaned()
 	if err != nil {
@@ -141,7 +121,6 @@ func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int
 		var (
 			offset       = ms.Offset()
 			key          = ms.Message().Key()
-			leaderEpoch  = ms.LeaderEpoch()
 			latest, ok   = keyOffsets.Load(string(key))
 			latestOffset int64
 		)
@@ -155,12 +134,6 @@ func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int
 			entries := entriesForMessageSet(cleaned.Position(), ms)
 			if err := cleaned.WriteMessageSet(ms, entries); err != nil {
 				return nil, removed, err
-			}
-			// Maintain start offset for each new leader epoch.
-			if leaderEpoch > epochCache.LastLeaderEpoch() {
-				if err := epochCache.Assign(leaderEpoch, offset); err != nil {
-					return nil, removed, err
-				}
 			}
 		} else {
 			removed++

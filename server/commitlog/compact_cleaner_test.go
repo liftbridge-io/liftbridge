@@ -23,10 +23,9 @@ type expectedMsg struct {
 func TestCompactCleanerNoSegments(t *testing.T) {
 	opts := compactCleanerOptions{Name: "foo", Logger: noopLogger()}
 	cleaner := newCompactCleaner(opts)
-	segments, epochCache, err := cleaner.Compact(0, nil)
+	segments, err := cleaner.Compact(0, nil)
 	require.NoError(t, err)
 	require.Nil(t, segments)
-	require.Nil(t, epochCache)
 }
 
 // Ensure Compact is a no-op when there is one segment.
@@ -37,10 +36,9 @@ func TestCompactCleanerOneSegment(t *testing.T) {
 	defer remove(t, dir)
 
 	expected := []*segment{createSegment(t, dir, 0, 100)}
-	actual, epochCache, err := cleaner.Compact(0, expected)
+	actual, err := cleaner.Compact(0, expected)
 	require.NoError(t, err)
 	require.Equal(t, expected, actual)
-	require.Nil(t, epochCache)
 }
 
 // Ensure Compact retains only the latest message for each key up to the last

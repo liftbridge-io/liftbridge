@@ -141,8 +141,10 @@ func New(opts Options) (CommitLog, error) {
 	}
 
 	// The earliest leader epoch may not be flushed during a hard failure.
-	// Recover it here.
-	if err := l.leaderEpochCache.ClearEarliest(l.OldestOffset()); err != nil {
+	// Recover it here. Use the first segment's base offset, as Clean does,
+	// not its first message: compaction may have removed the messages at the
+	// start of an epoch, and that must not move the epoch's start.
+	if err := l.leaderEpochCache.ClearEarliest(l.segments[0].BaseOffset); err != nil {
 		return nil, err
 	}
 
@@ -244,7 +246,7 @@ func (l *commitLog) open() error {
 	// leader's HW before fetching the data.)
 	if newest := l.NewestOffset(); recoveryTruncated && l.hw > newest {
 		l.Logger.Warnf("High watermark %d of log %s is past its end, lowering it to %d",
-			l.hw, l.name, newest)
+			l.hw, l.Name, newest)
 		l.hw = newest
 		// Persist it now: if the process died before the next checkpoint,
 		// the next open wouldn't truncate anything and would keep the old HW.
@@ -305,6 +307,7 @@ func (l *commitLog) AppendMessageSet(ms []byte) ([]int64, error) {
 }
 
 func (l *commitLog) append(segment *segment, ms []byte, entries []*entry) ([]int64, error) {
+	prevOffset := segment.NextOffset() - 1
 	if err := segment.WriteMessageSet(ms, entries); err != nil {
 		return nil, err
 	}
@@ -315,12 +318,16 @@ func (l *commitLog) append(segment *segment, ms []byte, entries []*entry) ([]int
 	for i, entry := range entries {
 		// Check if message is in a new leader epoch.
 		if entry.LeaderEpoch > lastLeaderEpoch {
-			// If it is, we need to assign the epoch offset.
-			if err := l.leaderEpochCache.Assign(entry.LeaderEpoch, entry.Offset); err != nil {
+			// The epoch starts after the previous message, not at this one:
+			// a follower replicating a compacted range receives offsets with
+			// gaps, and the epoch's first messages may be the removed ones.
+			// Every replica must agree on where an epoch starts.
+			if err := l.leaderEpochCache.AssignAfterGap(entry.LeaderEpoch, prevOffset+1); err != nil {
 				return nil, err
 			}
 			lastLeaderEpoch = entry.LeaderEpoch
 		}
+		prevOffset = entry.Offset
 		offsets[i] = entry.Offset
 	}
 	return offsets, nil
@@ -512,20 +519,31 @@ func (l *commitLog) HighWatermark() int64 {
 	return l.hw
 }
 
-// NewLeaderEpoch indicates the log is entering a new leader epoch.
+// NewLeaderEpoch records that the given leader epoch starts at the next
+// offset, if it's newer than the log's latest epoch. It must not run
+// concurrently with appends.
 func (l *commitLog) NewLeaderEpoch(epoch uint64) error {
-	return l.leaderEpochCache.Assign(epoch, l.NewestOffset())
+	if epoch <= l.leaderEpochCache.LastLeaderEpoch() {
+		return nil
+	}
+	return l.leaderEpochCache.Assign(epoch, l.activeSegment().NextOffset())
 }
 
-// LastOffsetForLeaderEpoch returns the start offset of the first leader epoch
-// larger than the provided one or the log end offset if the current epoch
-// equals the provided one.
-func (l *commitLog) LastOffsetForLeaderEpoch(epoch uint64) int64 {
-	offset := l.leaderEpochCache.LastOffsetForLeaderEpoch(epoch)
-	if offset == -1 {
-		offset = l.activeSegment().NextOffset() - 1
+// LastOffsetForLeaderEpoch returns the largest leader epoch in the log that
+// is at most the given one, and that epoch's last offset (inclusive): the
+// offset before the next epoch's start offset, or the log end offset if it's
+// the latest epoch. If no epoch in the log is at most the given one, it
+// returns epoch 0 and the offset before the log's first epoch; if the log has
+// no epochs, epoch 0 and the log end offset.
+func (l *commitLog) LastOffsetForLeaderEpoch(epoch uint64) (uint64, int64) {
+	found, nextStart, ok := l.leaderEpochCache.epochEnd(epoch)
+	if !ok {
+		return 0, l.activeSegment().NextOffset() - 1
 	}
-	return offset
+	if nextStart == -1 {
+		return found, l.activeSegment().NextOffset() - 1
+	}
+	return found, nextStart - 1
 }
 
 // LastLeaderEpoch returns the latest leader epoch for the log.
@@ -604,10 +622,14 @@ func (l *commitLog) Truncate(offset int64) error {
 	if l.IsClosed() {
 		return ErrCommitLogClosed
 	}
+	// Nothing to truncate, but drop leader epochs that start at or after the
+	// offset (e.g. left by messages that were discarded on recovery).
+	if offset >= l.activeSegment().NextOffset() {
+		return l.leaderEpochCache.ClearLatest(offset)
+	}
 	seg, idx := findSegment(l.segments, offset)
 	if seg == nil {
-		// Nothing to truncate.
-		return nil
+		return l.leaderEpochCache.ClearLatest(offset)
 	}
 
 	// Delete all following segments.
@@ -802,61 +824,43 @@ func (l *commitLog) Clean() error {
 	l.mu.RLock()
 	oldSegments := l.segments
 	l.mu.RUnlock()
-	cleaned, epochCache, err := l.clean(oldSegments)
+	cleaned, err := l.clean(oldSegments)
 	if err != nil {
 		return err
 	}
 	l.mu.Lock()
 	newSegments := l.segments
 	if len(newSegments) > len(oldSegments) {
-		// New segments were added while cleaning. Rebase the new segments onto
-		// the cleaned ones.
-		rebase := newSegments[len(oldSegments):]
-		cleaned = l.rebaseSegments(rebase, cleaned, epochCache)
+		// New segments were added while cleaning. Add them to the cleaned
+		// ones.
+		cleaned = append(cleaned, newSegments[len(oldSegments):]...)
 	}
 	l.segments = cleaned
-	// Update the leader epoch offset cache to account for deleted segments. If
-	// compaction ran, we need to regenerate the cache using the one returned
-	// from compaction.
-	if epochCache != nil {
-		err = l.leaderEpochCache.Replace(epochCache)
-	} else {
-		err = l.leaderEpochCache.ClearEarliest(l.segments[0].BaseOffset)
-	}
+	// Drop leader epochs that only covered deleted segments. Epoch start
+	// offsets otherwise stay where they were written: compaction removes
+	// messages but not epochs, and must not move an epoch's start to its
+	// first surviving message (followers truncate against these offsets; a
+	// replica that fetches the compacted range assigns the epoch at the gap's
+	// start, see append).
+	err = l.leaderEpochCache.ClearEarliest(l.segments[0].BaseOffset)
 	l.mu.Unlock()
 	return err
 }
 
-// rebaseSegments adds the segments in from to the end of the slice of segments
-// in to and adds any leader epoch offsets to the given leaderEpochCache.
-func (l *commitLog) rebaseSegments(from, to []*segment, epochCache *leaderEpochCache) []*segment {
-	to = append(to, from...)
-	// Rebase any leader epoch offsets also. We don't check the error returned
-	// here because Rebase can't return an error since epochCache is not
-	// file-backed. The epoch cache is nil if compaction didn't run, in which
-	// case skip this.
-	if epochCache != nil {
-		epochCache.Rebase(l.leaderEpochCache, from[0].BaseOffset) // nolint: errcheck
-	}
-	return to
-}
-
-// clean returns the cleaned segments and, if compaction ran, a
-// *leaderEpochCache maintaining the start offset for each new leader epoch. If
-// compaction did not run, the leaderEpochCache will be nil.
-func (l *commitLog) clean(segments []*segment) ([]*segment, *leaderEpochCache, error) {
+// clean returns the segments after applying retention and, if enabled,
+// compaction.
+func (l *commitLog) clean(segments []*segment) ([]*segment, error) {
 	cleaned, err := l.deleteCleaner.Clean(segments)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	var epochCache *leaderEpochCache
 	if l.Compact {
-		cleaned, epochCache, err = l.compactCleaner.Compact(l.HighWatermark(), cleaned)
+		cleaned, err = l.compactCleaner.Compact(l.HighWatermark(), cleaned)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	return cleaned, epochCache, nil
+	return cleaned, nil
 }
 
 func (l *commitLog) checkpointHWLoop() {

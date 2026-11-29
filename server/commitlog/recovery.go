@@ -4,7 +4,6 @@ import (
 	"hash/crc32"
 	"math"
 	"os"
-	"sort"
 
 	"github.com/pkg/errors"
 	"github.com/tysonmote/gommap"
@@ -369,42 +368,101 @@ func (s *segment) readEpochAt(i int64) (int64, uint64, error) {
 // repairLeaderEpochs adds leader epochs present in the log but missing from
 // the leader epoch cache. That happens when the process dies after writing
 // messages of a new epoch but before the cache assigned it (it's updated after
-// the write), or when recovery indexed a torn tail. It reads message headers
-// backward from the end of the log down to the cache's latest epoch, and
-// assigns each newer epoch at its first offset. Must run after the cache was
-// cleared of entries past the log end.
+// the write), when recovery indexed a torn tail, or when a version 0
+// checkpoint was discarded (then the whole cache is rebuilt). Each newer epoch
+// is assigned at the offset after the last message of the epoch before it, as
+// append does. Epochs only increase along a log, so instead of reading every
+// message header it binary-searches each segment for the messages where the
+// epoch changes, from the end of the log down to the cache's latest epoch.
+// Must run after the cache was cleared of entries past the log end.
 func (l *commitLog) repairLeaderEpochs() error {
 	latest := l.leaderEpochCache.LastLeaderEpoch()
-	firstOffsets := make(map[uint64]int64)
-	done := false
+	type epochStart struct {
+		epoch  uint64
+		offset int64
+	}
+	var (
+		starts     []epochStart // Newest first
+		laterEpoch uint64       // Epoch of the first message of the segment after the current one
+		haveLater  bool
+		done       bool
+	)
 	for si := len(l.segments) - 1; si >= 0 && !done; si-- {
 		seg := l.segments[si]
-		for i := seg.Index.CountEntries() - 1; i >= 0; i-- {
+		n := seg.Index.CountEntries()
+		if n == 0 {
+			continue
+		}
+		read := func(i int64) (int64, uint64, error) {
 			offset, epoch, err := seg.readEpochAt(i)
 			if err != nil {
-				return errors.Wrapf(err, "failed to read leader epoch in segment %s", seg.logPath())
+				return 0, 0, errors.Wrapf(err, "failed to read leader epoch in segment %s", seg.logPath())
 			}
-			if epoch <= latest {
-				done = true
-				break
-			}
-			firstOffsets[epoch] = offset
+			return offset, epoch, nil
 		}
+		lastOffset, lastEpoch, err := read(n - 1)
+		if err != nil {
+			return err
+		}
+		if haveLater && laterEpoch != lastEpoch && laterEpoch > latest {
+			starts = append(starts, epochStart{laterEpoch, lastOffset + 1})
+		}
+		if lastEpoch <= latest {
+			done = true
+			break
+		}
+		firstOffset, firstEpoch, err := read(0)
+		if err != nil {
+			return err
+		}
+		// Find every index i where the epoch differs from the one at i-1.
+		var bounds []epochStart // Oldest first
+		var search func(lo, hi int64, loOffset int64, loEpoch, hiEpoch uint64) error
+		search = func(lo, hi int64, loOffset int64, loEpoch, hiEpoch uint64) error {
+			if loEpoch == hiEpoch {
+				return nil
+			}
+			if hi-lo == 1 {
+				bounds = append(bounds, epochStart{hiEpoch, loOffset + 1})
+				return nil
+			}
+			mid := lo + (hi-lo)/2
+			midOffset, midEpoch, err := read(mid)
+			if err != nil {
+				return err
+			}
+			if err := search(lo, mid, loOffset, loEpoch, midEpoch); err != nil {
+				return err
+			}
+			return search(mid, hi, midOffset, midEpoch, hiEpoch)
+		}
+		if err := search(0, n-1, firstOffset, firstEpoch, lastEpoch); err != nil {
+			return err
+		}
+		for k := len(bounds) - 1; k >= 0; k-- {
+			if bounds[k].epoch > latest {
+				starts = append(starts, bounds[k])
+			}
+		}
+		if firstEpoch <= latest {
+			done = true
+			break
+		}
+		laterEpoch, haveLater = firstEpoch, true
 	}
-	if len(firstOffsets) == 0 {
+	if !done && haveLater {
+		// The log's oldest epoch starts at the log's start.
+		starts = append(starts, epochStart{laterEpoch, l.segments[0].BaseOffset})
+	}
+	if len(starts) == 0 {
 		return nil
 	}
-	epochs := make([]uint64, 0, len(firstOffsets))
-	for epoch := range firstOffsets {
-		epochs = append(epochs, epoch)
-	}
-	sort.Slice(epochs, func(i, j int) bool { return epochs[i] < epochs[j] })
-	for _, epoch := range epochs {
-		if err := l.leaderEpochCache.Assign(epoch, firstOffsets[epoch]); err != nil {
+	for k := len(starts) - 1; k >= 0; k-- {
+		if err := l.leaderEpochCache.AssignAfterGap(starts[k].epoch, starts[k].offset); err != nil {
 			return err
 		}
 	}
 	l.Logger.Warnf("Recovered leader epochs up to %d missing from the leader epoch "+
-		"cache of log %s", epochs[len(epochs)-1], l.name)
+		"cache of log %s", starts[0].epoch, l.Name)
 	return nil
 }

@@ -66,14 +66,31 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   that epoch (or a later one) answers; anyone else stays silent, so a stale
   server can't beat the real leader's answer either. Requests from replicas on
   earlier versions are answered if leading, as before.
-- **A follower term that never reconciled with its leader ends by truncating
-  to the high watermark.** A follower that never reached its leader (and so
-  never truncated) could otherwise carry an uncommitted tail that diverges from
-  what that leader wrote into whatever comes next: leading, following a later
-  leader, or a restart. The partition truncates to its high watermark when such
-  a term ends, and a marker file in the partition directory makes a restart do
-  the same if the server stopped before that. This matches the previous
-  behavior for that case.
+- **Followers reconcile with the leader through leader epochs**: a follower
+  truncates its log to where it diverges from the new leader's before
+  fetching. That answer could be wrong in several ways, each leaving a
+  follower with messages that differ from the leader's at the same offsets: a
+  leader epoch's start offset meant the offset before its first message when a
+  leader recorded it and its first message when a follower replicated it;
+  compaction and replicating a compacted range moved epoch starts to the first
+  surviving message; the leader didn't say which epoch its answer was for, so
+  a follower whose latest epoch the leader never had kept messages from it;
+  and a leader whose log start retention or compaction had moved past the
+  follower's epochs answered as if it had them. Epoch start offsets no longer
+  depend on who recorded them (a new leader records its epoch before it
+  answers anyone; where compaction removed messages a replica may record an
+  epoch as starting earlier, never later, which only makes followers truncate
+  more), the leader's answer names the epoch it describes or says it has none, and followers repeat the exchange for older epochs until their log
+  is a prefix of the leader's (as in Kafka's KIP-279). When the leader has no
+  epoch to compare with, the follower keeps only what its high watermark
+  covers. A follower that never reached its leader no longer truncates to its
+  high watermark when it stops following (which could drop committed messages
+  above a stale one); a `follower-untruncated` file left in a partition
+  directory by a development build is removed on startup. The
+  `leader-epoch-checkpoint` file is now version 1; version 0 files are
+  discarded and rebuilt from the log when it opens. Earlier versions can't
+  read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
+  each partition directory first. Mixed-version clusters aren't supported.
 - **Leader changes no longer block metadata updates**: follower truncation used
   to run inside the Raft FSM, blocking all metadata changes on the server while
   it waited for the new leader. It now runs in the follower's own goroutine.

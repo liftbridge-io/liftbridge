@@ -1054,3 +1054,18 @@ func waitForReplicaCaughtUp(t *testing.T, timeout time.Duration, leader *Server,
 	}
 	stackFatalf(t, "Replica %s for partition %d of stream %s did not catch up", replica, partitionID, stream)
 }
+
+// truncateToHW truncates the log up to the latest high watermark (test helper;
+// replication reconciles through leader epochs, see reconcileWithLeader).
+func (p *partition) truncateToHW() error {
+	var (
+		newestOffset = p.log.NewestOffset()
+		hw           = p.log.HighWatermark()
+	)
+	if newestOffset == hw {
+		return nil
+	}
+	p.srv.logger.Debugf("Truncating log for partition %s to HW %d", p, hw)
+	// Add 1 because we don't want to truncate the HW itself.
+	return p.log.Truncate(hw + 1)
+}
