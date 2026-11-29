@@ -97,9 +97,10 @@ func (t *timeoutFuture) Index() uint64 {
 
 // raftNode is a handle to a member in a Raft consensus group.
 type raftNode struct {
-	leader int64
-	sync.Mutex
-	closed bool
+	leader       int64
+	sync.Mutex   // Serializes applyOperation
+	shutdownOnce sync.Once
+	shutdownErr  error
 	*raft.Raft
 	store     *raftboltdb.BoltStore
 	transport *raft.NetworkTransport
@@ -173,37 +174,53 @@ func (r *raftNode) getCommitIndex() uint64 {
 
 // shutdown attempts to stop the Raft node.
 func (r *raftNode) shutdown() error {
-	r.Lock()
-	if r.closed {
-		r.Unlock()
-		return nil
-	}
-	r.closed = true
-	r.Unlock()
+	// Concurrent callers wait for the first one to finish. This doesn't take
+	// the node's mutex, which applyOperation holds while waiting on futures.
+	r.shutdownOnce.Do(func() { r.shutdownErr = r.doShutdown() })
+	return r.shutdownErr
+}
+
+func (r *raftNode) doShutdown() error {
+	// Keep going past individual errors so everything gets closed.
+	var (
+		errs     []error
+		shutdown raft.Future
+	)
 	if r.Raft != nil {
-		r.Raft.Shutdown()
+		shutdown = r.Raft.Shutdown()
 	}
+	// Close the transport before waiting for Raft: a follower installing a
+	// snapshot reads it on Raft's main loop with no deadline, and only closing
+	// the transport unblocks that read. Closing it again later (Raft's
+	// shutdown future does) is a no-op.
 	if r.transport != nil {
 		if err := r.transport.Close(); err != nil {
-			return err
+			errs = append(errs, err)
+		}
+	}
+	if shutdown != nil {
+		// Wait for Raft to stop, including the FSM goroutine, before closing
+		// the store it reads from. Only the future's Error waits.
+		if err := shutdown.Error(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if r.store != nil {
 		if err := r.store.Close(); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if r.joinSub != nil {
 		if err := r.joinSub.Unsubscribe(); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if r.logInput != nil {
 		if err := r.logInput.Close(); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // raftLogger implements io.WriteCloser by piping data to the Server logger.
@@ -460,6 +477,15 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		return nil, false, err
 	}
 
+	// Check if there is existing state. Done before starting Raft so a
+	// failure here doesn't have to shut it down.
+	existingState, err := raft.HasExistingState(cacheStore, logStore, snapshots)
+	if err != nil {
+		tr.Close()
+		logStore.Close()
+		return nil, false, err
+	}
+
 	// Instantiate the Raft node.
 	node, err := raft.NewRaft(config, s, cacheStore, logStore, snapshots, tr)
 	if err != nil {
@@ -468,38 +494,30 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		return nil, false, fmt.Errorf("new raft: %s", err)
 	}
 
-	// Check if there is existing state.
-	existingState, err := raft.HasExistingState(cacheStore, logStore, snapshots)
-	if err != nil {
-		node.Shutdown()
-		tr.Close()
-		logStore.Close()
-		return nil, false, err
-	}
-
 	if existingState {
 		s.logger.Debug("Loaded existing state for metadata Raft group")
 	}
 
-	// Handle requests to join the cluster.
-	subj := fmt.Sprintf("%s.join", s.baseMetadataRaftSubject())
-	sub, err := s.ncRaft.Subscribe(subj, s.newClusterJoinRequestHandler(node))
-	if err != nil {
-		node.Shutdown()
-		tr.Close()
-		logStore.Close()
-		return nil, false, err
-	}
-
+	// Publish the node before anything else can fail: the FSM's first apply
+	// waits for it (getRaft), so shutting Raft down before setRaft could wait
+	// on that apply forever.
 	raftNode := &raftNode{
 		Raft:      node,
 		store:     logStore,
 		transport: tr,
 		logInput:  logWriter,
 		notifyCh:  raftNotifyCh,
-		joinSub:   sub,
 	}
 	s.setRaft(raftNode)
+
+	// Handle requests to join the cluster.
+	subj := fmt.Sprintf("%s.join", s.baseMetadataRaftSubject())
+	sub, err := s.ncRaft.Subscribe(subj, s.newClusterJoinRequestHandler(node))
+	if err != nil {
+		raftNode.shutdown()
+		return nil, false, err
+	}
+	raftNode.joinSub = sub
 
 	return raftNode, existingState, nil
 }

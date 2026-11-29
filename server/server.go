@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/tls"
 	"crypto/x509"
+	stderrors "errors"
 	"fmt"
 	"net"
 	"os"
@@ -266,17 +267,25 @@ func (s *Server) Stop() error {
 		s.listener.Close()
 	}
 
-	if s.metadata != nil {
-		if err := s.metadata.Reset(); err != nil {
-			s.mu.Unlock()
-			return err
+	// Every step runs even if an earlier one fails, so a failure doesn't
+	// leave partitions running or logs open.
+	var errs []error
+
+	// Shut Raft down first and wait for it, so no FSM apply runs while (or
+	// after) partitions are closed below. Applies racing shutdown used to
+	// recreate partitions after they were closed, or close logs under them.
+	// Partitions keep their last metadata view until closed. gRPC is stopped
+	// (though handlers already running may still publish), so mostly
+	// publishes arriving directly over NATS reach them meanwhile.
+	if raft := s.getRaft(); raft != nil {
+		if err := raft.shutdown(); err != nil {
+			errs = append(errs, errors.Wrap(err, "failed to shut down Raft"))
 		}
 	}
 
-	if raft := s.getRaft(); raft != nil {
-		if err := raft.shutdown(); err != nil {
-			s.mu.Unlock()
-			return err
+	if s.metadata != nil {
+		if err := s.metadata.Reset(); err != nil {
+			errs = append(errs, errors.Wrap(err, "failed to close streams"))
 		}
 	}
 
@@ -292,7 +301,7 @@ func (s *Server) Stop() error {
 	// Wait for goroutines to stop.
 	s.goroutineWait.Wait()
 
-	return nil
+	return stderrors.Join(errs...)
 }
 
 // IsLeader indicates if the server is currently the metadata leader or not. If
@@ -597,8 +606,12 @@ func (s *Server) startRaftLeadershipLoop(node *raftNode) {
 					if err := s.leadershipAcquired(node); err != nil {
 						s.logger.Errorf("Error on metadata leadership acquired: %v", err)
 						switch {
-						case err == raft.ErrRaftShutdown:
-							// Node shutdown, just return.
+						case errors.Is(err, raft.ErrRaftShutdown) || s.isStopping():
+							// Node shutdown, just return. Errors from
+							// leadership actions racing shutdown (e.g. creating
+							// internal streams) wrap ErrRaftShutdown or
+							// something else entirely; stepping down on a
+							// stopped Raft would fail and panic.
 							return
 						case err == raft.ErrLeadershipLost:
 							// Node lost leadership, continue loop.
@@ -606,8 +619,11 @@ func (s *Server) startRaftLeadershipLoop(node *raftNode) {
 						default:
 							// Step down as leader.
 							s.logger.Warn("Stepping down as metadata leader")
-							if future := node.LeadershipTransfer(); future.Error() != nil {
-								panic(errors.Wrap(future.Error(), "error on metadata leadership step down"))
+							if err := s.waitRaftFuture(node.LeadershipTransfer()); err != nil {
+								if errors.Is(err, raft.ErrRaftShutdown) || s.isStopping() {
+									return
+								}
+								panic(errors.Wrap(err, "error on metadata leadership step down"))
 							}
 							continue
 						}
@@ -648,7 +664,10 @@ func (s *Server) leadershipAcquired(raft *raftNode) error {
 	s.logger.Infof("Server became metadata leader, performing leader promotion actions")
 
 	// Use a barrier to ensure all preceding operations are applied to the FSM.
-	if err := raft.Barrier(0).Error(); err != nil {
+	// It can take long (e.g. replaying a large log), so it has no timeout,
+	// but stop waiting on shutdown: a barrier queued as Raft stops is never
+	// answered, and Stop waits for this goroutine.
+	if err := s.waitRaftFuture(raft.Barrier(0)); err != nil {
 		return err
 	}
 
@@ -693,19 +712,41 @@ func (s *Server) leadershipLost(raft *raftNode) error {
 	return nil
 }
 
-func (s *Server) isShutdown() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.shutdown
+// waitRaftFuture waits for the given Raft future, or returns
+// raft.ErrRaftShutdown once the server is shutting down. Raft doesn't answer
+// some futures queued as it shuts down, so waiting on them alone could block
+// shutdown forever. The goroutine waiting on an unanswered future is left
+// behind, which only happens on shutdown.
+func (s *Server) waitRaftFuture(future raft.Future) error {
+	errC := make(chan error, 1)
+	go func() { errC <- future.Error() }()
+	select {
+	case err := <-errC:
+		return err
+	case <-s.shutdownCh:
+		return raft.ErrRaftShutdown
+	}
+}
+
+// isStopping reports whether Stop has begun. Unlike isShutdown it doesn't
+// take the server mutex, so it's safe from the Raft FSM and NATS callbacks,
+// which Stop waits on or runs alongside while holding that mutex.
+func (s *Server) isStopping() bool {
+	select {
+	case <-s.shutdownCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // natsDisconnectedHandler fires when the given NATS connection has been
 // disconnected. This may indicate a temporary disconnect, in which case the
 // client will automatically attempt to reconnect.
 func (s *Server) natsDisconnectedHandler(nc *nats.Conn) {
-	// If the server was shut down, do nothing since this is an expected
+	// If the server is shutting down, do nothing since this is an expected
 	// disconnect.
-	if s.isShutdown() {
+	if s.isStopping() {
 		return
 	}
 	if nc.LastError() != nil {
@@ -727,8 +768,9 @@ func (s *Server) natsReconnectedHandler(nc *nats.Conn) {
 // permanently disconnected. At this point, the client will not attempt to
 // reconnect to NATS.
 func (s *Server) natsClosedHandler(nc *nats.Conn) {
-	// If the server was shut down, do nothing since this is an expected close.
-	if s.isShutdown() {
+	// If the server is shutting down, do nothing since this is an expected
+	// close.
+	if s.isStopping() {
 		return
 	}
 	s.logger.Debugf("Connection %q has been closed", nc.Opts.Name)
