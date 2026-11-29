@@ -1,10 +1,13 @@
 package server
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/liftbridge-io/liftbridge/server/commitlog"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
@@ -14,6 +17,7 @@ import (
 // replica b out of the ISR, its HW at the log end (9), and b's replicator.
 func expandTestLeader(t *testing.T, server *Server) (*partition, *replicator) {
 	p := newFollowerPartitionWithLog(t, server)
+	p.SetEpoch(2) // Real partitions are created at a Raft index
 	require.NoError(t, p.SetLeader("a", 2))
 	require.NoError(t, p.RemoveFromISR("b"))
 	waitForPartitionHW(t, p, 9)
@@ -27,7 +31,7 @@ func reportFetch(r *replicator, offset int64) {
 	r.mu.Lock()
 	r.fetched, r.lastOffset = true, offset
 	r.mu.Unlock()
-	r.partition.pendingProgress(r.replica)
+	r.partition.updateISRLatestOffset(r.replica, offset)
 }
 
 func appendAsLeader(t *testing.T, p *partition, n int) {
@@ -67,7 +71,7 @@ func TestPendingExpandHoldsHW(t *testing.T) {
 	defer p.Close() // Before server.Stop, which waits for its goroutines
 
 	reportFetch(r, 9)
-	epoch, ok := p.markPendingExpand(r, true)
+	epoch, _, ok := p.markPendingExpand(r, true)
 	require.True(t, ok)
 	require.Equal(t, p.GetEpoch(), epoch)
 
@@ -78,18 +82,25 @@ func TestPendingExpandHoldsHW(t *testing.T) {
 	reportFetch(r, 11)
 	waitForPartitionHW(t, p, 11)
 
-	// Added here: no longer pending, its ISR offset starts from its report.
+	// b reports 12 without waking the commit loop, then is added here: no
+	// longer pending, its ISR offset starts from its report, and adding it
+	// wakes the commit loop.
+	r.mu.Lock()
+	r.lastOffset = 12
+	r.mu.Unlock()
 	require.NoError(t, p.AddToISR("b"))
 	require.False(t, isPending(p, "b"))
 	p.mu.RLock()
 	seeded := p.isr["b"].getLatestOffset()
 	p.mu.RUnlock()
-	require.Equal(t, int64(11), seeded)
+	require.Equal(t, int64(12), seeded)
+	waitForPartitionHW(t, p, 12)
 }
 
-// Ensure a pending replica stops counting once the partition's epoch passed
-// the one its request named (that request can never apply), and that a new
-// term starts with nothing pending.
+// Ensure a pending replica follows epoch moves while it's in sync (re-marked
+// at the new epoch, proposed again right away), stops counting once it no
+// longer qualifies (its old request can never apply), and that a new term
+// starts with nothing pending.
 func TestPendingExpandClearedByEpochAndTerm(t *testing.T) {
 	defer cleanupStorage(t)
 	config := getTestConfig("a", true, 5050)
@@ -100,11 +111,11 @@ func TestPendingExpandClearedByEpochAndTerm(t *testing.T) {
 	defer p.Close() // Before server.Stop, which waits for its goroutines
 
 	reportFetch(r, 9)
-	epoch, ok := p.markPendingExpand(r, true)
+	epoch, _, ok := p.markPendingExpand(r, true)
 	require.True(t, ok)
 	// Proposing again while pending names the same epoch, even if the
 	// replica fell behind meanwhile.
-	again, ok := p.markPendingExpand(r, false)
+	again, _, ok := p.markPendingExpand(r, false)
 	require.True(t, ok)
 	require.Equal(t, epoch, again)
 
@@ -112,12 +123,38 @@ func TestPendingExpandClearedByEpochAndTerm(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, int64(9), p.log.HighWatermark())
 
+	// The epoch moves (another change applied) while b is still in sync: it
+	// stays pending at the new epoch and its replicator proposes again right
+	// away, naming the new epoch.
+	proposed := make(chan uint64, 10)
+	r.mu.Lock()
+	r.expand = func(req *proto.ExpandISROp) *status.Status {
+		proposed <- req.ExpectedEpoch
+		return status.New(codes.FailedPrecondition, "test")
+	}
+	r.mu.Unlock()
 	p.SetEpoch(epoch + 100)
+	again, isNew, ok := p.markPendingExpand(r, false)
+	require.True(t, ok)
+	require.False(t, isNew)
+	require.Equal(t, epoch+100, again)
+	select {
+	case e := <-proposed:
+		require.Equal(t, epoch+100, e, "re-proposal didn't name the new epoch")
+	case <-time.After(2 * time.Second):
+		t.Fatal("no immediate re-proposal after the epoch moved")
+	}
+	require.Equal(t, int64(9), p.log.HighWatermark())
+
+	// Once b no longer qualifies (it left the ISR again, so no fetch since),
+	// the next epoch move stops counting it.
+	r.removedFromISR()
+	p.SetEpoch(epoch + 200)
 	require.False(t, isPending(p, "b"))
 	waitForPartitionHW(t, p, 11)
 
 	reportFetch(r, 11)
-	_, ok = p.markPendingExpand(r, true)
+	_, _, ok = p.markPendingExpand(r, true)
 	require.True(t, ok)
 	require.NoError(t, p.SetLeader("a", 3))
 	require.False(t, isPending(p, "b"), "pending carried into a new term")
@@ -135,23 +172,23 @@ func TestMarkPendingExpandRefusals(t *testing.T) {
 	p, r := expandTestLeader(t, server)
 	defer p.Close() // Before server.Stop, which waits for its goroutines
 
-	_, ok := p.markPendingExpand(r, true)
+	_, _, ok := p.markPendingExpand(r, true)
 	require.False(t, ok, "never fetched")
 	reportFetch(r, 8)
-	_, ok = p.markPendingExpand(r, true)
+	_, _, ok = p.markPendingExpand(r, true)
 	require.False(t, ok, "behind the HW")
 	reportFetch(r, 9)
-	_, ok = p.markPendingExpand(r, false)
+	_, _, ok = p.markPendingExpand(r, false)
 	require.False(t, ok, "out of sync")
 	stale := newReplicator(2, "b", p)
 	stale.fetched, stale.lastOffset = true, 9
-	_, ok = p.markPendingExpand(stale, true)
+	_, _, ok = p.markPendingExpand(stale, true)
 	require.False(t, ok, "replicator of another term")
-	_, ok = p.markPendingExpand(r, true)
+	_, _, ok = p.markPendingExpand(r, true)
 	require.True(t, ok)
 
 	require.NoError(t, p.AddToISR("b"))
-	_, ok = p.markPendingExpand(r, true)
+	_, _, ok = p.markPendingExpand(r, true)
 	require.False(t, ok, "already in the ISR")
 }
 
@@ -184,4 +221,49 @@ func TestExpandExpectedEpochAndFence(t *testing.T) {
 	require.Nil(t, applyTestOp(t, s, &proto.RaftLog{Op: proto.Op_PAUSE_STREAM,
 		PauseStreamOp: &proto.PauseStreamOp{Stream: "foo", Partitions: []int32{0}, Fence: true}}, 21))
 	require.Equal(t, uint64(21), s.metadata.GetPartition("foo", 0).GetEpoch())
+}
+
+// Ensure a fenced resume moves the epoch of the resumed (replaced) partition,
+// so an ISR expansion requested before the pause can't apply after it.
+func TestResumeFenceRejectsEarlierExpand(t *testing.T) {
+	s, _ := newCommitSafetyServer(t)
+	require.Nil(t, applyTestOp(t, s, shrinkOp("b", "a", 5, true), 10))
+	require.Nil(t, applyTestOp(t, s, &proto.RaftLog{Op: proto.Op_PAUSE_STREAM,
+		PauseStreamOp: &proto.PauseStreamOp{Stream: "foo", Partitions: []int32{0}, Fence: true}}, 20))
+	require.Nil(t, applyTestOp(t, s, &proto.RaftLog{Op: proto.Op_RESUME_STREAM,
+		ResumeStreamOp: &proto.ResumeStreamOp{Stream: "foo", Partitions: []int32{0}, Fence: true}}, 21))
+	resumed := s.metadata.GetPartition("foo", 0)
+	require.False(t, resumed.IsPaused())
+	require.Equal(t, uint64(21), resumed.GetEpoch())
+
+	early := expandOp("b", "a", 5, true)
+	early.ExpandISROp.ExpectedEpoch = 10 // Requested before the pause
+	_, ok := applyTestOp(t, s, early, 22).(*opSkipped)
+	require.True(t, ok)
+	require.NotContains(t, resumed.GetISR(), "b")
+}
+
+// Ensure the pause and resume requests write fenced entries.
+func TestPauseResumeRequestsAreFenced(t *testing.T) {
+	defer cleanupStorage(t)
+	server := runServerWithConfig(t, getTestConfig("a", true, 5050))
+	defer server.Stop()
+	getMetadataLeader(t, 10*time.Second, server)
+
+	st := server.metadata.CreateStream(context.Background(), &proto.CreateStreamOp{
+		Stream: &proto.Stream{Name: "foo", Subject: "foo", Partitions: []*proto.Partition{{
+			Stream: "foo", Subject: "foo", Id: 0, ReplicationFactor: 1,
+		}}},
+	})
+	require.Nil(t, st)
+	before := server.metadata.GetPartition("foo", 0).GetEpoch()
+
+	require.Nil(t, server.metadata.PauseStream(context.Background(),
+		&proto.PauseStreamOp{Stream: "foo", Partitions: []int32{0}}))
+	paused := server.metadata.GetPartition("foo", 0).GetEpoch()
+	require.Greater(t, paused, before, "pause didn't move the epoch")
+
+	require.Nil(t, server.metadata.ResumeStream(context.Background(),
+		&proto.ResumeStreamOp{Stream: "foo", Partitions: []int32{0}}))
+	require.Greater(t, server.metadata.GetPartition("foo", 0).GetEpoch(), paused, "resume didn't move the epoch")
 }

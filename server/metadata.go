@@ -2169,8 +2169,9 @@ func (m *metadataAPI) existingPartition(streamName string, partitionID int32) (*
 
 // checkExpandISRPreconditions checks that the partition whose ISR is being
 // expanded exists (else ErrStreamNotFound or ErrPartitionNotFound), that the
-// requester is still its leader in the same leader epoch, and that the replica
-// is one of its replicas and not already in the ISR.
+// requester is still its leader in the same leader epoch, that the replica is
+// one of its replicas and not already in the ISR, and (if the request names
+// one) that the partition's epoch is still the expected one.
 func (m *metadataAPI) checkExpandISRPreconditions(op *proto.RaftLog) error {
 	req := op.ExpandISROp
 	p, err := m.existingPartition(req.Stream, req.Partition)

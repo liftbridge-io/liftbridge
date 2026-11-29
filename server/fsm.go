@@ -200,7 +200,8 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			return nil, err
 		}
 		if log.PauseStreamOp.Fence {
-			s.fencePartitions(stream, partitions, index)
+			// An empty list pauses every partition.
+			s.fencePartitions(stream, partitions, len(partitions) == 0, index)
 		}
 	case proto.Op_SET_STREAM_READONLY:
 		var (
@@ -220,7 +221,7 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			return nil, err
 		}
 		if log.ResumeStreamOp.Fence {
-			s.fencePartitions(stream, partitions, index)
+			s.fencePartitions(stream, partitions, false, index)
 		}
 	case proto.Op_CREATE_CONSUMER_GROUP:
 		var (
@@ -602,16 +603,16 @@ func (s *Server) applyPauseStream(stream string, partitions []int32, resumeAll b
 	return nil
 }
 
-// fencePartitions sets the epoch of the given partitions of the stream (all if
-// none are given) to the index of the entry applied, so that requests made
-// before it (which name the epoch they expect) can't apply after it.
-func (s *Server) fencePartitions(streamName string, partitionIDs []int32, index uint64) {
+// fencePartitions sets the epoch of the given partitions of the stream (or all
+// of them) to the index of the entry applied, so that requests made before it
+// (which name the epoch they expect) can't apply after it.
+func (s *Server) fencePartitions(streamName string, partitionIDs []int32, all bool, index uint64) {
 	stream := s.metadata.GetStream(streamName)
 	if stream == nil {
 		return
 	}
 	for id, p := range stream.GetPartitions() {
-		if len(partitionIDs) > 0 && !containsInt32(partitionIDs, id) {
+		if !all && !containsInt32(partitionIDs, id) {
 			continue
 		}
 		if p.GetEpoch() < index {

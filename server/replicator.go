@@ -11,6 +11,9 @@ import (
 
 	"github.com/liftbridge-io/liftbridge/server/commitlog"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"strings"
 )
 
 // replicationOverhead is the non-data size overhead of replication messages: 8
@@ -40,9 +43,11 @@ type replicator struct {
 	mu           sync.RWMutex
 	leader       string
 	epoch        uint64
-	headersBuf   [28]byte // scratch buffer for reading message headers
-	fetched      bool     // The replica sent a request in this leader term (since it last left the ISR)
-	lastOffset   int64    // Latest offset the replica reported
+	headersBuf   [28]byte                                // scratch buffer for reading message headers
+	fetched      bool                                    // The replica sent a request in this leader term since it last left the ISR (lastSeen starts at the term's start, so this is what shows it's alive)
+	lastOffset   int64                                   // Latest offset the replica reported (assigned, not max'd: it bounds what the replica has)
+	proposeNow   chan struct{}                           // Re-propose a pending ISR addition without waiting for the next tick
+	expand       func(*proto.ExpandISROp) *status.Status // Proposes an ISR addition (replaced in tests)
 	writer       replicationProtocolWriter
 	waiter       <-chan struct{}
 }
@@ -55,6 +60,10 @@ func newReplicator(epoch uint64, replica string, p *partition) *replicator {
 		requests:   make(chan replicationRequest, 1),
 		maxLagTime: p.srv.config.Clustering.ReplicaMaxLagTime,
 		leader:     p.srv.config.Clustering.ServerID,
+		proposeNow: make(chan struct{}, 1),
+		expand: func(req *proto.ExpandISROp) *status.Status {
+			return p.srv.metadata.ExpandISR(context.Background(), req)
+		},
 	}
 }
 
@@ -89,9 +98,9 @@ func (r *replicator) start(stop <-chan struct{}) {
 		r.fetched = true
 		r.lastOffset = req.Offset
 		r.mu.Unlock()
-		r.partition.pendingProgress(r.replica)
 
-		// Update the ISR replica's latest offset for the partition. This is
+		// Update the ISR replica's latest offset for the partition (or, if
+		// its addition to the ISR is pending, wake the commit loop). This is
 		// used by the leader to know when to commit messages.
 		r.partition.updateISRLatestOffset(r.replica, req.Offset)
 
@@ -160,6 +169,13 @@ func (r *replicator) tick(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-timer.C:
+		case <-r.proposeNow:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 		r.mu.RLock()
 		var (
@@ -178,14 +194,7 @@ func (r *replicator) tick(stop <-chan struct{}) {
 
 			r.shrinkISR()
 		} else if !r.partition.inISR(r.replica) {
-			// Add the replica back into the ISR if it caught up (proposing
-			// again while its addition is pending, until it's added or can't
-			// be anymore).
-			if epoch, ok := r.partition.markPendingExpand(r, !outOfSync); ok {
-				r.partition.srv.logger.Infof("Replica %s for partition %s caught back up with leader, "+
-					"rejoining ISR", r.replica, r.partition)
-				r.expandISR(epoch)
-			}
+			r.proposeExpand(!outOfSync)
 		}
 
 		timer.Reset(computeTick(lastCaughtUpElapsed, r.maxLagTime))
@@ -211,6 +220,21 @@ func (r *replicator) shrinkISR() {
 
 // expandISR sends an ExpandISR request to the controller to add the replica to
 // the ISR.
+// proposeExpand proposes adding the replica back into the ISR if it caught up
+// (inSync), or again while its addition is pending, until it's added or can't
+// be anymore.
+func (r *replicator) proposeExpand(inSync bool) {
+	epoch, isNew, ok := r.partition.markPendingExpand(r, inSync)
+	if !ok {
+		return
+	}
+	if isNew {
+		r.partition.srv.logger.Infof("Replica %s for partition %s caught back up with leader, "+
+			"rejoining ISR", r.replica, r.partition)
+	}
+	r.expandISR(epoch)
+}
+
 func (r *replicator) expandISR(expectedEpoch uint64) {
 	req := &proto.ExpandISROp{
 		Stream:        r.partition.Stream,
@@ -220,10 +244,36 @@ func (r *replicator) expandISR(expectedEpoch uint64) {
 		LeaderEpoch:   r.epoch,
 		ExpectedEpoch: expectedEpoch,
 	}
-	if err := r.partition.srv.metadata.ExpandISR(context.Background(), req); err != nil {
-		r.partition.srv.logger.Errorf(
-			"Failed to add replica %s for partition %s to ISR: %v",
-			r.replica, r.partition, err.Err())
+	r.mu.RLock()
+	expand := r.expand
+	r.mu.RUnlock()
+	st := expand(req)
+	if st == nil {
+		return
+	}
+	if st.Code() == codes.FailedPrecondition {
+		// Expected while the local state catches up (already added, epoch
+		// moved): proposed again on the next tick while still pending.
+		r.partition.srv.logger.Debugf("Not adding replica %s for partition %s to ISR: %s",
+			r.replica, r.partition, st.Message())
+		if strings.Contains(st.Message(), "changed since the request") && r.partition.GetEpoch() == expectedEpoch {
+			// The metadata leader sees another epoch than this server, which
+			// applied the same log: the metadata diverged.
+			r.partition.srv.logger.Errorf("Partition %s epoch %d differs from the metadata leader's: %s",
+				r.partition, expectedEpoch, st.Message())
+		}
+		return
+	}
+	r.partition.srv.logger.Errorf("Failed to add replica %s for partition %s to ISR: %s",
+		r.replica, r.partition, st.Message())
+}
+
+// signalPropose asks the replicator's tick to re-propose a pending ISR
+// addition now.
+func (r *replicator) signalPropose() {
+	select {
+	case r.proposeNow <- struct{}{}:
+	default:
 	}
 }
 
@@ -264,17 +314,6 @@ func (r *replicator) replicate(
 		return err
 	}
 	return nil
-}
-
-// canRejoin reports whether the replica may be added back to the ISR: it
-// fetched since it left the ISR (or since the term started: lastSeen starts
-// at the term's start, so a replica that's down, e.g. one that just stopped,
-// would otherwise look in sync), and it has every committed message.
-func (r *replicator) canRejoin() bool {
-	r.mu.RLock()
-	fetched, offset := r.fetched, r.lastOffset
-	r.mu.RUnlock()
-	return fetched && offset >= r.partition.log.HighWatermark()
 }
 
 // lastReport returns whether the replica fetched since it last left the ISR

@@ -1022,6 +1022,8 @@ func (p *partition) becomeLeader(epoch uint64) error {
 // and replication, and disposing the commit queue. Must be called within the
 // scope of the partition mutex.
 func (p *partition) stopLeading() error {
+	p.pendingISR = nil
+
 	// Unsubscribe from NATS subject (unless a leadership handoff already
 	// did).
 	if p.sub != nil {
@@ -1634,14 +1636,12 @@ func (p *partition) commitLoop(stop chan struct{}) {
 		}
 		// Keep the lock until the HW is set, so a replica can't be marked
 		// pending against a HW this round is about to pass.
-		var (
-			minLatest      = min(latestOffsets)
-			committed, err = p.commitQueue.TakeUntil(func(pending interface{}) bool {
-				return pending.(*client.Ack).Offset <= minLatest
-			})
-		)
+		minLatest := min(latestOffsets)
 		p.log.SetHighWatermark(minLatest)
 		p.mu.RUnlock()
+		committed, err := p.commitQueue.TakeUntil(func(pending interface{}) bool {
+			return pending.(*client.Ack).Offset <= minLatest
+		})
 
 		// An error here indicates the queue was disposed as a result of the
 		// leader stepping down.
@@ -2044,7 +2044,9 @@ func (p *partition) RemoveFromISR(replica string) error {
 }
 
 // AddToISR adds the given replica to the in-sync replicas set. It returns an
-// error if the broker is not a partition replica.
+// error if the broker is not a partition replica. On the leader, the replica
+// is no longer pending, its offset starts from what it reported in this term,
+// and the commit loop is woken.
 func (p *partition) AddToISR(rep string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2100,7 +2102,9 @@ func (p *partition) GetEpoch() uint64 {
 }
 
 // SetEpoch sets the current partition epoch. See GetEpoch for information on the
-// epoch's purpose.
+// epoch's purpose. Pending ISR additions requested at an earlier epoch can no
+// longer apply: replicas still in sync stay pending at the new epoch and are
+// proposed again right away; the others stop counting.
 func (p *partition) SetEpoch(epoch uint64) {
 	p.mu.Lock()
 	p.Epoch = epoch
@@ -2108,10 +2112,18 @@ func (p *partition) SetEpoch(epoch uint64) {
 	// the epoch it expects): stop counting the replica.
 	cleared := false
 	for rep, pe := range p.pendingISR {
-		if _, inISR := p.isr[rep]; !inISR && pe.expectedEpoch < epoch {
-			delete(p.pendingISR, rep)
-			cleared = true
+		if _, inISR := p.isr[rep]; inISR || pe.expectedEpoch >= epoch {
+			continue
 		}
+		if fetched, last := pe.replicator.lastReport(); p.isLeading && fetched && last >= p.log.HighWatermark() {
+			// Still in sync: keep counting it, at the new epoch, and
+			// propose again now rather than on its next tick.
+			pe.expectedEpoch = epoch
+			pe.replicator.signalPropose()
+			continue
+		}
+		delete(p.pendingISR, rep)
+		cleared = true
 	}
 	if cleared && p.isLeading {
 		select {
@@ -2209,10 +2221,18 @@ func (p *partition) requestLeaderInISR(epoch uint64, stop <-chan struct{}) {
 // commit queue can be committed.
 func (p *partition) updateISRLatestOffset(replica string, offset int64) {
 	p.mu.RLock()
-	rep, ok := p.isr[replica]
+	rep, inISR := p.isr[replica]
+	_, pending := p.pendingISR[replica]
 	p.mu.RUnlock()
-	if !ok {
-		// Replica is not currently in ISR.
+	if !inISR {
+		if pending {
+			// Not in the ISR, but its addition is pending: its progress
+			// (recorded by its replicator) may let the leader commit.
+			select {
+			case p.commitCheck <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
 	if rep.updateLatestOffset(offset) {
@@ -2467,37 +2487,27 @@ type pendingExpand struct {
 // proposed for the ISR and returns the partition epoch the request must name.
 // The replica must be in sync now: it fetched since leaving the ISR, reporting
 // every committed message. If it's already pending, it returns that epoch (to
-// propose again). It returns false if the replica can't be proposed.
-func (p *partition) markPendingExpand(r *replicator, inSync bool) (uint64, bool) {
+// propose again) and isNew false. It returns ok false if the replica can't be
+// proposed.
+//
+// Residual: a leader restarted in the same leader epoch starts with nothing
+// pending while an addition it proposed before may still apply (#487).
+func (p *partition) markPendingExpand(r *replicator, inSync bool) (epoch uint64, isNew, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.isLeading || p.replicators[r.replica] != r {
-		return 0, false
+	if !p.isLeading || p.replicators[r.replica] != r || p.Epoch == 0 {
+		return 0, false, false
 	}
 	if _, inISR := p.isr[r.replica]; inISR {
-		return 0, false
+		return 0, false, false
 	}
 	if pe, ok := p.pendingISR[r.replica]; ok {
-		return pe.expectedEpoch, true
+		return pe.expectedEpoch, false, true
 	}
 	fetched, last := r.lastReport()
 	if !inSync || !fetched || last < p.log.HighWatermark() {
-		return 0, false
+		return 0, false, false
 	}
 	p.pendingISR[r.replica] = &pendingExpand{expectedEpoch: p.Epoch, replicator: r}
-	return p.Epoch, true
-}
-
-// pendingProgress wakes the commit loop when a pending replica reports
-// progress (it's not in the ISR, so updateISRLatestOffset doesn't).
-func (p *partition) pendingProgress(replica string) {
-	p.mu.RLock()
-	_, pending := p.pendingISR[replica]
-	p.mu.RUnlock()
-	if pending {
-		select {
-		case p.commitCheck <- struct{}{}:
-		default:
-		}
-	}
+	return p.Epoch, true, true
 }

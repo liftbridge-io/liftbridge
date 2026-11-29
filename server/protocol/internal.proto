@@ -72,7 +72,7 @@ message PauseStreamOp {
     string         stream     = 1;
     repeated int32 partitions = 2;
     bool           resumeAll  = 3;
-    bool           fence      = 4; // Applying sets the partitions' epoch to the entry's index (unset in entries from earlier versions)
+    bool           fence      = 4; // Applying sets the partitions' epoch (all of them if partitions is empty) to the entry's index (unset in entries from earlier versions)
 }
 
 message ResumeStreamOp {
