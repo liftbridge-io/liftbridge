@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -537,7 +538,16 @@ func TestPartitionReplicationRequestLoopPreempt(t *testing.T) {
 
 	leaderEpoch := uint64(1)
 
-	// Set up mock leader.
+	// Set up mock leader. The follower loop first asks for the leader epoch
+	// end offset to truncate its log; answer with an empty log.
+	_, err = nc.Subscribe(p.getLeaderOffsetRequestInbox(), func(msg *nats.Msg) {
+		resp, err := proto.MarshalLeaderEpochOffsetResponse(
+			&proto.LeaderEpochOffsetResponse{EndOffset: -1})
+		if err == nil {
+			msg.Respond(resp)
+		}
+	})
+	require.NoError(t, err)
 	requests := make(chan struct{}, 2)
 	_, err = nc.Subscribe(p.getReplicationRequestInbox(), func(msg *nats.Msg) {
 		// Send empty replication response.
@@ -884,9 +894,9 @@ func TestPartitionStopLeadingWaitsForLeaderGoroutines(t *testing.T) {
 }
 
 // Ensure a Close that arrives while a leader change is stepping the partition
-// down (Close waits on nothing; the step-down is waiting for leader goroutines)
-// succeeds, and the step-down then does not start a follower term on the closed
-// partition. Truncating the closed log would replace its segment with an empty
+// down (the step-down is waiting for leader goroutines) waits for them before
+// closing the log, and the step-down then does not start a follower term on
+// the closed partition. Truncating the closed log would replace its segment with an empty
 // one. Server shutdown closes partitions while the Raft FSM may be applying a
 // leader change.
 func TestPartitionCloseDuringStepDownToFollower(t *testing.T) {
@@ -919,21 +929,24 @@ func TestPartitionCloseDuringStepDownToFollower(t *testing.T) {
 	go func() { stepped <- p.SetLeader("b", 2) }()
 	waitForStepDown(t, p)
 
+	// Close must not close the log while the term's goroutines still run, so
+	// it waits for them too.
 	closed := make(chan error, 1)
 	go func() { closed <- p.Close() }()
 	select {
-	case err := <-closed:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close blocked while the step-down was waiting")
+	case <-closed:
+		t.Fatal("Close returned while leader goroutines were still running")
+	case <-time.After(200 * time.Millisecond):
 	}
 
 	release()
-	select {
-	case err := <-stepped:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("step-down did not return after leader goroutines exited")
+	for _, ch := range []chan error{closed, stepped} {
+		select {
+		case err := <-ch:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close or the step-down did not return after leader goroutines exited")
+		}
 	}
 
 	p.mu.Lock()
@@ -1113,5 +1126,710 @@ func TestPartitionLeaderFollowerFlipFlop(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(60 * time.Second):
 		t.Fatal("leader/follower transitions deadlocked")
+	}
+}
+
+// newFollowerPartitionWithLog creates partition foo/0 with replicas a (this
+// server) and b, writes messages at offsets 0..9 in leader epoch 1, and sets the
+// HW to 4, so the tail 5..9 is uncommitted from this replica's point of view.
+func newFollowerPartitionWithLog(t *testing.T, server *Server) *partition {
+	p, err := server.newPartition(&proto.Partition{
+		Subject:  "foo",
+		Stream:   "foo",
+		Replicas: []string{"a", "b"},
+		Leader:   "a",
+		Isr:      []string{"a", "b"},
+	}, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.log.NewLeaderEpoch(1))
+	for i := 0; i < 10; i++ {
+		_, err := p.log.Append([]*commitlog.Message{{
+			Value:       []byte(strconv.Itoa(i)),
+			Timestamp:   time.Now().UnixNano(),
+			LeaderEpoch: 1,
+		}})
+		require.NoError(t, err)
+	}
+	p.log.SetHighWatermark(4)
+	require.Equal(t, int64(9), p.log.NewestOffset())
+	return p
+}
+
+// respondLeaderOffset answers leader epoch offset requests on behalf of a mock
+// leader whose log ends at endOffset, and counts requests.
+func respondLeaderOffset(t *testing.T, nc *nats.Conn, p *partition, endOffset int64, count *int32) *nats.Subscription {
+	sub, err := nc.Subscribe(p.getLeaderOffsetRequestInbox(), func(msg *nats.Msg) {
+		atomic.AddInt32(count, 1)
+		resp, err := proto.MarshalLeaderEpochOffsetResponse(
+			&proto.LeaderEpochOffsetResponse{EndOffset: endOffset})
+		if err == nil {
+			msg.Respond(resp)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, nc.Flush())
+	return sub
+}
+
+// Ensure a follower whose new leader hasn't subscribed yet (no responders)
+// keeps asking instead of falling back to HW truncation, which would drop the
+// tail the leader still has and can lose acknowledged messages if this
+// follower is later elected leader (issue #38). The leader change itself must
+// not block on this: it runs on the Raft FSM goroutine.
+func TestPartitionFollowerTruncatesAgainstLateLeader(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	config.Clustering.ReplicaMaxIdleWait = time.Hour
+	server := runServerWithConfig(t, config)
+	defer server.Stop()
+
+	nc, err := nats.GetDefaultOptions().Connect()
+	require.NoError(t, err)
+	defer nc.Close()
+
+	p := newFollowerPartitionWithLog(t, server)
+	defer p.Close()
+
+	// Become follower of "b". Nobody answers for "b" yet.
+	start := time.Now()
+	require.NoError(t, p.SetLeader("b", 2))
+	require.Less(t, int64(time.Since(start)), int64(500*time.Millisecond),
+		"leader change blocked waiting for the leader")
+
+	// The leader comes up later; its log has all of 0..9.
+	time.Sleep(300 * time.Millisecond)
+	var answered int32
+	respondLeaderOffset(t, nc, p, 9, &answered)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(&answered) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("follower did not retry the leader epoch offset request")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Give truncation a moment to complete after the answer.
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, int64(9), p.log.NewestOffset(),
+		"follower truncated messages the leader still has")
+}
+
+// Ensure only the partition leader answers leader epoch offset requests, and
+// that a server which is no longer leading but still subscribed stays silent:
+// its log end may include uncommitted entries, and any reply from it would race
+// the real leader's answer (a request takes the first reply).
+func TestPartitionLeaderOffsetRequestFencing(t *testing.T) {
+	defer cleanupStorage(t)
+
+	server := runServerWithConfig(t, getTestConfig("a", true, 5050))
+	defer server.Stop()
+
+	nc, err := nats.GetDefaultOptions().Connect()
+	require.NoError(t, err)
+	defer nc.Close()
+
+	p := newFollowerPartitionWithLog(t, server)
+	defer p.Close()
+
+	request := func(currentEpoch uint64) (int64, error) {
+		data, err := proto.MarshalLeaderEpochOffsetRequest(&proto.LeaderEpochOffsetRequest{
+			LeaderEpoch:        1,
+			CurrentLeaderEpoch: currentEpoch,
+		})
+		require.NoError(t, err)
+		msg, err := nc.Request(p.getLeaderOffsetRequestInbox(), data, 300*time.Millisecond)
+		if err != nil {
+			return 0, err
+		}
+		resp, err := proto.UnmarshalLeaderEpochOffsetResponse(msg.Data)
+		require.NoError(t, err)
+		return resp.EndOffset, nil
+	}
+
+	// Leading in epoch 2: answers requesters in epoch 2, behind it (1), and
+	// older replicas that don't send an epoch (0). Stays silent for a
+	// requester in a later epoch: this server would be a stale leader.
+	require.NoError(t, p.SetLeader("a", 2))
+	for _, epoch := range []uint64{2, 1, 0} {
+		end, err := request(epoch)
+		require.NoError(t, err, "epoch %d", epoch)
+		require.Equal(t, int64(9), end)
+	}
+	_, err = request(3)
+	require.Error(t, err, "answered a requester in a later leader epoch")
+
+	// No longer leading, but still subscribed (an old leader that hasn't
+	// stepped down yet), alongside the real leader whose log ends at 7. Every
+	// request must get the real leader's answer.
+	require.NoError(t, p.SetLeader("b", 3))
+	stale, err := nc.Subscribe(p.getLeaderOffsetRequestInbox(), p.handleLeaderOffsetRequest)
+	require.NoError(t, err)
+	defer stale.Unsubscribe()
+	var answered int32
+	leader := respondLeaderOffset(t, nc, p, 7, &answered)
+	for i := 0; i < 20; i++ {
+		end, err := request(3)
+		require.NoError(t, err)
+		require.Equal(t, int64(7), end, "stale leader's answer won")
+	}
+	end, err := request(0)
+	require.NoError(t, err)
+	require.Equal(t, int64(7), end, "stale leader answered an older replica")
+
+	// With only the stale subscription left, nobody answers.
+	require.NoError(t, leader.Unsubscribe())
+	require.NoError(t, nc.Flush())
+	_, err = request(3)
+	require.Error(t, err, "stale leader answered")
+}
+
+// Ensure a follower whose leader never answers keeps retrying rather than
+// falling back to HW truncation.
+func TestPartitionFollowerLeaderNeverAnswers(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	config.Clustering.ReplicaMaxIdleWait = time.Hour
+	server := runServerWithConfig(t, config)
+	defer server.Stop()
+
+	nc, err := nats.GetDefaultOptions().Connect()
+	require.NoError(t, err)
+	defer nc.Close()
+
+	p := newFollowerPartitionWithLog(t, server)
+	defer p.Close()
+
+	// A subscriber that counts requests but never answers, so each attempt
+	// times out.
+	var attempts int32
+	_, err = nc.Subscribe(p.getLeaderOffsetRequestInbox(), func(*nats.Msg) {
+		atomic.AddInt32(&attempts, 1)
+	})
+	require.NoError(t, err)
+	require.NoError(t, nc.Flush())
+
+	require.NoError(t, p.SetLeader("b", 2))
+	// Each attempt times out after 1s. The previous behavior gave up after 3
+	// attempts and truncated to the HW, so wait for more than that.
+	time.Sleep(4500 * time.Millisecond)
+
+	require.GreaterOrEqual(t, atomic.LoadInt32(&attempts), int32(4), "follower stopped retrying")
+	require.Equal(t, int64(9), p.log.NewestOffset(), "follower fell back to HW truncation")
+}
+
+// Ensure stopping a follower doesn't wait out an in-flight fetch: Close must
+// return promptly even with a very long fetch timeout.
+func TestPartitionStopFollowingInterruptsFetch(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	// Long enough to fail the assertion below, short enough to not hang the
+	// package if the fetch isn't interrupted.
+	config.Clustering.ReplicaFetchTimeout = 20 * time.Second
+	config.Clustering.ReplicaMaxIdleWait = time.Hour
+	server := runServerWithConfig(t, config)
+	defer server.Stop()
+
+	nc, err := nats.GetDefaultOptions().Connect()
+	require.NoError(t, err)
+	defer nc.Close()
+
+	p := newFollowerPartitionWithLog(t, server)
+
+	var answered int32
+	respondLeaderOffset(t, nc, p, 9, &answered)
+	fetching := make(chan struct{}, 1)
+	_, err = nc.Subscribe(p.getReplicationRequestInbox(), func(*nats.Msg) {
+		// Never answer, so the fetch hangs until cancelled.
+		select {
+		case fetching <- struct{}{}:
+		default:
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, nc.Flush())
+
+	require.NoError(t, p.SetLeader("b", 2))
+	select {
+	case <-fetching:
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower did not start fetching")
+	}
+
+	start := time.Now()
+	require.NoError(t, p.Close())
+	require.Less(t, int64(time.Since(start)), int64(2*time.Second), "Close waited out the fetch timeout")
+}
+
+// Ensure a follower whose fetch fails (e.g. the new leader isn't subscribed
+// yet) retries soon instead of waiting the idle interval, which stalled
+// commits for up to ReplicaMaxIdleWait after every leader change.
+func TestPartitionFollowerRetriesFailedFetchQuickly(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	config.Clustering.ReplicaMaxIdleWait = time.Hour
+	server := runServerWithConfig(t, config)
+	defer server.Stop()
+
+	nc, err := nats.GetDefaultOptions().Connect()
+	require.NoError(t, err)
+	defer nc.Close()
+
+	p := newFollowerPartitionWithLog(t, server)
+	defer p.Close()
+
+	var answered int32
+	respondLeaderOffset(t, nc, p, 9, &answered)
+	require.NoError(t, p.SetLeader("b", 2))
+
+	// The leader starts serving fetches only after the first fetch failed.
+	time.Sleep(300 * time.Millisecond)
+	fetched := make(chan struct{}, 1)
+	_, err = nc.Subscribe(p.getReplicationRequestInbox(), func(msg *nats.Msg) {
+		resp := make([]byte, 16)
+		proto.Encoding.PutUint64(resp, 2)
+		proto.Encoding.PutUint64(resp[8:], 4)
+		msg.Respond(resp)
+		select {
+		case fetched <- struct{}{}:
+		default:
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, nc.Flush())
+
+	select {
+	case <-fetched:
+	case <-time.After(3 * time.Second):
+		t.Fatal("follower did not retry the failed fetch before the idle wait")
+	}
+}
+
+// blockingTruncateLog is a commit log whose Truncate blocks until released.
+type blockingTruncateLog struct {
+	commitlog.CommitLog
+	truncating       chan struct{}
+	release          chan struct{}
+	closedOnTruncate int32 // 1 if the log was already closed when Truncate proceeded
+}
+
+func (l *blockingTruncateLog) Truncate(offset int64) error {
+	close(l.truncating)
+	<-l.release
+	if c, ok := l.CommitLog.(interface{ IsClosed() bool }); ok && c.IsClosed() {
+		atomic.StoreInt32(&l.closedOnTruncate, 1)
+	}
+	return l.CommitLog.Truncate(offset)
+}
+
+// Ensure stopping a follower waits for its loop, so the loop never works on
+// the log after the partition moved on (closed it, or started a new term).
+// Here the loop is in the middle of truncating when the partition is closed:
+// Close must wait for the truncation, and the log is closed only afterwards.
+func TestPartitionStopFollowingWaitsForLoop(t *testing.T) {
+	t.Run("Close", func(t *testing.T) {
+		testStopFollowingWaitsForLoop(t, (*partition).Close, true)
+	})
+	t.Run("Delete", func(t *testing.T) {
+		testStopFollowingWaitsForLoop(t, (*partition).Delete, false)
+	})
+}
+
+func testStopFollowingWaitsForLoop(t *testing.T, stopPartition func(*partition) error, checkLog bool) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	config.Clustering.ReplicaMaxIdleWait = time.Hour
+	server := runServerWithConfig(t, config)
+	defer server.Stop()
+
+	nc, err := nats.GetDefaultOptions().Connect()
+	require.NoError(t, err)
+	defer nc.Close()
+
+	p := newFollowerPartitionWithLog(t, server)
+	log := &blockingTruncateLog{
+		CommitLog:  p.log,
+		truncating: make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	p.log = log
+	var once sync.Once
+	release := func() { once.Do(func() { close(log.release) }) }
+	defer release()
+
+	// The leader's log ends at 7, so the follower truncates 8..9.
+	var answered int32
+	respondLeaderOffset(t, nc, p, 7, &answered)
+	require.NoError(t, p.SetLeader("b", 2))
+	select {
+	case <-log.truncating:
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower did not start truncating")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- stopPartition(p) }()
+	select {
+	case <-closed:
+		t.Fatal("partition stopped while the follower loop was still truncating")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the follower loop finished")
+	}
+	// The follower loop must never see a closed log: the log is closed (or
+	// deleted) only after the loop exited.
+	require.Zero(t, atomic.LoadInt32(&log.closedOnTruncate), "log closed under the follower loop")
+	if checkLog {
+		// The truncation completed on the open log before it was closed.
+		require.Equal(t, int64(7), log.NewestOffset())
+	}
+}
+
+// Ensure a replica that becomes leader without having truncated against its
+// previous leader (it couldn't reach it) truncates to the HW before leading,
+// so a divergent uncommitted tail doesn't become authoritative. A replica that
+// did truncate against its leader leads with its log as is.
+func TestPartitionBecomeLeaderAfterUntruncatedFollowerTerm(t *testing.T) {
+	t.Run("Untruncated", func(t *testing.T) {
+		defer cleanupStorage(t)
+
+		config := getTestConfig("a", true, 5050)
+		config.Clustering.ReplicaMaxIdleWait = time.Hour
+		server := runServerWithConfig(t, config)
+		defer server.Stop()
+
+		p := newFollowerPartitionWithLog(t, server)
+		defer p.Close()
+
+		// Follow "b", which never answers, then get elected.
+		require.NoError(t, p.SetLeader("b", 2))
+		time.Sleep(200 * time.Millisecond)
+		require.Equal(t, int64(9), p.log.NewestOffset())
+		require.NoError(t, p.SetLeader("a", 3))
+		require.True(t, p.IsLeader())
+		require.Equal(t, int64(4), p.log.NewestOffset(), "led with an untruncated tail")
+	})
+
+	t.Run("UntruncatedThenFollower", func(t *testing.T) {
+		defer cleanupStorage(t)
+
+		config := getTestConfig("a", true, 5050)
+		config.Clustering.ReplicaMaxIdleWait = time.Hour
+		server := runServerWithConfig(t, config)
+		defer server.Stop()
+
+		p := newFollowerPartitionWithLog(t, server)
+		defer p.Close()
+
+		// Follow "b", which never answers, then follow again in a new epoch.
+		// A later leader's answer doesn't account for epochs it never saw, so
+		// the untruncated tail must not be carried into the next term.
+		require.NoError(t, p.SetLeader("b", 2))
+		time.Sleep(200 * time.Millisecond)
+		require.NoError(t, p.SetLeader("b", 3))
+		require.Equal(t, int64(4), p.log.NewestOffset(), "carried an untruncated tail into the next term")
+	})
+
+	t.Run("Truncated", func(t *testing.T) {
+		defer cleanupStorage(t)
+
+		config := getTestConfig("a", true, 5050)
+		config.Clustering.ReplicaMaxIdleWait = time.Hour
+		server := runServerWithConfig(t, config)
+		defer server.Stop()
+
+		nc, err := nats.GetDefaultOptions().Connect()
+		require.NoError(t, err)
+		defer nc.Close()
+
+		p := newFollowerPartitionWithLog(t, server)
+		defer p.Close()
+
+		// Follow "b", whose log has all of 0..9, then get elected.
+		var answered int32
+		respondLeaderOffset(t, nc, p, 9, &answered)
+		require.NoError(t, p.SetLeader("b", 2))
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			p.mu.RLock()
+			untruncated := p.followerUntruncated
+			p.mu.RUnlock()
+			if !untruncated {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("follower did not truncate against its leader")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		require.NoError(t, p.SetLeader("a", 3))
+		require.True(t, p.IsLeader())
+		require.Equal(t, int64(9), p.log.NewestOffset(), "truncated a log that was already reconciled")
+	})
+}
+
+// Ensure Close arriving while a leader change is stopping the follower term
+// (the leader change is the one waiting for the follower loop) still waits for
+// the loop before closing the log. The leader change already marked the
+// partition as not following, so Close itself has nothing to stop.
+func TestPartitionCloseDuringFollowerStepDown(t *testing.T) {
+	// Delete runs on the Raft FSM goroutine in production, so it can't race a
+	// leader change there; it gets the same protection regardless.
+	t.Run("Close", func(t *testing.T) { testCloseDuringFollowerStepDown(t, (*partition).Close) })
+	t.Run("Delete", func(t *testing.T) { testCloseDuringFollowerStepDown(t, (*partition).Delete) })
+}
+
+func testCloseDuringFollowerStepDown(t *testing.T, stopPartition func(*partition) error) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	config.Clustering.ReplicaMaxIdleWait = time.Hour
+	server := runServerWithConfig(t, config)
+	defer server.Stop()
+
+	nc, err := nats.GetDefaultOptions().Connect()
+	require.NoError(t, err)
+	defer nc.Close()
+
+	p := newFollowerPartitionWithLog(t, server)
+	log := &blockingTruncateLog{
+		CommitLog:  p.log,
+		truncating: make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	p.log = log
+	var once sync.Once
+	release := func() { once.Do(func() { close(log.release) }) }
+	defer release()
+
+	var answered int32
+	respondLeaderOffset(t, nc, p, 7, &answered)
+	require.NoError(t, p.SetLeader("b", 2))
+	select {
+	case <-log.truncating:
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower did not start truncating")
+	}
+
+	// A leader change stops the follower term and waits for the loop.
+	changed := make(chan error, 1)
+	go func() { changed <- p.SetLeader("b", 3) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.mu.RLock()
+		following := p.isFollowing
+		p.mu.RUnlock()
+		if !following {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("leader change did not stop the follower term")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- stopPartition(p) }()
+	select {
+	case <-closed:
+		t.Fatal("partition stopped while the follower loop was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	release()
+	for _, ch := range []chan error{closed, changed} {
+		select {
+		case err := <-ch:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close or the leader change did not return after the loop exited")
+		}
+	}
+	require.Zero(t, atomic.LoadInt32(&log.closedOnTruncate), "log closed under the follower loop")
+}
+
+// Ensure the "follower hasn't truncated" state survives what replaces the
+// in-memory partition: a clean close (pause, shutdown) truncates to the HW and
+// clears the marker, and a crash leaves a marker that makes the next load
+// truncate to the HW before any term starts.
+func TestPartitionFollowerUntruncatedMarker(t *testing.T) {
+	marker := func(server *Server) string {
+		return filepath.Join(server.config.DataDir, "streams", "foo", "0", followerUntruncatedMarker)
+	}
+	reload := func(t *testing.T, server *Server) *partition {
+		p, err := server.newPartition(&proto.Partition{
+			Subject:  "foo",
+			Stream:   "foo",
+			Replicas: []string{"a", "b"},
+			Leader:   "a",
+			Isr:      []string{"a", "b"},
+		}, true, nil)
+		require.NoError(t, err)
+		return p
+	}
+
+	t.Run("Close", func(t *testing.T) {
+		defer cleanupStorage(t)
+
+		config := getTestConfig("a", true, 5050)
+		config.Clustering.ReplicaMaxIdleWait = time.Hour
+		server := runServerWithConfig(t, config)
+		defer server.Stop()
+
+		p := newFollowerPartitionWithLog(t, server)
+		require.NoError(t, p.SetLeader("b", 2))
+		_, err := os.Stat(marker(server))
+		require.NoError(t, err, "no marker while following untruncated")
+
+		require.NoError(t, p.Close())
+		_, err = os.Stat(marker(server))
+		require.True(t, os.IsNotExist(err), "marker left after close")
+
+		p = reload(t, server)
+		defer p.Close()
+		require.Equal(t, int64(4), p.log.NewestOffset(), "close didn't truncate the untruncated tail")
+	})
+
+	t.Run("Crash", func(t *testing.T) {
+		defer cleanupStorage(t)
+
+		config := getTestConfig("a", true, 5050)
+		config.Clustering.ReplicaMaxIdleWait = time.Hour
+		server := runServerWithConfig(t, config)
+		defer server.Stop()
+
+		p := newFollowerPartitionWithLog(t, server)
+		require.NoError(t, p.SetLeader("b", 2))
+		// If an assertion fails before the simulated crash below, stop the
+		// follower loop so server.Stop doesn't wait on it.
+		crashed := p
+		defer func() {
+			crashed.mu.Lock()
+			if crashed.isFollowing {
+				close(crashed.stopFollower)
+				crashed.isFollowing = false
+			}
+			crashed.mu.Unlock()
+		}()
+
+		// The HW was checkpointed when the marker was written, so a restart
+		// truncates to the HW the follower term had, not an older checkpoint.
+		hw, err := os.ReadFile(filepath.Join(server.config.DataDir, "streams", "foo", "0",
+			"replication-offset-checkpoint"))
+		require.NoError(t, err)
+		require.Equal(t, "4", string(hw))
+
+		// Simulate a crash: stop the follower loop and close the log without
+		// going through close(), so nothing truncates or clears the marker.
+		p.mu.Lock()
+		close(p.stopFollower)
+		p.isFollowing = false
+		p.mu.Unlock()
+		p.followerShutdown.Wait()
+		require.NoError(t, p.log.Close())
+		require.Equal(t, int64(9), p.log.NewestOffset())
+		_, err = os.Stat(marker(server))
+		require.NoError(t, err)
+
+		p = reload(t, server)
+		defer p.Close()
+		require.Equal(t, int64(4), p.log.NewestOffset(), "restart didn't truncate the untruncated tail")
+		_, err = os.Stat(marker(server))
+		require.True(t, os.IsNotExist(err), "marker left after load")
+	})
+
+	// Server shutdown can close the partition while a leader change is ending
+	// the untruncated follower term. Truncating the closed log fails; the leader
+	// change must not fail because of it (the Raft FSM would panic), and the
+	// marker stays for the next load.
+	t.Run("ClosedConcurrently", func(t *testing.T) {
+		defer cleanupStorage(t)
+
+		config := getTestConfig("a", true, 5050)
+		config.Clustering.ReplicaMaxIdleWait = time.Hour
+		server := runServerWithConfig(t, config)
+		defer server.Stop()
+
+		p := newFollowerPartitionWithLog(t, server)
+		require.NoError(t, p.SetLeader("b", 2))
+
+		// The close got there first: the partition is closing and its log is
+		// closed by the time the leader change ends the follower term.
+		p.mu.Lock()
+		p.closing = true
+		p.mu.Unlock()
+		require.NoError(t, p.log.Close())
+
+		require.NoError(t, p.SetLeader("b", 3))
+		_, err := os.Stat(marker(server))
+		require.NoError(t, err, "marker removed without truncating")
+
+		p = reload(t, server)
+		defer p.Close()
+		require.Equal(t, int64(4), p.log.NewestOffset())
+	})
+
+	// A leader term never leaves a marker behind, or a restart would truncate
+	// the leader's log to the HW.
+	t.Run("LeaderRemovesStaleMarker", func(t *testing.T) {
+		defer cleanupStorage(t)
+
+		server := runServerWithConfig(t, getTestConfig("a", true, 5050))
+		defer server.Stop()
+
+		p := newFollowerPartitionWithLog(t, server)
+		defer p.Close()
+		require.NoError(t, os.WriteFile(marker(server), nil, 0o644))
+
+		require.NoError(t, p.SetLeader("a", 2))
+		_, err := os.Stat(marker(server))
+		require.True(t, os.IsNotExist(err), "leader term kept a follower marker")
+		require.Equal(t, int64(9), p.log.NewestOffset())
+	})
+}
+
+// Ensure Close returns an error instead of hanging when stopping the leader
+// fails: a failed stopLeading never signals the leader goroutines to stop, so
+// waiting for them would block forever.
+func TestPartitionCloseAfterFailedStopLeading(t *testing.T) {
+	defer cleanupStorage(t)
+
+	server := runServerWithConfig(t, getTestConfig("a", true, 5050))
+	defer server.Stop()
+
+	p, err := server.newPartition(&proto.Partition{
+		Subject:  "foo",
+		Stream:   "foo",
+		Replicas: []string{"a", "b"},
+		Leader:   "a",
+		Isr:      []string{"a", "b"},
+	}, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.SetLeader("a", 1))
+
+	// Make stopLeading fail on its first unsubscribe. The failed stop leaves
+	// the leader goroutines running; stop them at the end (also if the test
+	// fails) so server.Stop doesn't wait on them.
+	require.NoError(t, p.sub.Unsubscribe())
+	stopLeader := p.stopLeader
+	defer close(stopLeader)
+
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	select {
+	case err := <-closed:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung after stopLeading failed")
 	}
 }

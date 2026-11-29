@@ -214,11 +214,13 @@ message ReplicationRequest {
 }
 
 message LeaderEpochOffsetRequest {
-    uint64 leaderEpoch = 1;
+    uint64 leaderEpoch        = 1; // Latest leader epoch in the requester's log
+    uint64 currentLeaderEpoch = 2; // Requester's view of the partition leader epoch (0 = unknown, older replicas)
 }
 
 message LeaderEpochOffsetResponse {
     int64 endOffset = 1;
+    reserved 2; // Was notLeader during development; never released
 }
 
 message PropagatedRequest {

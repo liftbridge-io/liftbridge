@@ -829,6 +829,18 @@ func (l *commitLog) checkpointHWLoop() {
 	}
 }
 
+// CheckpointHW writes the current high watermark to disk now, rather than
+// waiting for the periodic checkpoint. It returns ErrCommitLogClosed if the log
+// is closed.
+func (l *commitLog) CheckpointHW() error {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.IsClosed() {
+		return ErrCommitLogClosed
+	}
+	return l.checkpointHW()
+}
+
 func (l *commitLog) checkpointHW() error {
 	var (
 		hw   = l.hw

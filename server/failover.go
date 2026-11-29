@@ -64,7 +64,12 @@ func (f *failoverStatus) report(ctx context.Context, witness string) *status.Sta
 	if leaderFailed {
 		if f.timer != nil {
 			f.timer.Stop()
+			f.timer = nil
 		}
+		// Start over for the next failover. These witnesses reported the
+		// leader being replaced; keeping them would let a single report about
+		// a later leader trigger another failover without a quorum.
+		f.witnesses = make(map[string]struct{})
 		f.mu.Unlock()
 		return f.failover.Failover(ctx)
 	}
