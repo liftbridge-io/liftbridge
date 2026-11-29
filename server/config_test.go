@@ -49,6 +49,7 @@ func TestNewConfigFromFile(t *testing.T) {
 	require.Equal(t, []string{"a", "b"}, config.Clustering.RaftBootstrapPeers)
 	require.Equal(t, time.Minute, config.Clustering.ReplicaMaxLagTime)
 	require.Equal(t, 30*time.Second, config.Clustering.ReplicaMaxLeaderTimeout)
+	require.Equal(t, 3*time.Second, config.Clustering.ShutdownHandoffTimeout)
 	require.Equal(t, 2*time.Second, config.Clustering.ReplicaMaxIdleWait)
 	require.Equal(t, 3*time.Second, config.Clustering.ReplicaFetchTimeout)
 	require.Equal(t, 1, config.Clustering.MinISR)
@@ -79,6 +80,7 @@ func TestNewConfigDefault(t *testing.T) {
 	require.Equal(t, 512, config.Clustering.RaftCacheSize)
 	require.Equal(t, "liftbridge-default", config.Clustering.Namespace)
 	require.Equal(t, 1024, config.BatchMaxMessages)
+	require.Equal(t, 5*time.Second, config.Clustering.ShutdownHandoffTimeout)
 }
 
 // Ensure that both config file and default configs are loaded.

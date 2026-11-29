@@ -111,7 +111,7 @@ func TestLeaderChangeChecksISRAndExpectedLeader(t *testing.T) {
 
 	// And the election itself refuses a reported leader that's no longer
 	// the leader, before proposing anything.
-	st := m.electNewPartitionLeader(context.Background(), "foo", 0, "a", 5)
+	st := m.electNewPartitionLeader(context.Background(), "foo", 0, "a", 5, "")
 	require.NotNil(t, st)
 	require.Equal(t, codes.FailedPrecondition, st.Code())
 }
