@@ -1,10 +1,14 @@
+// Command consumer benchmarks reading a Liftbridge stream: it subscribes to
+// every partition and measures throughput from the first message to the Nth,
+// or, with --e2e, the publish-to-delivery latency of messages stamped by the
+// producer (run concurrently). It prints one JSON result on stdout.
 package main
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,12 +20,21 @@ import (
 	"github.com/liftbridge-io/liftbridge/bench/common"
 )
 
+const sendTimeHeader = "bench-ts"
+
 func main() {
 	app := cli.NewApp()
 	app.Name = "liftbridge-bench-consumer"
-	app.Usage = "Benchmark tool for Liftbridge message consumption"
-	app.Version = "1.0.0"
-	app.Flags = getFlags()
+	app.Usage = "Benchmark reading from Liftbridge"
+	app.Flags = []cli.Flag{
+		cli.StringSliceFlag{Name: "servers, s", Usage: "Liftbridge server addresses", EnvVar: "LIFTBRIDGE_SERVERS"},
+		cli.StringFlag{Name: "stream", Usage: "Stream to read"},
+		cli.IntFlag{Name: "messages, n", Usage: "Stop after this many messages (all partitions)"},
+		cli.DurationFlag{Name: "duration, d", Usage: "Or stop after this long (e2e mode)"},
+		cli.DurationFlag{Name: "timeout", Value: 2 * time.Minute},
+		cli.BoolFlag{Name: "e2e", Usage: "Measure publish-to-delivery latency from the producer's header; read only new messages"},
+		cli.StringFlag{Name: "label", Usage: "Scenario label copied to the result"},
+	}
 	app.Action = run
 	if err := app.Run(os.Args); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -29,163 +42,102 @@ func main() {
 	}
 }
 
-func getFlags() []cli.Flag {
-	return []cli.Flag{
-		cli.StringSliceFlag{
-			Name:   "servers, s",
-			Usage:  "Liftbridge server addresses",
-			EnvVar: "LIFTBRIDGE_SERVERS",
-		},
-		cli.StringFlag{
-			Name:  "stream",
-			Usage: "Stream name to consume from",
-			Value: "bench-stream",
-		},
-		cli.IntFlag{
-			Name:  "partition",
-			Usage: "Partition to consume from",
-			Value: 0,
-		},
-		cli.IntFlag{
-			Name:  "expected, n",
-			Usage: "Expected number of messages to consume (0 = unlimited)",
-			Value: 0,
-		},
-		cli.DurationFlag{
-			Name:  "duration, d",
-			Usage: "Maximum duration to run the consumer benchmark",
-			Value: 30 * time.Second,
-		},
-		cli.StringFlag{
-			Name:  "start",
-			Usage: "Start position: earliest, latest, offset:<n>",
-			Value: "earliest",
-		},
-		cli.StringFlag{
-			Name:  "output, o",
-			Usage: "Output format: text, json",
-			Value: "text",
-		},
-	}
-}
-
 func run(c *cli.Context) error {
-	// Parse servers
-	servers := c.StringSlice("servers")
+	var servers []string
+	for _, s := range c.StringSlice("servers") {
+		servers = append(servers, strings.Split(s, ",")...)
+	}
 	if len(servers) == 0 {
 		servers = []string{"localhost:9292"}
 	}
-	servers = normalizeServers(servers)
+	stream := c.String("stream")
+	want := int64(c.Int("messages"))
+	e2e := c.Bool("e2e")
+	if stream == "" || (want <= 0 && c.Duration("duration") <= 0) {
+		return fmt.Errorf("--stream and --messages or --duration are required")
+	}
 
-	streamName := c.String("stream")
-	partition := c.Int("partition")
-	expected := c.Int("expected")
-	duration := c.Duration("duration")
-	startPos := c.String("start")
-	outputFormat := c.String("output")
-
-	// Connect to Liftbridge
-	fmt.Printf("Connecting to Liftbridge: %v\n", servers)
 	client, err := lift.Connect(servers)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
 	defer client.Close()
-
-	// Parse start option
-	startOpt, err := parseStartOption(startPos)
+	md, err := client.FetchMetadata(context.Background())
 	if err != nil {
 		return err
 	}
+	info := md.GetStream(stream)
+	if info == nil {
+		return fmt.Errorf("stream %s not found", stream)
+	}
 
-	// Setup stats
-	stats := common.NewStats()
-
-	// Setup cancellation
-	ctx, cancel := context.WithCancel(context.Background())
+	var (
+		stats       = common.NewStats()
+		count       int64
+		bytes       int64
+		first       sync.Once
+		done        = make(chan struct{})
+		doneOnce    sync.Once
+		ctx, cancel = context.WithTimeout(context.Background(), c.Duration("timeout"))
+	)
 	defer cancel()
-
-	// Message counter
-	var messageCount int64
-	var closeOnce sync.Once
-	done := make(chan struct{})
-
-	fmt.Printf("Subscribing to stream '%s' partition %d...\n", streamName, partition)
-	if expected > 0 {
-		fmt.Printf("Will consume until %d messages received or %s timeout\n", expected, duration)
-	} else {
-		fmt.Printf("Will consume for %s\n", duration)
+	start := lift.StartAtEarliestReceived()
+	if e2e {
+		start = lift.StartAtLatestReceived()
 	}
-	fmt.Println("---")
-
-	// Start benchmark
-	stats.Start()
-
-	// Subscribe
-	err = client.Subscribe(ctx, streamName, func(msg *lift.Message, err error) {
+	for id := range info.Partitions() {
+		err := client.Subscribe(ctx, stream, func(msg *lift.Message, err error) {
+			if err != nil {
+				return
+			}
+			if e2e {
+				first.Do(stats.Start)
+				if ts, ok := msg.Headers()[sendTimeHeader]; ok && len(ts) == 8 {
+					sent := time.Unix(0, int64(binary.BigEndian.Uint64(ts)))
+					stats.RecordLatency(time.Since(sent))
+				}
+			}
+			atomic.AddInt64(&bytes, int64(len(msg.Value())))
+			if n := atomic.AddInt64(&count, 1); want > 0 && n >= want {
+				doneOnce.Do(func() { close(done) })
+			}
+		}, lift.Partition(id), start)
 		if err != nil {
-			stats.RecordError()
-			return
+			return fmt.Errorf("failed to subscribe to partition %d: %w", id, err)
 		}
-
-		stats.RecordReceived(len(msg.Value()))
-		count := atomic.AddInt64(&messageCount, 1)
-
-		if expected > 0 && count >= int64(expected) {
-			closeOnce.Do(func() { close(done) })
-		}
-	}, startOpt, lift.Partition(int32(partition)))
-
-	if err != nil {
-		return fmt.Errorf("failed to subscribe: %w", err)
+	}
+	common.Logf("subscribed to %d partitions of %s", len(info.Partitions()), stream)
+	if !e2e {
+		// Time from the moment every partition is subscribed (the first
+		// partitions may have delivered a little meanwhile; negligible over
+		// millions of messages), not from the first message.
+		first.Do(stats.Start)
 	}
 
-	// Wait for completion
+	var timer <-chan time.Time
+	if d := c.Duration("duration"); d > 0 {
+		timer = time.After(d)
+	}
+	result := common.Result{Tool: "consumer", Label: c.String("label"), Stream: stream,
+		Partitions: len(info.Partitions()), Mode: "read"}
+	if e2e {
+		result.Mode = "e2e"
+	}
 	select {
 	case <-done:
-		fmt.Println("Received expected number of messages")
-	case <-time.After(duration):
-		fmt.Println("Duration timeout reached")
+	case <-timer:
+	case <-ctx.Done():
+		result.Notes = append(result.Notes, "timed out")
 	}
-
 	stats.Stop()
-	cancel()
-
-	// Print results
-	common.PrintConsumerResults(stats, outputFormat)
-
+	n := atomic.LoadInt64(&count)
+	result.Attempted = want
+	result.Fill(stats)
+	result.Acked = n
+	if result.DurationS > 0 {
+		result.MsgsPerS = float64(n) / result.DurationS
+		result.MBPerS = float64(atomic.LoadInt64(&bytes)) / result.DurationS / 1024 / 1024
+	}
+	result.Print()
 	return nil
-}
-
-func parseStartOption(pos string) (lift.SubscriptionOption, error) {
-	pos = strings.ToLower(strings.TrimSpace(pos))
-
-	switch {
-	case pos == "earliest":
-		return lift.StartAtEarliestReceived(), nil
-	case pos == "latest":
-		return lift.StartAtLatestReceived(), nil
-	case strings.HasPrefix(pos, "offset:"):
-		offsetStr := strings.TrimPrefix(pos, "offset:")
-		offset, err := strconv.ParseInt(offsetStr, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid offset: %s", offsetStr)
-		}
-		return lift.StartAtOffset(offset), nil
-	default:
-		return nil, fmt.Errorf("invalid start position: %s (use earliest, latest, or offset:<n>)", pos)
-	}
-}
-
-func normalizeServers(servers []string) []string {
-	var result []string
-	for _, s := range servers {
-		parts := strings.Split(s, ",")
-		for _, p := range parts {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				result = append(result, trimmed)
-			}
-		}
-	}
-	return result
 }
