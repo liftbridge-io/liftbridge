@@ -457,10 +457,14 @@ func (m *metadataAPI) PauseStream(ctx context.Context, req *proto.PauseStreamOp)
 		}
 	}
 
-	// Replicate stream pausing through Raft.
+	// Replicate stream pausing through Raft. Fenced: pausing changes the
+	// partitions' epoch, so requests made before (e.g. an ISR expansion)
+	// can't apply to them after.
+	fenced := *req
+	fenced.Fence = true
 	op := &proto.RaftLog{
 		Op:            proto.Op_PAUSE_STREAM,
-		PauseStreamOp: req,
+		PauseStreamOp: &fenced,
 	}
 
 	// Wait on result of pausing.
@@ -498,10 +502,12 @@ func (m *metadataAPI) ResumeStream(ctx context.Context, req *proto.ResumeStreamO
 		}
 	}
 
-	// Replicate stream resume through Raft.
+	// Replicate stream resume through Raft (fenced, as pausing).
+	fenced := *req
+	fenced.Fence = true
 	op := &proto.RaftLog{
 		Op:             proto.Op_RESUME_STREAM,
-		ResumeStreamOp: req,
+		ResumeStreamOp: &fenced,
 	}
 
 	// Wait on result of replication.
@@ -2141,7 +2147,7 @@ func (m *metadataAPI) checkShrinkISRPreconditions(op *proto.RaftLog) error {
 	if err != nil {
 		return err
 	}
-	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToRemove, false); problem != "" {
+	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToRemove, false, 0); problem != "" {
 		return errors.New(problem)
 	}
 	return nil
@@ -2171,7 +2177,7 @@ func (m *metadataAPI) checkExpandISRPreconditions(op *proto.RaftLog) error {
 	if err != nil {
 		return err
 	}
-	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToAdd, true); problem != "" {
+	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToAdd, true, req.ExpectedEpoch); problem != "" {
 		return errors.New(problem)
 	}
 	return nil
@@ -2202,12 +2208,19 @@ type opSkipped struct {
 
 // isrChangeProblem describes why the leader in leaderEpoch can't add (or
 // remove) the replica to (from) the partition's ISR now, or returns "" if it
-// can.
-func isrChangeProblem(p *partition, leader string, leaderEpoch uint64, replica string, add bool) string {
+// can. A non-zero expectedEpoch must equal the partition's epoch: the leader
+// counted the replica as pending since that epoch.
+func isrChangeProblem(p *partition, leader string, leaderEpoch uint64, replica string, add bool,
+	expectedEpoch uint64) string {
+
 	currentLeader, currentEpoch := p.GetLeader()
 	if leader != currentLeader || leaderEpoch != currentEpoch {
 		return fmt.Sprintf("leader generation mismatch, current leader: %s epoch: %d, got leader: %s epoch: %d",
 			currentLeader, currentEpoch, leader, leaderEpoch)
+	}
+	if expectedEpoch != 0 && p.GetEpoch() != expectedEpoch {
+		return fmt.Sprintf("partition %s changed since the request (epoch %d, expected %d)",
+			p, p.GetEpoch(), expectedEpoch)
 	}
 	inISR := false
 	for _, r := range p.GetISR() {

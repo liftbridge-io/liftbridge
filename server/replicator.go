@@ -89,6 +89,7 @@ func (r *replicator) start(stop <-chan struct{}) {
 		r.fetched = true
 		r.lastOffset = req.Offset
 		r.mu.Unlock()
+		r.partition.pendingProgress(r.replica)
 
 		// Update the ISR replica's latest offset for the partition. This is
 		// used by the leader to know when to commit messages.
@@ -176,11 +177,15 @@ func (r *replicator) tick(stop <-chan struct{}) {
 				r.replica, r.partition, lastSeenElapsed, lastCaughtUpElapsed)
 
 			r.shrinkISR()
-		} else if !outOfSync && r.canRejoin() && !r.partition.inISR(r.replica) {
-			// Add replica back into ISR.
-			r.partition.srv.logger.Infof("Replica %s for partition %s caught back up with leader, "+
-				"rejoining ISR", r.replica, r.partition)
-			r.expandISR()
+		} else if !r.partition.inISR(r.replica) {
+			// Add the replica back into the ISR if it caught up (proposing
+			// again while its addition is pending, until it's added or can't
+			// be anymore).
+			if epoch, ok := r.partition.markPendingExpand(r, !outOfSync); ok {
+				r.partition.srv.logger.Infof("Replica %s for partition %s caught back up with leader, "+
+					"rejoining ISR", r.replica, r.partition)
+				r.expandISR(epoch)
+			}
 		}
 
 		timer.Reset(computeTick(lastCaughtUpElapsed, r.maxLagTime))
@@ -206,13 +211,14 @@ func (r *replicator) shrinkISR() {
 
 // expandISR sends an ExpandISR request to the controller to add the replica to
 // the ISR.
-func (r *replicator) expandISR() {
+func (r *replicator) expandISR(expectedEpoch uint64) {
 	req := &proto.ExpandISROp{
-		Stream:       r.partition.Stream,
-		Partition:    r.partition.Id,
-		ReplicaToAdd: r.replica,
-		Leader:       r.leader,
-		LeaderEpoch:  r.epoch,
+		Stream:        r.partition.Stream,
+		Partition:     r.partition.Id,
+		ReplicaToAdd:  r.replica,
+		Leader:        r.leader,
+		LeaderEpoch:   r.epoch,
+		ExpectedEpoch: expectedEpoch,
 	}
 	if err := r.partition.srv.metadata.ExpandISR(context.Background(), req); err != nil {
 		r.partition.srv.logger.Errorf(
@@ -269,6 +275,14 @@ func (r *replicator) canRejoin() bool {
 	fetched, offset := r.fetched, r.lastOffset
 	r.mu.RUnlock()
 	return fetched && offset >= r.partition.log.HighWatermark()
+}
+
+// lastReport returns whether the replica fetched since it last left the ISR
+// (or since the term started) and the offset it last reported.
+func (r *replicator) lastReport() (bool, int64) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.fetched, r.lastOffset
 }
 
 // removedFromISR records that the replica left the ISR: it must fetch again

@@ -61,6 +61,7 @@ message ExpandISROp {
     string leader       = 4;
     uint64 leaderEpoch  = 5;
     bool   checked      = 6; // Applying checks the leader and epoch, and that the replica is a replica not in the ISR (unset in entries from earlier versions, which apply unchecked)
+    uint64 expectedEpoch = 7; // If set, applies only if the partition's epoch is still this one (the leader counts the replica as pending until then)
 }
 
 message DeleteStreamOp {
@@ -71,11 +72,13 @@ message PauseStreamOp {
     string         stream     = 1;
     repeated int32 partitions = 2;
     bool           resumeAll  = 3;
+    bool           fence      = 4; // Applying sets the partitions' epoch to the entry's index (unset in entries from earlier versions)
 }
 
 message ResumeStreamOp {
     string         stream     = 1;
     repeated int32 partitions = 2;
+    bool           fence      = 3; // Applying sets the partitions' epoch to the entry's index (unset in entries from earlier versions)
 }
 
 message ReportLeaderOp {

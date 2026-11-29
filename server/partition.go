@@ -174,7 +174,8 @@ type partition struct {
 	isr                           map[string]*replica
 	minISR                        int
 	replicators                   map[string]*replicator
-	recvChan                      chan *nats.Msg // Publishes received in the current leader term, waiting to be appended
+	recvChan                      chan *nats.Msg            // Publishes received in the current leader term, waiting to be appended
+	pendingISR                    map[string]*pendingExpand // Replicas this leader asked to add to the ISR, not yet added here
 	commitQueue                   *queue.Queue
 	commitCheck                   chan struct{}
 	recovered                     bool
@@ -1576,6 +1577,7 @@ func (p *partition) startReplicating(epoch uint64, stop chan struct{}) {
 	}, &p.shutdown)
 
 	p.replicators = make(map[string]*replicator, len(p.replicas)-1)
+	p.pendingISR = make(map[string]*pendingExpand)
 	for replica := range p.replicas {
 		if replica == p.srv.config.Clustering.ServerID {
 			// Don't replicate to ourselves.
@@ -1616,23 +1618,30 @@ func (p *partition) commitLoop(stop chan struct{}) {
 		// Commit all messages in the queue that have been replicated by all
 		// replicas in the ISR. Do this by taking the min of all latest offsets
 		// in the ISR, updating the HW, and acking queue entries.
-		var (
-			latestOffsets = make([]int64, isrSize)
-			i             = 0
-		)
+		// Replicas whose addition to the ISR this leader requested count too:
+		// once added (possibly on the metadata leader first), they must have
+		// every committed message.
+		latestOffsets := make([]int64, 0, isrSize+len(p.pendingISR))
 		for _, replica := range p.isr {
-			latestOffsets[i] = replica.getLatestOffset()
-			i++
+			latestOffsets = append(latestOffsets, replica.getLatestOffset())
 		}
-		p.mu.RUnlock()
+		for _, pe := range p.pendingISR {
+			offset := int64(-1)
+			if fetched, last := pe.replicator.lastReport(); fetched {
+				offset = last
+			}
+			latestOffsets = append(latestOffsets, offset)
+		}
+		// Keep the lock until the HW is set, so a replica can't be marked
+		// pending against a HW this round is about to pass.
 		var (
 			minLatest      = min(latestOffsets)
 			committed, err = p.commitQueue.TakeUntil(func(pending interface{}) bool {
 				return pending.(*client.Ack).Offset <= minLatest
 			})
 		)
-
 		p.log.SetHighWatermark(minLatest)
+		p.mu.RUnlock()
 
 		// An error here indicates the queue was disposed as a result of the
 		// leader stepping down.
@@ -2002,6 +2011,7 @@ func (p *partition) RemoveFromISR(replica string) error {
 		return fmt.Errorf("%s not a replica", replica)
 	}
 	delete(p.isr, replica)
+	delete(p.pendingISR, replica)
 	if r, ok := p.replicators[replica]; ok && p.isLeading {
 		// It rejoins only after fetching again, with every committed message.
 		r.removedFromISR()
@@ -2041,7 +2051,27 @@ func (p *partition) AddToISR(rep string) error {
 	if !p.inReplicas(rep) {
 		return fmt.Errorf("%s not a replica", rep)
 	}
-	p.isr[rep] = &replica{offset: -1}
+	offset := int64(-1)
+	if p.isLeading {
+		// Start from what the replica reported in this term (the leader
+		// counted it while its addition was pending), so commits don't wait
+		// for its next fetch. The leader itself has its whole log.
+		if rep == p.srv.config.Clustering.ServerID {
+			offset = p.log.NewestOffset()
+		} else if r, ok := p.replicators[rep]; ok {
+			if fetched, last := r.lastReport(); fetched {
+				offset = last
+			}
+		}
+	}
+	p.isr[rep] = &replica{offset: offset}
+	delete(p.pendingISR, rep)
+	if p.isLeading {
+		select {
+		case p.commitCheck <- struct{}{}:
+		default:
+		}
+	}
 
 	// Also update the ISR on the protobuf so this state is persisted.
 	p.Isr = make([]string, 0, len(p.isr))
@@ -2074,6 +2104,21 @@ func (p *partition) GetEpoch() uint64 {
 func (p *partition) SetEpoch(epoch uint64) {
 	p.mu.Lock()
 	p.Epoch = epoch
+	// An addition requested at an earlier epoch can never apply now (it names
+	// the epoch it expects): stop counting the replica.
+	cleared := false
+	for rep, pe := range p.pendingISR {
+		if _, inISR := p.isr[rep]; !inISR && pe.expectedEpoch < epoch {
+			delete(p.pendingISR, rep)
+			cleared = true
+		}
+	}
+	if cleared && p.isLeading {
+		select {
+		case p.commitCheck <- struct{}{}:
+		default:
+		}
+	}
 	p.mu.Unlock()
 }
 
@@ -2407,5 +2452,52 @@ func (p *partition) stopFollowingForShutdown() {
 	}
 	if err := p.stopFollowing(); err != nil {
 		p.srv.logger.Warnf("Failed to stop following partition %s: %v", p, err)
+	}
+}
+
+// pendingExpand is a replica whose addition to the ISR this leader requested,
+// naming the partition epoch it expects; it counts in the commit minimum until
+// it's added here or that epoch has passed.
+type pendingExpand struct {
+	expectedEpoch uint64
+	replicator    *replicator
+}
+
+// markPendingExpand records that the replicator's replica is about to be
+// proposed for the ISR and returns the partition epoch the request must name.
+// The replica must be in sync now: it fetched since leaving the ISR, reporting
+// every committed message. If it's already pending, it returns that epoch (to
+// propose again). It returns false if the replica can't be proposed.
+func (p *partition) markPendingExpand(r *replicator, inSync bool) (uint64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.isLeading || p.replicators[r.replica] != r {
+		return 0, false
+	}
+	if _, inISR := p.isr[r.replica]; inISR {
+		return 0, false
+	}
+	if pe, ok := p.pendingISR[r.replica]; ok {
+		return pe.expectedEpoch, true
+	}
+	fetched, last := r.lastReport()
+	if !inSync || !fetched || last < p.log.HighWatermark() {
+		return 0, false
+	}
+	p.pendingISR[r.replica] = &pendingExpand{expectedEpoch: p.Epoch, replicator: r}
+	return p.Epoch, true
+}
+
+// pendingProgress wakes the commit loop when a pending replica reports
+// progress (it's not in the ISR, so updateISRLatestOffset doesn't).
+func (p *partition) pendingProgress(replica string) {
+	p.mu.RLock()
+	_, pending := p.pendingISR[replica]
+	p.mu.RUnlock()
+	if pending {
+		select {
+		case p.commitCheck <- struct{}{}:
+		default:
+		}
 	}
 }
