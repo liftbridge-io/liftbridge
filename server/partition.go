@@ -27,10 +27,10 @@ import (
 // message processing loop.
 const recvChannelSize = 64 * 1024
 
-// followerUntruncatedMarker is the name of a file in the partition directory
-// that exists while a follower term hasn't truncated against its leader yet,
-// so a restart knows the log may hold a divergent tail (see becomeFollower).
-const followerUntruncatedMarker = "follower-untruncated"
+// legacyFollowerMarker is a file earlier versions left in a partition
+// directory while a follower hadn't truncated against its leader. Epoch-aware
+// truncation made it unnecessary; it's removed when found.
+const legacyFollowerMarker = "follower-untruncated"
 
 const (
 	// replicaRetryMinBackoff and replicaRetryMaxBackoff bound the backoff a
@@ -151,8 +151,6 @@ type partition struct {
 	isFollowing                   bool
 	isClosed                      bool
 	followerShutdown              sync.WaitGroup // Tracks the follower replication loop so stopFollowing can wait for it
-	followerUntruncated           bool           // A follower term started and hasn't truncated against its leader yet (persisted as followerUntruncatedMarker)
-	dir                           string         // Partition data directory
 	closing                       bool           // Set when close() begins; any path that starts a leader/follower term must check it after stopLeadingOrFollowing (which may release mu)
 	replicas                      map[string]struct{}
 	isr                           map[string]*replica
@@ -245,7 +243,6 @@ func (s *Server) newPartition(protoPartition *proto.Partition, recovered bool, c
 
 	st := &partition{
 		Partition:                     protoPartition,
-		dir:                           file,
 		log:                           log,
 		srv:                           s,
 		replicas:                      replicas,
@@ -271,19 +268,10 @@ func (s *Server) newPartition(protoPartition *proto.Partition, recovered bool, c
 		st.encryptionHandler = encryptionHandler
 	}
 
-	// A follower term that never truncated against its leader before the
-	// server stopped (e.g. it crashed while its leader was unreachable) left a
-	// marker. Truncate to the HW before any term starts, as the follower would
-	// have done had it given up on reaching the leader.
-	if _, err := os.Stat(filepath.Join(file, followerUntruncatedMarker)); err == nil {
-		s.logger.Warnf("Partition %s was following without having truncated against its "+
-			"leader when last stopped, truncating log to the HW", name)
-		if err := st.truncateToHW(); err != nil {
-			return nil, errors.Wrap(err, "failed to truncate log")
-		}
-		if err := removeFollowerMarker(file); err != nil {
-			return nil, errors.Wrap(err, "failed to remove follower marker")
-		}
+	// Remove a marker left by an earlier version. Its follower reconciles with
+	// the leader through epochs like any other.
+	if err := os.Remove(filepath.Join(file, legacyFollowerMarker)); err != nil && !os.IsNotExist(err) {
+		return nil, errors.Wrap(err, "failed to remove legacy follower marker")
 	}
 
 	return st, nil
@@ -893,21 +881,8 @@ func (p *partition) becomeLeader(epoch uint64) error {
 		return nil
 	}
 
-	// A leader term must never leave a follower marker behind: loading the
-	// partition again would truncate this leader's log to the HW, dropping
-	// messages acknowledged with AckPolicy_LEADER.
-	if err := p.clearFollowerUntruncated(); err != nil {
-		return errors.Wrap(err, "failed to remove follower marker")
-	}
-
-	if !p.recovered {
-		// Update leader epoch on log if this isn't a recovered partition. A
-		// recovered partition indicates we were the previous leader and are
-		// continuing a leader epoch.
-		if err := p.log.NewLeaderEpoch(epoch); err != nil {
-			return errors.Wrap(err, "failed to update leader epoch on log")
-		}
-	}
+	// The log records the new leader epoch when the first message in it is
+	// written (an epoch starts at its first message).
 
 	// Update this replica's latest offset to ensure it's up to date.
 	rep, ok := p.isr[p.srv.config.Clustering.ServerID]
@@ -1077,7 +1052,6 @@ func (p *partition) becomeFollower() error {
 	// be ready yet, and this runs on the Raft FSM goroutine: waiting here would
 	// stall all metadata changes on this server.
 	p.stopFollower = make(chan struct{})
-	p.setFollowerUntruncated()
 	// Capture the leader, epoch and stop channel while holding the partition
 	// mutex. Reading them inside the goroutine races with later leader
 	// changes: a goroutine scheduled late could pick up the next term's leader,
@@ -1119,30 +1093,6 @@ func (p *partition) stopFollowing() error {
 	p.followerShutdown.Wait()
 	p.mu.Lock()
 
-	// If the term never truncated against its leader (it couldn't reach it),
-	// the log may hold an uncommitted tail that diverges from what that leader
-	// wrote. Truncate to the HW before whatever comes next (leading, following
-	// another leader, closing): leading with that tail would make it
-	// authoritative, and a later leader's answer doesn't account for entries
-	// from epochs it never saw.
-	// TODO: Replace with epoch-aware truncation (KIP-279) so this doesn't drop
-	// entries above a stale HW.
-	if p.followerUntruncated {
-		p.srv.logger.Warnf("Partition %s stopped following without having truncated "+
-			"against its leader, truncating log to the HW", p)
-		if err := p.truncateToHW(); err != nil {
-			if errors.Is(err, commitlog.ErrCommitLogClosed) {
-				// The partition was closed concurrently (server shutdown
-				// racing this leader change). Keep the marker: loading the
-				// partition again truncates to the HW the close checkpointed.
-				return nil
-			}
-			return errors.Wrap(err, "failed to truncate log")
-		}
-		if err := p.clearFollowerUntruncated(); err != nil {
-			return errors.Wrap(err, "failed to remove follower marker")
-		}
-	}
 	return nil
 }
 
@@ -1178,11 +1128,12 @@ func (p *partition) handleLeaderOffsetRequest(msg *nats.Msg) {
 		p.mu.RUnlock()
 		return
 	}
-	endOffset := p.log.LastOffsetForLeaderEpoch(req.LeaderEpoch)
+	leaderEpoch, endOffset := p.log.LastOffsetForLeaderEpoch(req.LeaderEpoch)
 	p.mu.RUnlock()
 
 	resp, err := proto.MarshalLeaderEpochOffsetResponse(&proto.LeaderEpochOffsetResponse{
-		EndOffset: endOffset,
+		EndOffset:   endOffset,
+		LeaderEpoch: leaderEpoch,
 	})
 	if err != nil {
 		panic(err)
@@ -1888,143 +1839,72 @@ func (p *partition) sendReplicationRequest(ctx context.Context, leaderEpoch uint
 	return p.handleReplicationResponse(resp), nil
 }
 
-// truncateUncommitted truncates the log up to the start offset of the first
-// leader epoch larger than the follower's latest leader epoch, as reported by
-// the leader. This removes any potentially uncommitted messages in the log.
+// truncateUncommitted reconciles the follower's log with the leader's before
+// fetching, removing potentially uncommitted messages that diverge from it
+// (see reconcileWithLeader).
 //
-// It retries until the leader answers or stop is closed. A leader that just
-// took over may not be subscribed yet (no responders) or may be slow
-// (timeout); neither is a reason to give up. Falling back to HW truncation on such transient errors
-// can lose acknowledged messages if this follower is later elected leader
-// (issue #38). Failed attempts don't count as hearing from the leader, so a
-// leader that never answers is still reported after ReplicaMaxLeaderTimeout.
-// It returns false if stop was closed before the log was truncated.
+// Requests to the leader are retried until it answers or stop is closed. A
+// leader that just took over may not be subscribed yet (no responders) or may
+// be slow (timeout); neither is a reason to give up. Failed attempts don't
+// count as hearing from the leader, so a leader that never answers is still
+// reported after ReplicaMaxLeaderTimeout. It returns false if stop was closed
+// before the log was reconciled.
 func (p *partition) truncateUncommitted(ctx context.Context, leader string, epoch uint64,
 	stop <-chan struct{}, leaderLastSeen *time.Time, reporting *int32) bool {
 
-	var (
-		lastLogEpoch = p.log.LastLeaderEpoch()
-		backoff      = replicaRetryMinBackoff
-	)
-	for {
-		lastOffset, err := p.sendLeaderOffsetRequest(ctx, lastLogEpoch, epoch)
-		if err == nil {
-			p.srv.logger.Debugf("Truncating log for partition %s to %d", p, lastOffset)
-			// Add 1 because we don't want to truncate the last offset itself.
-			p.truncateLog(lastOffset + 1)
-			p.markFollowerTruncated()
-			*leaderLastSeen = time.Now()
-			return true
-		}
-		select {
-		case <-stop:
-			return false
-		default:
-		}
-		if errors.Is(err, errMalformedLeaderOffsetResponse) {
-			// Not something a retry fixes. Fall back to HW truncation.
-			// TODO: Should this be configurable since there is potential for
-			// data loss or replica divergence?
-			p.srv.logger.Errorf("Falling back to HW truncation for partition %s: %v", p, err)
-			p.truncateLog(p.log.HighWatermark() + 1)
-			p.markFollowerTruncated()
-			return true
-		}
-		p.srv.logger.Warnf("Failed to fetch last offset for leader epoch for partition %s "+
-			"from leader %s, retrying: %v", p, leader, err)
-		p.checkLeaderHealth(leader, epoch, *leaderLastSeen, reporting)
-		if !sleepOrStop(stop, backoff) {
-			return false
-		}
-		backoff = nextReplicaRetryBackoff(backoff)
-	}
-}
-
-// markFollowerTruncated records that the current follower term has truncated
-// its log, so becoming leader later doesn't need to (see becomeLeader).
-func (p *partition) markFollowerTruncated() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.clearFollowerUntruncated(); err != nil {
-		// The flag stays set; the term end retries (truncating to the HW,
-		// which is a no-op for the already truncated part).
-		p.srv.logger.Errorf("Failed to remove follower marker for partition %s: %v", p, err)
-	}
-}
-
-// setFollowerUntruncated records that a follower term started and hasn't
-// truncated against its leader yet, in memory and as a marker file that
-// survives a restart. The HW is checkpointed first so that a restart that finds
-// the marker truncates to the same HW this term would have used. Must be called
-// with the partition mutex held.
-func (p *partition) setFollowerUntruncated() {
-	p.followerUntruncated = true
-	if err := p.log.CheckpointHW(); err != nil {
-		p.srv.logger.Errorf("Failed to checkpoint HW for partition %s: %v", p, err)
-	}
-	marker := filepath.Join(p.dir, followerUntruncatedMarker)
-	f, err := os.Create(marker)
-	if err == nil {
-		err = f.Sync()
-		if cerr := f.Close(); err == nil {
-			err = cerr
+	ask := func(asked uint64) (uint64, int64, error) {
+		backoff := replicaRetryMinBackoff
+		for {
+			leaderEpoch, endOffset, err := p.sendLeaderOffsetRequest(ctx, asked, epoch)
+			if err == nil {
+				return leaderEpoch, endOffset, nil
+			}
+			select {
+			case <-stop:
+				return 0, 0, errReconcileStopped
+			default:
+			}
+			if errors.Is(err, errMalformedLeaderOffsetResponse) {
+				return 0, 0, err
+			}
+			p.srv.logger.Warnf("Failed to fetch last offset for leader epoch for partition %s "+
+				"from leader %s, retrying: %v", p, leader, err)
+			p.checkLeaderHealth(leader, epoch, *leaderLastSeen, reporting)
+			if !sleepOrStop(stop, backoff) {
+				return 0, 0, errReconcileStopped
+			}
+			backoff = nextReplicaRetryBackoff(backoff)
 		}
 	}
-	if err == nil {
-		err = syncDir(p.dir)
-	}
-	if err != nil {
-		// Without the marker a restart won't know to truncate; the in-memory
-		// flag still covers this server's lifetime.
-		p.srv.logger.Errorf("Failed to write follower marker for partition %s: %v", p, err)
-	}
-}
-
-// clearFollowerUntruncated clears what setFollowerUntruncated recorded. The
-// in-memory flag is cleared only once the marker is gone, so a failed removal
-// is retried when the term ends (see stopFollowing). Must be called with the
-// partition mutex held.
-func (p *partition) clearFollowerUntruncated() error {
-	if err := removeFollowerMarker(p.dir); err != nil {
-		return err
-	}
-	p.followerUntruncated = false
-	return nil
-}
-
-// removeFollowerMarker removes the follower marker from the given partition
-// directory, if present, and syncs the directory so the removal survives a
-// crash.
-func removeFollowerMarker(dir string) error {
-	err := os.Remove(filepath.Join(dir, followerUntruncatedMarker))
-	if os.IsNotExist(err) {
+	truncate := func(offset int64) error {
+		p.srv.logger.Debugf("Truncating log for partition %s at offset %d", p, offset)
+		p.truncateLog(offset)
 		return nil
 	}
-	if err != nil {
-		return err
+
+	switch err := reconcileWithLeader(p.log, ask, truncate); {
+	case err == nil:
+		*leaderLastSeen = time.Now()
+		return true
+	case errors.Is(err, errReconcileStopped):
+		return false
+	default:
+		// A malformed response isn't something a retry fixes. Fall back to
+		// HW truncation.
+		// TODO: Should this be configurable since there is potential for
+		// data loss or replica divergence?
+		p.srv.logger.Errorf("Falling back to HW truncation for partition %s: %v", p, err)
+		p.truncateLog(p.log.HighWatermark() + 1)
+		return true
 	}
-	return syncDir(dir)
 }
 
-// syncDir fsyncs a directory so that entries created or removed in it are
-// durable.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
-
-// truncateLog truncates the log at the given offset unless it's already at or
-// below it. A closed log means the partition is closing, which also stops this
-// follower; any other failure leaves the log in an unknown state, so it is
-// fatal, as it was when truncation ran during the leader change itself.
+// truncateLog truncates the log at the given offset (a no-op for messages if
+// it's past the end, but leader epochs starting there are still dropped). A
+// closed log means the partition is closing, which also stops this follower;
+// any other failure leaves the log in an unknown state, so it is fatal, as it
+// was when truncation ran during the leader change itself.
 func (p *partition) truncateLog(offset int64) {
-	if p.log.NewestOffset() < offset {
-		return
-	}
 	if err := p.log.Truncate(offset); err != nil {
 		if errors.Is(err, commitlog.ErrCommitLogClosed) {
 			return
@@ -2033,11 +1913,11 @@ func (p *partition) truncateLog(offset int64) {
 	}
 }
 
-// sendLeaderOffsetRequest asks the partition leader for the last offset of the
-// given leader epoch in its log. currentEpoch is this follower's view of the
+// sendLeaderOffsetRequest asks the partition leader for the largest leader
+// epoch in its log at most the given one, and that epoch's last offset. currentEpoch is this follower's view of the
 // partition leader epoch; servers not leading in it (or a later epoch) don't
 // answer, so the request times out or finds no responders.
-func (p *partition) sendLeaderOffsetRequest(ctx context.Context, leaderEpoch, currentEpoch uint64) (int64, error) {
+func (p *partition) sendLeaderOffsetRequest(ctx context.Context, leaderEpoch, currentEpoch uint64) (uint64, int64, error) {
 	data, err := proto.MarshalLeaderEpochOffsetRequest(&proto.LeaderEpochOffsetRequest{
 		LeaderEpoch:        leaderEpoch,
 		CurrentLeaderEpoch: currentEpoch,
@@ -2049,13 +1929,13 @@ func (p *partition) sendLeaderOffsetRequest(ctx context.Context, leaderEpoch, cu
 	defer cancel()
 	resp, err := p.srv.ncRepl.RequestWithContext(ctx, p.getLeaderOffsetRequestInbox(), data)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	offsetResp, err := proto.UnmarshalLeaderEpochOffsetResponse(resp.Data)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %v", errMalformedLeaderOffsetResponse, err)
+		return 0, 0, fmt.Errorf("%w: %v", errMalformedLeaderOffsetResponse, err)
 	}
-	return offsetResp.EndOffset, nil
+	return offsetResp.LeaderEpoch, offsetResp.EndOffset, nil
 }
 
 // truncateToHW truncates the log up to the latest high watermark. This removes

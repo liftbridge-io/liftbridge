@@ -3,6 +3,7 @@ package commitlog
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -247,7 +248,7 @@ func TestCleanerDeleteLeaderEpochOffsets(t *testing.T) {
 	defer cleanup()
 
 	require.Equal(t, uint64(0), l.LastLeaderEpoch())
-	require.Equal(t, int64(-1), l.LastOffsetForLeaderEpoch(0))
+	requireEpochEnd(t, l, 0, 0, -1)
 
 	// Add some messages.
 	for i := 0; i < 5; i++ {
@@ -281,10 +282,10 @@ func TestCleanerDeleteLeaderEpochOffsets(t *testing.T) {
 
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 0, 0, -1)
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 
 	// Force a clean.
 	require.NoError(t, l.Clean())
@@ -294,15 +295,22 @@ func TestCleanerDeleteLeaderEpochOffsets(t *testing.T) {
 	require.Equal(t, int64(14), l.NewestOffset())
 	require.Equal(t, 1, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 0, 0, 9)
+	requireEpochEnd(t, l, 1, 1, 9)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 }
 
-// Ensure Clean replaces leader epoch offsets in the cache when segments are
-// compacted.
-func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
+func requireEpochEnd(t *testing.T, l *commitLog, epoch, wantEpoch uint64, wantEnd int64) {
+	t.Helper()
+	gotEpoch, gotEnd := l.LastOffsetForLeaderEpoch(epoch)
+	require.Equal(t, wantEpoch, gotEpoch, "epoch for %d", epoch)
+	require.Equal(t, wantEnd, gotEnd, "end offset for %d", epoch)
+}
+
+// Ensure compaction doesn't move leader epoch start offsets to the first
+// message of each epoch that survives it: followers truncate against them.
+func TestCleanerKeepsLeaderEpochOffsetsOnCompaction(t *testing.T) {
 	l, cleanup := setupWithOptions(t, Options{
 		Path:            tempDir(t),
 		MaxSegmentBytes: 6,
@@ -312,7 +320,7 @@ func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
 	defer cleanup()
 
 	require.Equal(t, uint64(0), l.LastLeaderEpoch())
-	require.Equal(t, int64(-1), l.LastOffsetForLeaderEpoch(0))
+	requireEpochEnd(t, l, 0, 0, -1)
 
 	// Add some messages.
 	for i := 0; i < 5; i++ {
@@ -352,10 +360,9 @@ func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
 
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 
 	// Force a clean.
 	require.NoError(t, l.Clean())
@@ -363,12 +370,15 @@ func TestCleanerReplaceLeaderEpochOffsets(t *testing.T) {
 	require.Equal(t, 3, len(l.Segments()))
 	require.Equal(t, int64(4), l.OldestOffset())
 	require.Equal(t, int64(14), l.NewestOffset())
+	// Epoch 1's messages before the oldest remaining offset are gone, so its
+	// start moves to it; epochs 2 and 3 keep their starts (5 and 10) even
+	// though compaction removed their first messages.
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(4), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(9), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 0, 0, 3)
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 }
 
 // Ensure EarliestOffsetAfterTimestamp returns the earliest offset whose
@@ -537,18 +547,60 @@ func TestTruncate(t *testing.T) {
 	require.Equal(t, int64(14), l.NewestOffset())
 	require.Equal(t, 3, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(3), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(10), l.LastOffsetForLeaderEpoch(2))
-	require.Equal(t, int64(14), l.LastOffsetForLeaderEpoch(3))
+	requireEpochEnd(t, l, 0, 0, -1)
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 9)
+	requireEpochEnd(t, l, 3, 3, 14)
 
 	require.NoError(t, l.Truncate(7))
 
 	require.Equal(t, int64(6), l.NewestOffset())
 	require.Equal(t, 2, len(l.leaderEpochCache.epochOffsets))
 	require.Equal(t, uint64(2), l.LastLeaderEpoch())
-	require.Equal(t, int64(0), l.LastOffsetForLeaderEpoch(0))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(1))
+	requireEpochEnd(t, l, 1, 1, 4)
+	requireEpochEnd(t, l, 2, 2, 6)
+	requireEpochEnd(t, l, 3, 2, 6)
+
+	// Truncating past the end leaves messages alone but drops epochs that
+	// start at or after the offset.
+	require.NoError(t, l.leaderEpochCache.Assign(9, 8))
+	require.NoError(t, l.Truncate(8))
+	require.Equal(t, int64(6), l.NewestOffset())
+	require.Equal(t, 2, len(l.leaderEpochCache.epochOffsets))
+	require.Equal(t, uint64(2), l.LastLeaderEpoch())
+}
+
+// Ensure a version 0 leader epoch checkpoint is discarded when the log opens
+// and the cache is rebuilt from the messages, with every epoch starting at its
+// first message.
+func TestLeaderEpochCheckpointV0Rebuilt(t *testing.T) {
+	dir := tempDir(t)
+	defer remove(t, dir)
+	opts := Options{Path: dir, MaxSegmentBytes: 64}
+	l, err := New(opts)
+	require.NoError(t, err)
+	for i, epoch := range []uint64{1, 1, 4, 4, 4, 9} {
+		_, err := l.Append([]*Message{{
+			Value: []byte(strconv.Itoa(i)), Timestamp: time.Now().UnixNano(), LeaderEpoch: epoch,
+		}})
+		require.NoError(t, err)
+	}
+	require.NoError(t, l.Close())
+
+	// What an earlier leader wrote: epochs it led start one offset early.
+	path := filepath.Join(dir, leaderEpochFileName)
+	require.NoError(t, os.WriteFile(path, []byte("0\n3\n1 -1\n4 1\n9 4\n"), 0o644))
+
+	l2, err := New(opts)
+	require.NoError(t, err)
+	cl := l2.(*commitLog)
+	defer cl.Close()
+	requireEpochEnd(t, cl, 1, 1, 1)
+	requireEpochEnd(t, cl, 4, 4, 4)
+	requireEpochEnd(t, cl, 9, 9, 5)
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "1\n3\n1 0\n4 2\n9 5\n", string(b))
 }
 
 // Ensure NotifyLEO returns a closed channel when the given offset is not the

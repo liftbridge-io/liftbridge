@@ -219,8 +219,9 @@ message LeaderEpochOffsetRequest {
 }
 
 message LeaderEpochOffsetResponse {
-    int64 endOffset = 1;
-    reserved 2; // Was notLeader during development; never released
+    int64  endOffset   = 1; // Last offset (inclusive) of leaderEpoch in the responder's log
+    reserved 2;             // Was notLeader during development; never released
+    uint64 leaderEpoch = 3; // Largest epoch in the responder's log at most the one requested (0 = not reported, earlier versions)
 }
 
 message PropagatedRequest {

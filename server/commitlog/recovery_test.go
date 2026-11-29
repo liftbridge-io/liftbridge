@@ -326,11 +326,11 @@ func TestRecoverMissingLeaderEpochs(t *testing.T) {
 
 	l := reopen(t, dir, 150)
 	require.Equal(t, uint64(9), l.LastLeaderEpoch())
-	// Inclusive last offsets per epoch follow the replicated convention:
-	// the start of the next epoch.
-	require.Equal(t, int64(2), l.LastOffsetForLeaderEpoch(1))
-	require.Equal(t, int64(5), l.LastOffsetForLeaderEpoch(3))
-	require.Equal(t, int64(7), l.LastOffsetForLeaderEpoch(7))
+	// Epochs start at their first message: 1@0, 3@2, 7@5, 9@7.
+	requireEpochEnd(t, l, 1, 1, 1)
+	requireEpochEnd(t, l, 3, 3, 4)
+	requireEpochEnd(t, l, 7, 7, 6)
+	requireEpochEnd(t, l, 9, 9, 7)
 }
 
 // Temporary segments left by an interrupted truncation or compaction are

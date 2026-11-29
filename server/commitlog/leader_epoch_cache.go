@@ -21,7 +21,14 @@ import (
 
 const (
 	leaderEpochFileName = "leader-epoch-checkpoint"
-	leaderEpochFileV0   = 0
+	// leaderEpochFileV0 recorded the start offset of epochs assigned by a
+	// new leader as the offset before their first message, and of replicated
+	// epochs as their first message's offset. Such files are discarded on
+	// load and the cache is rebuilt from the log.
+	leaderEpochFileV0 = 0
+	// leaderEpochFileV1 records every epoch's start offset as its first
+	// message's offset.
+	leaderEpochFileV1 = 1
 )
 
 // epochOffset contains the start offset for a given leader epoch.
@@ -51,23 +58,40 @@ func newLeaderEpochCache(name, path string, log logger.Logger) (*leaderEpochCach
 		file   = filepath.Join(path, leaderEpochFileName)
 		epochs = []*epochOffset{}
 	)
+	discarded := false
 	if _, err := os.Stat(file); err == nil {
 		// Load epoch offsets from file.
 		f, err := os.Open(file)
 		if err != nil {
 			return nil, pkgErrors.Wrap(err, "failed to open leader epoch offsets file")
 		}
-		epochs, err = readLeaderEpochOffsets(f)
+		var version int
+		version, epochs, err = readLeaderEpochOffsets(f)
+		f.Close()
 		if err != nil {
 			return nil, pkgErrors.Wrap(err, "failed to read leader epoch offsets file")
 		}
+		if version == leaderEpochFileV0 {
+			// Its start offsets mix two conventions, so they can't be
+			// trusted. The log rebuilds the cache from its messages.
+			log.Warnf("Discarding version %d leader epoch file for log %s; "+
+				"it will be rebuilt from the log", version, name)
+			epochs = []*epochOffset{}
+			discarded = true
+		}
 	}
-	return &leaderEpochCache{
+	cache := &leaderEpochCache{
 		epochOffsets:   epochs,
 		checkpointFile: file,
 		log:            log,
 		name:           name,
-	}, nil
+	}
+	if discarded {
+		if err := cache.flush(); err != nil {
+			return nil, pkgErrors.Wrap(err, "failed to rewrite leader epoch offsets file")
+		}
+	}
+	return cache, nil
 }
 
 // Assign the given leader epoch to the given offset. Once assigned, an epoch
@@ -78,17 +102,28 @@ func (l *leaderEpochCache) Assign(epoch uint64, offset int64) error {
 	return l.assign(epoch, offset)
 }
 
-// LastOffsetForLeaderEpoch returns the start offset of the first leader epoch
-// larger than the provided one or -1 if the current epoch equals the provided
-// one.
-func (l *leaderEpochCache) LastOffsetForLeaderEpoch(epoch uint64) int64 {
+// epochEnd returns the largest cached leader epoch at most the given one and
+// the start offset of the epoch after it, or -1 if it's the latest epoch (its
+// end is the log end). If no cached epoch is at most the given one, it returns
+// the given epoch and the first cached epoch's start offset. ok is false if
+// the cache is empty.
+func (l *leaderEpochCache) epochEnd(epoch uint64) (uint64, int64, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	e := l.findEpoch(epoch + 1)
-	if e == nil {
-		return -1
+	if len(l.epochOffsets) == 0 {
+		return 0, 0, false
 	}
-	return e.startOffset
+	// Index of the first epoch greater than the given one.
+	i := sort.Search(len(l.epochOffsets), func(i int) bool {
+		return l.epochOffsets[i].leaderEpoch > epoch
+	})
+	if i == 0 {
+		return epoch, l.epochOffsets[0].startOffset, true
+	}
+	if i == len(l.epochOffsets) {
+		return l.epochOffsets[i-1].leaderEpoch, -1, true
+	}
+	return l.epochOffsets[i-1].leaderEpoch, l.epochOffsets[i].startOffset, true
 }
 
 // LastLeaderEpoch returns the latest leader epoch for the log.
@@ -164,39 +199,6 @@ func (l *leaderEpochCache) ClearEarliest(offset int64) error {
 	return pkgErrors.Wrap(err, "failed to flush epoch offsets")
 }
 
-// Rebase adds the leader epoch offsets from the given leaderEpochCache
-// starting at the given offset.
-func (l *leaderEpochCache) Rebase(from *leaderEpochCache, offset int64) error {
-	from.mu.RLock()
-	defer from.mu.RUnlock()
-
-	i := sort.Search(len(from.epochOffsets), func(i int) bool {
-		return from.epochOffsets[i].startOffset >= offset
-	})
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, epoch := range from.epochOffsets[i:] {
-		if epoch.leaderEpoch > l.latestEpoch() {
-			if err := l.assign(epoch.leaderEpoch, epoch.startOffset); err != nil {
-				return err
-			}
-		}
-	}
-
-	return l.flush()
-}
-
-// Replace the contents of the cache using the provided one.
-func (l *leaderEpochCache) Replace(from *leaderEpochCache) error {
-	from.mu.RLock()
-	defer from.mu.RUnlock()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.epochOffsets = from.epochOffsets
-	return l.flush()
-}
-
 func (l *leaderEpochCache) earliestOffset() int64 {
 	if len(l.epochOffsets) == 0 {
 		return -1
@@ -263,7 +265,7 @@ func (l *leaderEpochCache) flush() error {
 		return nil
 	}
 	b := new(bytes.Buffer)
-	if _, err := b.WriteString(fmt.Sprintf("%d\n", leaderEpochFileV0)); err != nil {
+	if _, err := b.WriteString(fmt.Sprintf("%d\n", leaderEpochFileV1)); err != nil {
 		return err
 	}
 	if _, err := b.WriteString(fmt.Sprintf("%d\n", len(l.epochOffsets))); err != nil {
@@ -297,31 +299,31 @@ func (l *leaderEpochCache) epochChangeMsg(newEpoch, lastEpoch uint64, newOffset,
 // readLeaderEpochOffsets reads the contents of the leader epoch checkpoint
 // file, which is of the following form:
 //
-// v0:
+// Format (v0 and v1; they differ in what start offsets mean):
 // version
 // num_entries
 // leader_epoch start_offset
 // leader_epoch start_offset
 // ...
-func readLeaderEpochOffsets(file io.Reader) ([]*epochOffset, error) {
+func readLeaderEpochOffsets(file io.Reader) (int, []*epochOffset, error) {
 	scanner := bufio.NewScanner(file)
 	scanner.Split(bufio.ScanWords)
 	if !scanner.Scan() {
-		return nil, errors.New("missing version")
+		return 0, nil, errors.New("missing version")
 	}
 	version, err := strconv.Atoi(scanner.Text())
 	if err != nil {
-		return nil, pkgErrors.Wrap(err, "invalid file version value")
+		return 0, nil, pkgErrors.Wrap(err, "invalid file version value")
 	}
-	if version > leaderEpochFileV0 {
-		return nil, fmt.Errorf("unknown version: %d", version)
+	if version > leaderEpochFileV1 {
+		return 0, nil, fmt.Errorf("unknown version: %d", version)
 	}
 	if !scanner.Scan() {
-		return nil, errors.New("missing number of entries")
+		return 0, nil, errors.New("missing number of entries")
 	}
 	numEntries, err := strconv.Atoi(scanner.Text())
 	if err != nil {
-		return nil, pkgErrors.Wrap(err, "invalid entries count value")
+		return 0, nil, pkgErrors.Wrap(err, "invalid entries count value")
 	}
 
 	var (
@@ -332,19 +334,19 @@ func readLeaderEpochOffsets(file io.Reader) ([]*epochOffset, error) {
 	for scanner.Scan() {
 		leaderEpoch, err := strconv.ParseInt(scanner.Text(), 10, 64)
 		if err != nil {
-			return nil, pkgErrors.Wrap(err, "invalid leader epoch value")
+			return 0, nil, pkgErrors.Wrap(err, "invalid leader epoch value")
 		}
 		if !scanner.Scan() {
-			return nil, errors.New("missing start offset for epoch")
+			return 0, nil, errors.New("missing start offset for epoch")
 		}
 		startOffset, err := strconv.ParseInt(scanner.Text(), 10, 64)
 		if err != nil {
-			return nil, pkgErrors.Wrap(err, "invalid epoch start offset value")
+			return 0, nil, pkgErrors.Wrap(err, "invalid epoch start offset value")
 		}
 
 		if _, ok := epochs[uint64(leaderEpoch)]; ok {
 			// Duplicate entry.
-			return nil, fmt.Errorf("duplicate leader epoch %d", leaderEpoch)
+			return 0, nil, fmt.Errorf("duplicate leader epoch %d", leaderEpoch)
 		}
 		epochs[uint64(leaderEpoch)] = startOffset
 		epochOffsets = append(epochOffsets, &epochOffset{
@@ -354,9 +356,9 @@ func readLeaderEpochOffsets(file io.Reader) ([]*epochOffset, error) {
 	}
 
 	if numEntries != len(epochOffsets) {
-		return nil, fmt.Errorf("expected %s, got %d",
+		return 0, nil, fmt.Errorf("expected %s, got %d",
 			english.Plural(numEntries, "entry", ""), len(epochOffsets))
 	}
 
-	return epochOffsets, nil
+	return version, epochOffsets, nil
 }
