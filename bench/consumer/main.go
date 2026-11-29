@@ -90,8 +90,8 @@ func run(c *cli.Context) error {
 			if err != nil {
 				return
 			}
-			first.Do(stats.Start)
 			if e2e {
+				first.Do(stats.Start)
 				if ts, ok := msg.Headers()[sendTimeHeader]; ok && len(ts) == 8 {
 					sent := time.Unix(0, int64(binary.BigEndian.Uint64(ts)))
 					stats.RecordLatency(time.Since(sent))
@@ -107,6 +107,12 @@ func run(c *cli.Context) error {
 		}
 	}
 	common.Logf("subscribed to %d partitions of %s", len(info.Partitions()), stream)
+	if !e2e {
+		// Time from the moment every partition is subscribed (the first
+		// partitions may have delivered a little meanwhile; negligible over
+		// millions of messages), not from the first message.
+		first.Do(stats.Start)
+	}
 
 	var timer <-chan time.Time
 	if d := c.Duration("duration"); d > 0 {

@@ -7,57 +7,73 @@ import statistics
 import sys
 from collections import defaultdict
 
-ORDER = ["S1", "S2", "S3", "S4-50", "S4-80", "S5-64K", "S5-512K", "S5-900K", "S6",
-         "R1", "CL", "CR", "C1", "C2", "C3", "E1"]
+ORDER = ["S1", "S2", "S2x2", "S3", "S4-50k", "S4-80k", "S5-64K", "S5-512K", "S5-900K",
+         "S6", "R1", "CL", "CR", "C1", "C2", "C2x2", "C3", "E1", "E1-load"]
 
 
-def main(out):
-    runs = defaultdict(list)
-    failed = defaultdict(int)
+def load(out):
+    runs, failed = defaultdict(list), defaultdict(int)
     with open(os.path.join(out, "results.jsonl")) as f:
         for line in f:
             r = json.loads(line)
-            if r.get("failed"):
+            if r.get("failed") or not r.get("result"):
                 failed[r["label"]] += 1
-                continue
-            runs[r["label"]].append(r)
+            else:
+                runs[r["label"]].append(r)
+    return runs, failed
+
+
+def fmt_range(vals, digits=0):
+    med = statistics.median(vals)
+    s = f"{med:,.{digits}f}"
+    if len(vals) > 1:
+        s += f" ({min(vals):,.{digits}f}–{max(vals):,.{digits}f})"
+    return med, s
+
+
+def main(out):
+    runs, failed = load(out)
     env = json.load(open(os.path.join(out, "env.json")))
-    print(f"# Benchmark {env['sha']} ({env['date']})\n")
+    print(f"# Benchmark {env['bin_label']} (binary {env['bin_sha256']}, {env['date']})\n")
     print(f"{env['cpu']}, {env['ncpu']} CPUs, {env['os']}, {env['go']}, "
           f"go-liftbridge {env['go_liftbridge']}, power: {env['power']}; "
-          f"{env['reps']} reps of {env['duration']}.\n")
-    print("| Scenario | msg/s | MB/s | p50 µs | p99 µs | p99.9 µs | errors | server CPU s | routing | spread |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
-    labels = [l for l in ORDER if l in runs] + sorted(l for l in runs if l not in ORDER and not l.endswith("-load"))
+          f"{env['duration']} per scenario; harness {env['harness_sha']}"
+          f"{' (dirty)' if env.get('harness_dirty') else ''}; open-loop rates S4 {env.get('s4_rates')}, "
+          f"E1 {env.get('e1_rate')} msg/s.\n")
+    print("| Scenario | reps | msg/s | MB/s | p50 µs | p99 µs | p99.9 µs | errors | server CPU µs/msg | routing (local) | flags |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    labels = [l for l in ORDER if l in runs or l in failed]
+    labels += sorted(l for l in set(runs) | set(failed) if l not in ORDER)
     for label in labels:
-        rs = runs[label]
+        rs = runs.get(label, [])
+        if not rs:
+            print(f"| {label} | 0 | | | | | | | | | all {failed[label]} failed |")
+            continue
         res = [r["result"] for r in rs]
-
-        def stat(key, src=res):
-            vals = [x[key] for x in src]
-            med = statistics.median(vals)
-            lo, hi = min(vals), max(vals)
-            return med, lo, hi
-
         cells, spread = [], []
-        for key in ["msgs_per_s", "mb_per_s", "lat_p50_us", "lat_p99_us", "lat_p999_us"]:
-            med, lo, hi = stat(key)
-            if med and len(res) > 1 and (hi - lo) / med > 0.10:
+        for key, digits in [("msgs_per_s", 0), ("mb_per_s", 1), ("lat_p50_us", 0),
+                            ("lat_p99_us", 0), ("lat_p999_us", 0)]:
+            vals = [x[key] for x in res]
+            med, s = fmt_range(vals, digits)
+            if med and len(vals) > 1 and (max(vals) - min(vals)) / med > 0.10:
                 spread.append(key)
-            cells.append(f"{med:,.0f}" if key != "mb_per_s" else f"{med:,.1f}")
-            if len(res) > 1:
-                cells[-1] += f" ({lo:,.0f}–{hi:,.0f})" if key != "mb_per_s" else ""
+            cells.append(s)
         errors = sum(x["errors"] for x in res)
-        cpu = statistics.median(r.get("server_cpu_s", 0) for r in rs)
-        routing = ""
-        if res[0].get("routing"):
-            local = sum(1 for e in res[0]["routing"] if e["local"])
-            routing = f"{local}/{len(res[0]['routing'])} local"
-        notes = sorted({n for x in res for n in (x.get("notes") or [])})
-        flag = ", ".join(spread) + (f"; {'; '.join(notes)}" if notes else "")
+        cpu = [r["server_cpu_s"] * 1e6 / max(1, x["acked"]) for r, x in zip(rs, res) if "server_cpu_s" in r]
+        cpu_s = fmt_range(cpu)[1] if cpu else ""
+        local = [sum(e["local"] for e in x["routing"]) / len(x["routing"]) for x in res if x.get("routing")]
+        routing = f"{statistics.mean(local):.0%}" + (f" ({min(local):.0%}–{max(local):.0%})" if len(local) > 1 else "") if local else ""
+        notes = sorted({n for x in res for n in (x.get("notes") or []) if not n.startswith("max dispatch lag")})
+        lags = [n for x in res for n in (x.get("notes") or []) if n.startswith("max dispatch lag")]
+        flags = []
+        if spread:
+            flags.append("spread>10%: " + ", ".join(spread))
+        flags += notes
+        if lags:
+            flags.append(sorted(lags)[-1])
         if failed[label]:
-            flag += f"; {failed[label]} failed"
-        print(f"| {label} | " + " | ".join(cells) + f" | {errors} | {cpu:.1f} | {routing} | {flag} |")
+            flags.append(f"{failed[label]} failed")
+        print(f"| {label} | {len(rs)} | " + " | ".join(cells) + f" | {errors} | {cpu_s} | {routing} | {'; '.join(flags)} |")
 
     rss = os.path.join(out, "rss.jsonl")
     if os.path.exists(rss):

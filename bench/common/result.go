@@ -94,11 +94,21 @@ func ProcessCPUSeconds() float64 {
 // v2.4.0's choice: a hashring over the metadata's broker addresses plus the
 // bootstrap addresses, keyed by "stream:partition" (brokers.go, metadata.go).
 func Routing(ctx context.Context, client lift.Client, bootstrap []string, stream string) ([]RoutingEntry, error) {
-	md, err := client.FetchMetadata(ctx)
-	if err != nil {
-		return nil, err
+	var (
+		md  *lift.Metadata
+		s   *lift.StreamInfo
+		err error
+	)
+	// A broker that hasn't applied the stream yet may answer: retry briefly.
+	for attempt := 0; attempt < 50 && s == nil; attempt++ {
+		if attempt > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if md, err = client.FetchMetadata(ctx); err != nil {
+			return nil, err
+		}
+		s = md.GetStream(stream)
 	}
-	s := md.GetStream(stream)
 	if s == nil {
 		return nil, fmt.Errorf("stream %s not in metadata", stream)
 	}
