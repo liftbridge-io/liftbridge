@@ -51,6 +51,7 @@ message ShrinkISROp {
     string replicaToRemove = 3;
     string leader          = 4;
     uint64 leaderEpoch     = 5;
+    bool   checked         = 6; // Applying checks the leader and epoch, and that the replica is an ISR member other than the leader (unset in entries from earlier versions, which apply unchecked)
 }
 
 message ExpandISROp {
@@ -59,6 +60,7 @@ message ExpandISROp {
     string replicaToAdd = 3;
     string leader       = 4;
     uint64 leaderEpoch  = 5;
+    bool   checked      = 6; // Applying checks the leader and epoch, and that the replica is a replica not in the ISR (unset in entries from earlier versions, which apply unchecked)
 }
 
 message DeleteStreamOp {
@@ -85,9 +87,11 @@ message ReportLeaderOp {
 }
 
 message ChangeLeaderOp {
-    string stream    = 1;
-    int32  partition = 2;
-    string leader    = 3;
+    string stream              = 1;
+    int32  partition           = 2;
+    string leader              = 3;
+    string expectedLeader      = 4; // Leader being replaced; applying checks it's still the leader (with expectedLeaderEpoch) and that the new leader is in the ISR
+    uint64 expectedLeaderEpoch = 5; // 0 in entries from earlier versions, which apply unchecked
 }
 
 message ReportConsumerGroupCoordinatorOp {

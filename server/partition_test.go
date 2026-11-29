@@ -729,8 +729,9 @@ func TestComputeTick(t *testing.T) {
 }
 
 // Ensure becomeLeader handles the case where the leader is not in the ISR
-// gracefully by adding self to ISR instead of panicking. This can happen
-// when restoring from a corrupt Raft snapshot. See issue #354.
+// gracefully instead of panicking. This can happen when restoring from a
+// corrupt Raft snapshot (see issue #354). It must not add itself to the ISR:
+// only Raft entries may change the ISR every server must agree on.
 func TestPartitionBecomeLeaderNotInISR(t *testing.T) {
 	defer cleanupStorage(t)
 
@@ -753,13 +754,10 @@ func TestPartitionBecomeLeaderNotInISR(t *testing.T) {
 	// Verify leader is not in ISR initially.
 	require.NotContains(t, p.GetISR(), "a")
 
-	// Call becomeLeader - this should NOT panic and should add self to ISR.
+	// Call becomeLeader - this should NOT panic or change the ISR.
 	err = p.becomeLeader(1)
 	require.NoError(t, err)
-
-	// Verify leader was added to ISR.
-	require.Contains(t, p.GetISR(), "a")
-	require.Contains(t, p.GetISR(), "b")
+	require.Equal(t, []string{"b"}, p.GetISR())
 }
 
 // Ensure startGoroutineWG and startGoroutineWithArgsWG register the goroutine
@@ -1251,17 +1249,20 @@ func TestPartitionLeaderOffsetRequestFencing(t *testing.T) {
 		return resp.EndOffset, nil
 	}
 
-	// Leading in epoch 2: answers requesters in epoch 2, behind it (1), and
-	// older replicas that don't send an epoch (0). Stays silent for a
-	// requester in a later epoch: this server would be a stale leader.
+	// Leading in epoch 2: answers requesters in epoch 2 and behind it (1).
+	// Stays silent for a requester in a later epoch (this server would be a
+	// stale leader) and for one that doesn't send an epoch (0: earlier
+	// versions, unsupported).
 	require.NoError(t, p.SetLeader("a", 2))
-	for _, epoch := range []uint64{2, 1, 0} {
+	for _, epoch := range []uint64{2, 1} {
 		end, err := request(epoch)
 		require.NoError(t, err, "epoch %d", epoch)
 		require.Equal(t, int64(9), end)
 	}
 	_, err = request(3)
 	require.Error(t, err, "answered a requester in a later leader epoch")
+	_, err = request(0)
+	require.Error(t, err, "answered a requester without a leader epoch")
 
 	// No longer leading, but still subscribed (an old leader that hasn't
 	// stepped down yet), alongside the real leader whose log ends at 7. Every
@@ -1277,9 +1278,6 @@ func TestPartitionLeaderOffsetRequestFencing(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(7), end, "stale leader's answer won")
 	}
-	end, err := request(0)
-	require.NoError(t, err)
-	require.Equal(t, int64(7), end, "stale leader answered an older replica")
 
 	// With only the stale subscription left, nobody answers.
 	require.NoError(t, leader.Unsubscribe())

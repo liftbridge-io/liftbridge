@@ -69,7 +69,7 @@ type metadataAPI struct {
 	*Server
 	streams            map[string]*stream
 	mu                 sync.RWMutex
-	partitionFailovers map[*partition]*failoverStatus
+	partitionFailovers map[partitionFailoverKey]*failoverStatus
 	cachedBrokers      []*client.Broker
 	cachedServerIDs    map[string]struct{}
 	lastCached         time.Time
@@ -88,7 +88,7 @@ func newMetadataAPI(s *Server) *metadataAPI {
 	m := &metadataAPI{
 		Server:             s,
 		streams:            make(map[string]*stream),
-		partitionFailovers: make(map[*partition]*failoverStatus),
+		partitionFailovers: make(map[partitionFailoverKey]*failoverStatus),
 		consumerGroups:     make(map[string]*consumerGroup),
 		groupFailovers:     make(map[*consumerGroup]*failoverStatus),
 	}
@@ -565,10 +565,14 @@ func (m *metadataAPI) ShrinkISR(ctx context.Context, req *proto.ShrinkISROp) *st
 				leader, epoch, req.Leader, req.LeaderEpoch))
 	}
 
-	// Replicate ISR shrink through Raft.
+	// Replicate ISR shrink through Raft. The leader check above is a fast
+	// path; the precondition (after a barrier, serialized with other
+	// operations) and applying the entry check again.
+	checked := *req
+	checked.Checked = true
 	op := &proto.RaftLog{
 		Op:          proto.Op_SHRINK_ISR,
-		ShrinkISROp: req,
+		ShrinkISROp: &checked,
 	}
 
 	// Wait on result of replication.
@@ -578,6 +582,9 @@ func (m *metadataAPI) ShrinkISR(ctx context.Context, req *proto.ShrinkISROp) *st
 	}
 	if err := future.Error(); err != nil {
 		return status.Newf(codes.Internal, "Failed to shrink ISR: %v", err.Error())
+	}
+	if skipped, ok := future.Response().(*opSkipped); ok {
+		return status.Newf(codes.FailedPrecondition, "ISR shrink not applied: %s", skipped.reason)
 	}
 
 	return nil
@@ -616,10 +623,13 @@ func (m *metadataAPI) ExpandISR(ctx context.Context, req *proto.ExpandISROp) *st
 				leader, epoch, req.Leader, req.LeaderEpoch))
 	}
 
-	// Replicate ISR expand through Raft.
+	// Replicate ISR expand through Raft. The leader check above is a fast
+	// path; the precondition and applying the entry check again.
+	checked := *req
+	checked.Checked = true
 	op := &proto.RaftLog{
 		Op:          proto.Op_EXPAND_ISR,
-		ExpandISROp: req,
+		ExpandISROp: &checked,
 	}
 
 	// Wait on result of replication.
@@ -629,6 +639,9 @@ func (m *metadataAPI) ExpandISR(ctx context.Context, req *proto.ExpandISROp) *st
 	}
 	if err := future.Error(); err != nil {
 		return status.Newf(codes.Internal, "Failed to expand ISR: %v", err.Error())
+	}
+	if skipped, ok := future.Response().(*opSkipped); ok {
+		return status.Newf(codes.FailedPrecondition, "ISR expand not applied: %s", skipped.reason)
 	}
 
 	return nil
@@ -668,33 +681,66 @@ func (m *metadataAPI) ReportLeader(ctx context.Context, req *proto.ReportLeaderO
 				leader, epoch, req.Leader, req.LeaderEpoch))
 	}
 
+	// Reports count toward failing over this leader in this epoch only: a
+	// report about an earlier leader must not help depose a later one.
+	key := partitionFailoverKey{
+		stream:      req.Stream,
+		partition:   req.Partition,
+		leader:      req.Leader,
+		leaderEpoch: req.LeaderEpoch,
+	}
 	m.mu.Lock()
-	failover := m.partitionFailovers[partition]
+	failover := m.partitionFailovers[key]
 	if failover == nil {
 		failover = newPartitionFailoverStatus(
-			partition,
+			func() int {
+				if p := m.GetPartition(key.stream, key.partition); p != nil {
+					return p.ISRSize()
+				}
+				return 0
+			},
 			m.config.Clustering.ReplicaMaxLeaderTimeout,
-			m.newPartitionFailoverExpiredHandler(partition),
-			m.newPartitionFailoverHandler(partition),
+			m.newPartitionFailoverExpiredHandler(key),
+			m.newPartitionFailoverHandler(key),
 		)
-		m.partitionFailovers[partition] = failover
+		m.partitionFailovers[key] = failover
 	}
 	m.mu.Unlock()
 
 	return failover.report(ctx, req.Replica)
 }
 
-func (m *metadataAPI) newPartitionFailoverExpiredHandler(p *partition) failoverExpiredHandler {
+// partitionFailoverKey identifies a partition leader in a leader epoch whose
+// failure is being reported.
+type partitionFailoverKey struct {
+	stream      string
+	partition   int32
+	leader      string
+	leaderEpoch uint64
+}
+
+func (m *metadataAPI) newPartitionFailoverExpiredHandler(key partitionFailoverKey) failoverExpiredHandler {
 	return func() {
 		m.mu.Lock()
-		delete(m.partitionFailovers, p)
+		delete(m.partitionFailovers, key)
 		m.mu.Unlock()
 	}
 }
 
-func (m *metadataAPI) newPartitionFailoverHandler(p *partition) failoverHandler {
+func (m *metadataAPI) newPartitionFailoverHandler(key partitionFailoverKey) failoverHandler {
 	return func(ctx context.Context) *status.Status {
-		return m.electNewPartitionLeader(ctx, p)
+		st := m.electNewPartitionLeader(ctx, key.stream, key.partition, key.leader, key.leaderEpoch)
+		if st == nil {
+			// That leader is replaced; reports about it are refused from now
+			// on, so its failover would never expire.
+			m.mu.Lock()
+			if f, ok := m.partitionFailovers[key]; ok {
+				f.cancel()
+				delete(m.partitionFailovers, key)
+			}
+			m.mu.Unlock()
+		}
+		return st
 	}
 }
 
@@ -1428,7 +1474,7 @@ func (m *metadataAPI) resetFailovers() {
 	for _, failover := range m.partitionFailovers {
 		failover.cancel()
 	}
-	m.partitionFailovers = make(map[*partition]*failoverStatus)
+	m.partitionFailovers = make(map[partitionFailoverKey]*failoverStatus)
 
 	for _, failover := range m.groupFailovers {
 		failover.cancel()
@@ -1519,11 +1565,10 @@ func (m *metadataAPI) deleteStream(stream *stream, epoch uint64) error {
 // group assignments.
 func (m *metadataAPI) removeStream(stream *stream, epoch uint64) {
 	delete(m.streams, stream.GetName())
-	for _, partition := range stream.GetPartitions() {
-		failover, ok := m.partitionFailovers[partition]
-		if ok {
+	for key, failover := range m.partitionFailovers {
+		if key.stream == stream.GetName() {
 			failover.cancel()
-			delete(m.partitionFailovers, partition)
+			delete(m.partitionFailovers, key)
 		}
 	}
 	m.startGoroutine(func() {
@@ -1589,21 +1634,32 @@ func (m *metadataAPI) getClusterServerIDs() ([]string, error) {
 	return ids, nil
 }
 
-// electNewPartitionLeader selects a new leader for the given partition,
-// applies this update to the Raft group, and notifies the replica set. This
-// will fail if the current broker is not the metadata leader.
-func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, partition *partition) *status.Status {
+// electNewPartitionLeader replaces the given leader of the partition, as of
+// the given leader epoch, with a member of its ISR, and applies this through
+// Raft. It fails if the partition's leader changed since (a report about an
+// earlier leader must not depose a later one), if there's no other ISR
+// member, or if this server is not the metadata leader.
+func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, stream string, partitionID int32,
+	expectedLeader string, expectedEpoch uint64) *status.Status {
+
+	partition := m.GetPartition(stream, partitionID)
+	if partition == nil {
+		return status.Newf(codes.FailedPrecondition, "No such partition [stream=%s, partition=%d]",
+			stream, partitionID)
+	}
+	if leader, epoch := partition.GetLeader(); leader != expectedLeader || epoch != expectedEpoch {
+		return status.Newf(codes.FailedPrecondition,
+			"Partition leader changed: current leader: %s epoch: %d, reported leader: %s epoch: %d",
+			leader, epoch, expectedLeader, expectedEpoch)
+	}
 	isr := partition.GetISR()
 	// TODO: add support for "unclean" leader elections.
 	if len(isr) <= 1 {
 		return status.New(codes.FailedPrecondition, "No ISR candidates")
 	}
-	var (
-		candidates = make([]string, 0, len(isr)-1)
-		leader, _  = partition.GetLeader()
-	)
+	candidates := make([]string, 0, len(isr)-1)
 	for _, candidate := range isr {
-		if candidate == leader {
+		if candidate == expectedLeader {
 			continue
 		}
 		candidates = append(candidates, candidate)
@@ -1614,15 +1670,20 @@ func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, partition *pa
 	}
 
 	// Select a new leader.
-	leader = m.selectPartitionLeader(candidates)
+	leader := m.selectPartitionLeader(candidates)
 
-	// Replicate leader change through Raft.
+	// Replicate leader change through Raft. The precondition (after a
+	// barrier, serialized with other operations) and applying the entry
+	// check that the leader is still the one being replaced and the new
+	// leader is still in the ISR.
 	op := &proto.RaftLog{
 		Op: proto.Op_CHANGE_LEADER,
 		ChangeLeaderOp: &proto.ChangeLeaderOp{
-			Stream:    partition.Stream,
-			Partition: partition.Id,
-			Leader:    leader,
+			Stream:              stream,
+			Partition:           partitionID,
+			Leader:              leader,
+			ExpectedLeader:      expectedLeader,
+			ExpectedLeaderEpoch: expectedEpoch,
 		},
 	}
 
@@ -1633,6 +1694,9 @@ func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, partition *pa
 	}
 	if err := future.Error(); err != nil {
 		return status.Newf(codes.Internal, "Failed to replicate leader change: %v", err.Error())
+	}
+	if skipped, ok := future.Response().(*opSkipped); ok {
+		return status.Newf(codes.FailedPrecondition, "Leader change not applied: %s", skipped.reason)
 	}
 
 	return nil
@@ -1886,9 +1950,10 @@ func (m *metadataAPI) waitForMetadataLeader(ctx context.Context) (bool, error) {
 			}
 			break
 		}
-		// Wait up to deadline for a metadata leader to be established.
+		// Wait up to deadline for a metadata leader to be established, unless
+		// the context is cancelled.
 		deadline, _ := ctx.Deadline()
-		if time.Now().Before(deadline) {
+		if ctx.Err() == nil && time.Now().Before(deadline) {
 			time.Sleep(2 * time.Millisecond)
 			continue
 		}
@@ -2034,28 +2099,134 @@ func (m *metadataAPI) checkResumeStreamPreconditions(op *proto.RaftLog) error {
 	return nil
 }
 
-// checkShrinkISRPreconditions checks if the partition whose ISR is being
-// shrunk exists. If the stream doesn't exist, it returns ErrStreamNotFound. If
-// the partition doesn't exist, it returns ErrPartitionNotFound. Otherwise, it
-// returns nil.
+// checkShrinkISRPreconditions checks that the partition whose ISR is being
+// shrunk exists (else ErrStreamNotFound or ErrPartitionNotFound), that the
+// requester is still its leader in the same leader epoch, and that the replica
+// is an ISR member other than the leader.
 func (m *metadataAPI) checkShrinkISRPreconditions(op *proto.RaftLog) error {
-	return m.partitionExists(op.ShrinkISROp.Stream, op.ShrinkISROp.Partition)
+	req := op.ShrinkISROp
+	p, err := m.existingPartition(req.Stream, req.Partition)
+	if err != nil {
+		return err
+	}
+	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToRemove, false); problem != "" {
+		return errors.New(problem)
+	}
+	return nil
 }
 
-// checkExpandISRPreconditions checks if the partition whose ISR is being
-// expanded exists. If the stream doesn't exist, it returns ErrStreamNotFound.
-// If the partition doesn't exist, it returns ErrPartitionNotFound. Otherwise,
-// it returns nil.
+// existingPartition returns the partition, or ErrStreamNotFound or
+// ErrPartitionNotFound.
+func (m *metadataAPI) existingPartition(streamName string, partitionID int32) (*partition, error) {
+	if err := m.partitionExists(streamName, partitionID); err != nil {
+		return nil, err
+	}
+	p := m.GetPartition(streamName, partitionID)
+	if p == nil {
+		// Removed since partitionExists looked.
+		return nil, ErrPartitionNotFound
+	}
+	return p, nil
+}
+
+// checkExpandISRPreconditions checks that the partition whose ISR is being
+// expanded exists (else ErrStreamNotFound or ErrPartitionNotFound), that the
+// requester is still its leader in the same leader epoch, and that the replica
+// is one of its replicas and not already in the ISR.
 func (m *metadataAPI) checkExpandISRPreconditions(op *proto.RaftLog) error {
-	return m.partitionExists(op.ExpandISROp.Stream, op.ExpandISROp.Partition)
+	req := op.ExpandISROp
+	p, err := m.existingPartition(req.Stream, req.Partition)
+	if err != nil {
+		return err
+	}
+	if problem := isrChangeProblem(p, req.Leader, req.LeaderEpoch, req.ReplicaToAdd, true); problem != "" {
+		return errors.New(problem)
+	}
+	return nil
 }
 
-// checkChangeLeaderPreconditions checks if the partition whose leader is being
-// changed exists. If the stream doesn't exist, it returns ErrStreamNotFound.
-// If the partition doesn't exist, it returns ErrPartitionNotFound. Otherwise,
-// it returns nil.
+// checkChangeLeaderPreconditions checks that the partition whose leader is
+// being changed exists (else ErrStreamNotFound or ErrPartitionNotFound), that
+// its leader is still the one being replaced, in the same leader epoch, and
+// that the new leader is in its ISR.
 func (m *metadataAPI) checkChangeLeaderPreconditions(op *proto.RaftLog) error {
-	return m.partitionExists(op.ChangeLeaderOp.Stream, op.ChangeLeaderOp.Partition)
+	req := op.ChangeLeaderOp
+	p, err := m.existingPartition(req.Stream, req.Partition)
+	if err != nil {
+		return err
+	}
+	if problem := leaderChangeProblem(p, req.ExpectedLeader, req.ExpectedLeaderEpoch, req.Leader); problem != "" {
+		return errors.New(problem)
+	}
+	return nil
+}
+
+// opSkipped is the result of applying a Raft entry whose checks no longer
+// held when it was applied (the state changed after its precondition ran). It
+// changed nothing, on every server.
+type opSkipped struct {
+	reason string
+}
+
+// isrChangeProblem describes why the leader in leaderEpoch can't add (or
+// remove) the replica to (from) the partition's ISR now, or returns "" if it
+// can.
+func isrChangeProblem(p *partition, leader string, leaderEpoch uint64, replica string, add bool) string {
+	currentLeader, currentEpoch := p.GetLeader()
+	if leader != currentLeader || leaderEpoch != currentEpoch {
+		return fmt.Sprintf("leader generation mismatch, current leader: %s epoch: %d, got leader: %s epoch: %d",
+			currentLeader, currentEpoch, leader, leaderEpoch)
+	}
+	inISR := false
+	for _, r := range p.GetISR() {
+		if r == replica {
+			inISR = true
+		}
+	}
+	if add {
+		isReplica := false
+		for _, r := range p.GetReplicas() {
+			if r == replica {
+				isReplica = true
+			}
+		}
+		if !isReplica {
+			return fmt.Sprintf("%s is not a replica of partition %s", replica, p)
+		}
+		if inISR {
+			return fmt.Sprintf("%s is already in the ISR of partition %s", replica, p)
+		}
+		return ""
+	}
+	if replica == currentLeader {
+		return fmt.Sprintf("%s is the leader of partition %s", replica, p)
+	}
+	if !inISR {
+		return fmt.Sprintf("%s is not in the ISR of partition %s", replica, p)
+	}
+	return ""
+}
+
+// leaderChangeProblem describes why the partition's leader can't change from
+// expectedLeader (in expectedEpoch) to candidate now, or returns "" if it can:
+// the leader must still be the one being replaced, and the candidate must be
+// in the ISR (only ISR members are guaranteed to have every committed
+// message).
+func leaderChangeProblem(p *partition, expectedLeader string, expectedEpoch uint64, candidate string) string {
+	currentLeader, currentEpoch := p.GetLeader()
+	if expectedLeader != currentLeader || expectedEpoch != currentEpoch {
+		return fmt.Sprintf("leader changed: current leader: %s epoch: %d, expected leader: %s epoch: %d",
+			currentLeader, currentEpoch, expectedLeader, expectedEpoch)
+	}
+	if candidate == currentLeader {
+		return fmt.Sprintf("%s is already the leader of partition %s", candidate, p)
+	}
+	for _, r := range p.GetISR() {
+		if r == candidate {
+			return ""
+		}
+	}
+	return fmt.Sprintf("%s is not in the ISR of partition %s", candidate, p)
 }
 
 // checkCreateConsumerGroupPreconditions checks if the group to be created

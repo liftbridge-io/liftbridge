@@ -56,19 +56,23 @@ func newFailoverStatus(f failover) *failoverStatus {
 // Otherwise, the expiration timer is reset. A Status is returned if selecting
 // a new leader fails.
 func (f *failoverStatus) report(ctx context.Context, witness string) *status.Status {
+	// Compute the quorum before taking f.mu: it may take other locks (the
+	// metadata store's), and code holding those cancels failovers, which
+	// takes f.mu.
+	quorum := f.failover.Quorum()
+
 	f.mu.Lock()
 
 	f.witnesses[witness] = struct{}{}
-	leaderFailed := len(f.witnesses) > f.failover.Quorum()
+	leaderFailed := len(f.witnesses) > quorum
 
 	if leaderFailed {
 		if f.timer != nil {
 			f.timer.Stop()
 			f.timer = nil
 		}
-		// Start over for the next failover. These witnesses reported the
-		// leader being replaced; keeping them would let a single report about
-		// a later leader trigger another failover without a quorum.
+		// Start over: if this failover doesn't replace the leader, the next
+		// one needs a fresh quorum of reports.
 		f.witnesses = make(map[string]struct{})
 		f.mu.Unlock()
 		return f.failover.Failover(ctx)
@@ -96,17 +100,17 @@ func (f *failoverStatus) cancel() {
 // leader. When a majority of a partition's ISR report the leader as failed, a
 // new leader is selected.
 type partitionFailover struct {
-	partition  *partition
+	isrSize    func() int
 	timeout    time.Duration
 	onExpired  failoverExpiredHandler
 	onFailover failoverHandler
 }
 
-func newPartitionFailoverStatus(partition *partition, timeout time.Duration,
+func newPartitionFailoverStatus(isrSize func() int, timeout time.Duration,
 	onExpired failoverExpiredHandler, onFailover failoverHandler) *failoverStatus {
 
 	return newFailoverStatus(&partitionFailover{
-		partition:  partition,
+		isrSize:    isrSize,
 		timeout:    timeout,
 		onExpired:  onExpired,
 		onFailover: onFailover,
@@ -116,7 +120,7 @@ func newPartitionFailoverStatus(partition *partition, timeout time.Duration,
 // Quorum returns (partition ISR size - 1) / 2. One is subtracted from the ISR
 // size to exclude the leader.
 func (p *partitionFailover) Quorum() int {
-	return (p.partition.ISRSize() - 1) / 2
+	return (p.isrSize() - 1) / 2
 }
 
 // Timeout returns the configured ReplicaMaxLeaderTimeout.

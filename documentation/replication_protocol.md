@@ -67,15 +67,19 @@ few of them are described below along with how they are mitigated.
 ### Partition Leader Failure
 
 If a follower suspects the leader has failed, it will notify the metadata
-leader. If the metadata leader receives a notification from the majority of the
-ISR within a bounded period, it will select a new leader for the partition, apply
-this update to the Raft group, and notify the replica set. Leader reports
-include the current partition `Epoch` and `LeaderEpoch` which is checked against
-by the metadata leader.
+leader. Reports name the leader and its `LeaderEpoch`, and only count toward
+replacing that leader in that epoch. If the metadata leader receives reports
+from the majority of the ISR within a bounded period, it selects a new leader
+from the ISR, applies this update to the Raft group, and notifies the replica
+set. The change only takes effect if, when it's applied, the reported leader
+is still the leader in the same `LeaderEpoch` and the new leader is still in
+the ISR; ISR changes requested by a leader likewise only take effect if it's
+still the leader in the epoch it made the request in.
 
 Committed messages are always preserved during a leadership change, but
 uncommitted messages could be lost. When a partition leader is changed, the
-partition's `Epoch` is incremented.
+partition's `Epoch` is incremented. A new leader counts only the offsets its
+followers report in its own `LeaderEpoch` when advancing the HW.
 
 ### Metadata Leader Failure
 
@@ -91,11 +95,17 @@ This results in incrementing the partition's `Epoch`. The metadata leader
 replicates this fact via Raft. The partition leader continues to commit messages
 with fewer replicas in the ISR, entering an under-replicated state.
 
-When a failed follower is restarted, it requests the last offset for the
-current `LeaderEpoch` from the partition leader, called a `LeaderEpoch` offset
-request. It then truncates its log up to this offset, which removes any
-potentially uncommitted messages from the log.  The replica then begins
-fetching messages from the leader starting at this offset. Once the replica has
+When a failed follower is restarted (and whenever a replica starts following a
+new leader), it reconciles its log with the leader's before fetching. It sends
+a `LeaderEpoch` offset request with the latest `LeaderEpoch` in its log; the
+leader answers with the largest `LeaderEpoch` in its own log at or below that
+one and that epoch's last offset. The follower truncates its log after that
+offset (or after its own end of that epoch, if smaller), repeating the request
+for older epochs while it has epochs the leader doesn't, which removes any
+messages that diverge from the leader's log. If the leader has no epoch to
+compare with (retention removed the start of its log), the follower keeps only
+what its HW covers. The replica then begins fetching messages from the leader
+after the end of its log. Once the replica has
 caught up, it's added back into the ISR and the system resumes its fully
 replicated state. Adding a replica back into the ISR results in incrementing
 the partition's `Epoch`.
