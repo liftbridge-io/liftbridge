@@ -486,6 +486,16 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		return nil, false, err
 	}
 
+	// Leader epochs are Raft indices: any epoch up to here may have been led
+	// by this server before it started (see partition.mustFence).
+	lastIndex, err := logStore.LastIndex()
+	if err != nil {
+		tr.Close()
+		logStore.Close()
+		return nil, false, err
+	}
+	atomic.StoreUint64(&s.startupRaftIndex, lastIndex)
+
 	// Instantiate the Raft node.
 	node, err := raft.NewRaft(config, s, cacheStore, logStore, snapshots, tr)
 	if err != nil {

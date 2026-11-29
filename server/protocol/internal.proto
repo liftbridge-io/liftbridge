@@ -283,13 +283,17 @@ message ServerInfoResponse {
 }
 
 message PartitionStatusRequest {
-    string stream    = 1;
-    int32  partition = 2;
+    string stream      = 1;
+    int32  partition   = 2;
+    uint64 leaderEpoch = 3; // If set, also report the end of this leader epoch in the responder's log
 }
 
 message PartitionStatusResponse {
-    bool exists   = 1;
-    bool isLeader = 2;
+    bool   exists      = 1;
+    bool   isLeader    = 2;
+    bool   hasEpochEnd = 3; // epoch and epochEnd are set (earlier versions don't)
+    uint64 epoch       = 4; // Largest leader epoch in the responder's log at most the requested one
+    int64  epochEnd    = 5; // Last offset of that epoch in the responder's log
 }
 
 message PartitionNotification {

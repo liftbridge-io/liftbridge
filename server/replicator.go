@@ -93,6 +93,12 @@ func (r *replicator) start(stop <-chan struct{}) {
 		case req = <-r.requests:
 		}
 
+		// A follower can't have more than this leader's log: never count
+		// an offset past its end (e.g. reported against a log this leader
+		// lost the tail of).
+		if newest := r.partition.log.NewestOffset(); req.Offset > newest {
+			req.Offset = newest
+		}
 		r.mu.Lock()
 		r.lastSeen = req.received
 		r.fetched = true

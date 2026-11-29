@@ -64,6 +64,7 @@ type authzEnforcer struct {
 // RunServerWithConfig.
 type Server struct {
 	started            int32     // Atomic: Start completed
+	startupRaftIndex   uint64    // Atomic: last index of the local Raft log when the server started
 	handoffOnce        sync.Once // Hands off partition leadership on the first Stop
 	config             *Config
 	listener           net.Listener
@@ -849,6 +850,11 @@ func (s *Server) handlePartitionStatusRequest(m *nats.Msg) {
 	resp := &proto.PartitionStatusResponse{Exists: partition != nil}
 	if partition != nil {
 		resp.IsLeader = partition.IsLeader()
+		if req.LeaderEpoch != 0 {
+			if epoch, end, ok := partition.epochEnd(req.LeaderEpoch); ok {
+				resp.HasEpochEnd, resp.Epoch, resp.EpochEnd = true, epoch, end
+			}
+		}
 	}
 
 	data, err := proto.MarshalPartitionStatusResponse(resp)

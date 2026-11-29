@@ -1659,11 +1659,12 @@ func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, stream string
 			leader, epoch, expectedLeader, expectedEpoch)
 	}
 	isr := partition.GetISR()
+	bump := candidate != "" && candidate == expectedLeader
 	// TODO: add support for "unclean" leader elections.
-	if len(isr) <= 1 {
+	if len(isr) <= 1 && !bump {
 		return status.New(codes.FailedPrecondition, "No ISR candidates")
 	}
-	candidates := make([]string, 0, len(isr)-1)
+	candidates := make([]string, 0, len(isr))
 	for _, candidate := range isr {
 		if candidate == expectedLeader {
 			continue
@@ -1671,7 +1672,7 @@ func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, stream string
 		candidates = append(candidates, candidate)
 	}
 
-	if len(candidates) == 0 {
+	if len(candidates) == 0 && !bump {
 		return status.New(codes.FailedPrecondition, "No ISR candidates")
 	}
 
@@ -2257,7 +2258,8 @@ func isrChangeProblem(p *partition, leader string, leaderEpoch uint64, replica s
 // expectedLeader (in expectedEpoch) to candidate now, or returns "" if it can:
 // the leader must still be the one being replaced, and the candidate must be
 // in the ISR (only ISR members are guaranteed to have every committed
-// message).
+// message). A change from the leader to itself is a bump: a new leader epoch
+// for the same leader (a restarted leader fencing its term).
 func leaderChangeProblem(p *partition, expectedLeader string, expectedEpoch uint64, candidate string) string {
 	currentLeader, currentEpoch := p.GetLeader()
 	if expectedLeader != currentLeader || expectedEpoch != currentEpoch {
@@ -2265,6 +2267,9 @@ func leaderChangeProblem(p *partition, expectedLeader string, expectedEpoch uint
 			currentLeader, currentEpoch, expectedLeader, expectedEpoch)
 	}
 	if candidate == currentLeader {
+		if candidate == expectedLeader {
+			return "" // Bump
+		}
 		return fmt.Sprintf("%s is already the leader of partition %s", candidate, p)
 	}
 	for _, r := range p.GetISR() {
