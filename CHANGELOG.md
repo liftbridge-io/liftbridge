@@ -14,6 +14,19 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 ## Unreleased
 
 ### Bug Fixes
+- **Crash recovery for segments** ([#479](https://github.com/liftbridge-io/liftbridge/issues/479)):
+  if the process died between writing a message to a segment's log file and
+  writing its index entry, the segment reopened with bytes past the end of its
+  index, and the next message was written after them: the log held two entries
+  for the same offset and replicas diverged. Opening a log now reconciles each
+  segment's log and index: in the segment that was being written, valid
+  messages past the index are indexed and partial or corrupt data at the end is
+  truncated; an index that doesn't match its log is rebuilt (validating each
+  message's size, CRC and offset); leftover temporary segments from an
+  interrupted truncation or compaction are removed; and leader epochs missing
+  from the epoch checkpoint are recovered from the log. Other segments are
+  never truncated: if one doesn't match its index and has invalid data, the log
+  fails to open with an error instead.
 - **Graceful shutdown on SIGTERM**: only SIGINT and SIGHUP were handled, so
   `docker stop`, Kubernetes and systemd (which send SIGTERM) killed the server
   without shutting it down. SIGTERM now shuts down gracefully like SIGINT, and
