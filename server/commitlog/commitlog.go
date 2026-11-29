@@ -146,6 +146,12 @@ func New(opts Options) (CommitLog, error) {
 		return nil, err
 	}
 
+	// Add leader epochs the log has but the checkpoint file doesn't (it's
+	// updated after messages are written).
+	if err := l.repairLeaderEpochs(); err != nil {
+		return nil, err
+	}
+
 	go l.checkpointHWLoop()
 	go l.cleanerLoop()
 
@@ -166,6 +172,15 @@ func (l *commitLog) open() error {
 		return errors.Wrap(err, "read dir failed")
 	}
 	for _, file := range files {
+		// Remove temporary segments left by a truncation or compaction that
+		// was interrupted. A later one would otherwise append after their
+		// stale contents.
+		if isTempSegmentFile(file.Name()) {
+			if err := os.Remove(filepath.Join(l.Path, file.Name())); err != nil {
+				return errors.Wrap(err, "failed to remove temporary segment file")
+			}
+			continue
+		}
 		// If this file is an index file, make sure it has a corresponding .log
 		// file.
 		if strings.HasSuffix(file.Name(), indexFileSuffix) {
@@ -202,6 +217,16 @@ func (l *commitLog) open() error {
 			l.hw = hw
 		}
 	}
+	// Make each segment's log and index agree after an unclean shutdown.
+	// Only the last segment can have data discarded (see segment.recover).
+	recoveryTruncated := false
+	for i, segment := range l.segments {
+		truncated, err := segment.recover(i == len(l.segments)-1, l.Logger)
+		if err != nil {
+			return errors.Wrapf(err, "failed to recover segment %s", segment.logPath())
+		}
+		recoveryTruncated = recoveryTruncated || truncated
+	}
 	if len(l.segments) == 0 {
 		segment, err := newSegment(l.Path, 0, l.MaxSegmentBytes, true, "")
 		if err != nil {
@@ -212,7 +237,33 @@ func (l *commitLog) open() error {
 	activeSegment := l.segments[len(l.segments)-1]
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&l.vActiveSegment)),
 		unsafe.Pointer(activeSegment))
+	// If recovery discarded data, the checkpointed HW can point past the new
+	// end of the log; left there, messages appended at those offsets would
+	// count as committed before being replicated. (Without truncation, a HW
+	// past the log end is a normal follower state: followers take the
+	// leader's HW before fetching the data.)
+	if newest := l.NewestOffset(); recoveryTruncated && l.hw > newest {
+		l.Logger.Warnf("High watermark %d of log %s is past its end, lowering it to %d",
+			l.hw, l.name, newest)
+		l.hw = newest
+		// Persist it now: if the process died before the next checkpoint,
+		// the next open wouldn't truncate anything and would keep the old HW.
+		if err := l.checkpointHW(); err != nil {
+			return errors.Wrap(err, "failed to checkpoint high watermark")
+		}
+	}
 	return nil
+}
+
+// isTempSegmentFile reports whether name is a temporary segment file, created
+// while truncating or compacting a segment.
+func isTempSegmentFile(name string) bool {
+	for _, suffix := range []string{cleanedSuffix, truncatedSuffix} {
+		if strings.HasSuffix(name, logSuffix+suffix) || strings.HasSuffix(name, indexSuffix+suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // Append writes the given batch of messages to the log and returns their
