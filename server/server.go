@@ -63,9 +63,12 @@ type authzEnforcer struct {
 // Server is the main Liftbridge object. Create it by calling New or
 // RunServerWithConfig.
 type Server struct {
-	started            int32     // Atomic: Start completed
-	startupRaftIndex   uint64    // Atomic: last index of the local Raft log when the server started
-	handoffOnce        sync.Once // Hands off partition leadership on the first Stop
+	started            int32  // Atomic: Start completed
+	startupRaftIndex   uint64 // Atomic: last index of the local Raft log when the server started
+	fencesMu           sync.Mutex
+	fences             map[fenceKey]struct{} // Leader epochs being fenced (see fenceRestartedLeader)
+	fenceSlots         chan struct{}         // Limits concurrent fence attempts
+	handoffOnce        sync.Once             // Hands off partition leadership on the first Stop
 	config             *Config
 	listener           net.Listener
 	port               int

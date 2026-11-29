@@ -15,47 +15,37 @@ import (
 	"github.com/liftbridge-io/liftbridge/server/commitlog"
 )
 
-// Ensure the fence hands a restarted leader's epoch to the member with the
-// longest log of it, leads in a new epoch when nobody has more, and waits when
-// this server lost committed messages and a member that may have them didn't
-// answer.
+// Ensure the fence hands a restarted leader's epoch to the ISR member with the
+// longest log (comparing (epoch, end): a member with more of an earlier epoch
+// counts when this server has nothing of a later one), leads in a new epoch
+// when it's the longest, and waits for every member to answer unless it has
+// waited long enough.
 func TestDecideFence(t *testing.T) {
+	m := func(id string, epoch uint64, end int64) memberEnd {
+		return memberEnd{id: id, answered: true, logEnd: logEnd{epoch, end}}
+	}
 	for _, tc := range []struct {
-		name          string
-		ownEnd        int64
-		lostCommitted bool
-		members       []memberEnd
-		action        fenceAction
-		candidate     string
+		name         string
+		own          logEnd
+		members      []memberEnd
+		waitedEnough bool
+		action       fenceAction
+		candidate    string
 	}{
-		{"alone", 9, false, nil, fenceBump, ""},
-		{"members shorter", 9, false, []memberEnd{
-			{id: "b", answered: true, epoch: 5, end: 7},
-			{id: "c", answered: true, epoch: 5, end: 9},
-		}, fenceBump, ""},
-		{"longest member takes over", 5, false, []memberEnd{
-			{id: "b", answered: true, epoch: 5, end: 7},
-			{id: "c", answered: true, epoch: 5, end: 9},
-		}, fenceHandOff, "c"},
-		{"member without the epoch doesn't count", 5, false, []memberEnd{
-			{id: "b", answered: true, epoch: 3, end: 20},
-		}, fenceBump, ""},
-		{"unanswered member, nothing lost", 9, false, []memberEnd{
-			{id: "b"},
-		}, fenceBump, ""},
-		{"lost committed, member unanswered", 5, true, []memberEnd{
-			{id: "b"},
-		}, fenceWait, ""},
-		{"lost committed, longer member answered", 5, true, []memberEnd{
-			{id: "b"},
-			{id: "c", answered: true, epoch: 5, end: 8},
-		}, fenceHandOff, "c"},
-		{"lost committed, all answered shorter", 5, true, []memberEnd{
-			{id: "b", answered: true, epoch: 5, end: 4},
-		}, fenceBump, ""},
+		{"alone", logEnd{5, 9}, nil, false, fenceBump, ""},
+		{"members shorter", logEnd{5, 9}, []memberEnd{m("b", 5, 7), m("c", 5, 9)}, false, fenceBump, ""},
+		{"longest member takes over", logEnd{5, 5}, []memberEnd{m("b", 5, 7), m("c", 5, 9)}, false, fenceHandOff, "c"},
+		{"member with more of an earlier epoch", logEnd{3, 89}, []memberEnd{m("b", 3, 100)}, false, fenceHandOff, "b"},
+		{"member with a later epoch this server lost", logEnd{3, 89}, []memberEnd{m("b", 5, 80)}, false, fenceHandOff, "b"},
+		{"member with less of an earlier epoch", logEnd{5, 9}, []memberEnd{m("b", 3, 100)}, false, fenceBump, ""},
+		{"member without any epoch", logEnd{3, 9}, []memberEnd{m("b", 0, 20)}, false, fenceBump, ""},
+		{"unanswered member", logEnd{5, 9}, []memberEnd{{id: "b"}}, false, fenceWait, ""},
+		{"unanswered member, longer one answered", logEnd{5, 5}, []memberEnd{{id: "b"}, m("c", 5, 9)}, false, fenceWait, ""},
+		{"unanswered member, waited enough", logEnd{5, 9}, []memberEnd{{id: "b"}}, true, fenceBump, ""},
+		{"unanswered member, waited enough, longer answered", logEnd{5, 5}, []memberEnd{{id: "b"}, m("c", 5, 9)}, true, fenceHandOff, "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			action, candidate := decideFence(5, tc.ownEnd, tc.lostCommitted, tc.members)
+			action, candidate := decideFence(tc.own, tc.members, tc.waitedEnough)
 			require.Equal(t, tc.action, action)
 			require.Equal(t, tc.candidate, candidate)
 		})
@@ -79,14 +69,13 @@ func TestLeaderBump(t *testing.T) {
 	require.True(t, ok)
 	requireLeader(t, p, "a", 10)
 
-	// Electing the current leader on behalf of another leader isn't a bump.
-	require.Error(t, m.checkChangeLeaderPreconditions(changeLeaderOp("a", "b", 10)))
+	// A bump for an earlier leader epoch is refused.
+	require.Error(t, m.checkChangeLeaderPreconditions(changeLeaderOp("a", "a", 5)))
 }
 
-// Ensure a single server restarted while leading a partition leads it again in
-// a new leader epoch (it fences the epoch it may have led before) and takes
-// writes.
-func TestRestartedLeaderBumpsEpoch(t *testing.T) {
+// Ensure a single-replica partition (nobody to diverge from) isn't fenced: a
+// server restarted while leading it leads it again and takes writes.
+func TestRestartedSingleReplicaLeaderLeads(t *testing.T) {
 	defer cleanupStorage(t)
 	config := getTestConfig("a", true, 5050)
 	s1 := runServerWithConfig(t, config)
@@ -107,7 +96,7 @@ func TestRestartedLeaderBumpsEpoch(t *testing.T) {
 		p := s1.metadata.GetPartition("foo", 0)
 		if p != nil && p.IsLeader() {
 			_, epoch := p.GetLeader()
-			require.Greater(t, epoch, before, "led again in the same epoch")
+			require.Equal(t, before, epoch)
 			break
 		}
 		require.True(t, time.Now().Before(deadline), "restarted server never led again")
@@ -132,7 +121,7 @@ func TestRestartedLeaderWithLostTailHandsOff(t *testing.T) {
 	waitForISR(t, 10*time.Second, name, 0, 3, servers...)
 	require.NoError(t, leader.Stop())
 
-	// Lose the last 4 messages of its log.
+	// Lose the last 5 messages of its log.
 	dir := filepath.Join(leader.config.DataDir, "streams", name, "0")
 	l, err := commitlog.New(commitlog.Options{Path: dir})
 	require.NoError(t, err)
@@ -167,6 +156,14 @@ func TestRestartedLeaderWithLostTailHandsOff(t *testing.T) {
 		msg, err := sub.Recv()
 		require.NoError(t, err)
 		require.Equal(t, fmt.Sprintf("m%d", i), string(msg.Value))
+	}
+
+	// The restarted server follows and gets back what it lost.
+	want := newLeader.metadata.GetPartition(name, 0).log.NewestOffset()
+	deadline := time.Now().Add(10 * time.Second)
+	for restarted.metadata.GetPartition(name, 0).log.NewestOffset() != want {
+		require.True(t, time.Now().Before(deadline), "restarted server didn't catch up")
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -209,4 +206,30 @@ func TestRestartedLeaderLowersHWPastLogEnd(t *testing.T) {
 		require.True(t, time.Now().Before(deadline), "restarted server never led again")
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// Ensure a leader restarted without losing anything (no ISR member has more of
+// its log) keeps the partition, in a new leader epoch, and takes writes.
+func TestRestartedLeaderBumpsEpoch(t *testing.T) {
+	servers, leader, name := startHandoffCluster(t, 10, func(c *Config) {
+		c.Clustering.ShutdownHandoffTimeout = 0 // Restart as if it crashed
+	})
+	waitForISR(t, 10*time.Second, name, 0, 3, servers...)
+	_, before := leader.metadata.GetPartition(name, 0).GetLeader()
+	require.NoError(t, leader.Stop())
+
+	restarted := runServerWithConfig(t, leader.config)
+	t.Cleanup(func() { restarted.Stop() })
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		p := restarted.metadata.GetPartition(name, 0)
+		if p != nil && p.IsLeader() {
+			_, epoch := p.GetLeader()
+			require.Greater(t, epoch, before, "led again in the same epoch")
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "restarted server never led again")
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.NoError(t, publishAckAll(t, restarted, name))
 }

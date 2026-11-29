@@ -849,13 +849,8 @@ func (p *partition) startLeadingOrFollowing() error {
 		if err := p.stopLeadingOrFollowing(); err != nil {
 			return err
 		}
-		if p.fencingEpoch != p.LeaderEpoch {
-			p.fencingEpoch = p.LeaderEpoch
-			p.srv.logger.Infof("Partition %s was led by this server in epoch %d before it started, "+
-				"fencing that epoch before leading", p, p.LeaderEpoch)
-			key := fenceKey{stream: p.Stream, partition: p.Id, epoch: p.LeaderEpoch}
-			p.srv.startGoroutine(func() { p.srv.fenceRestartedLeader(key) })
-		}
+		p.fencingEpoch = p.LeaderEpoch
+		p.srv.startFence(fenceKey{stream: p.Stream, partition: p.Id, epoch: p.LeaderEpoch})
 		return nil
 	}
 	if p.Leader == p.srv.config.Clustering.ServerID {
@@ -927,6 +922,18 @@ func (p *partition) becomeLeader(epoch uint64) error {
 	// continues an epoch it led before restarting: see mustFence.)
 	if err := p.log.NewLeaderEpoch(epoch); err != nil {
 		return errors.Wrap(err, "failed to update leader epoch on log")
+	}
+
+	// A HW past the log end (taken from the previous leader before fetching
+	// the messages, or kept across a crash that lost them) would make new
+	// messages at those offsets look committed before they are.
+	if newest := p.log.NewestOffset(); p.log.HighWatermark() > newest {
+		p.srv.logger.Warnf("Lowering HW of partition %s from %d to its log end %d on becoming leader",
+			p, p.log.HighWatermark(), newest)
+		p.log.OverrideHighWatermark(newest)
+		if err := p.log.CheckpointHW(); err != nil {
+			return errors.Wrap(err, "failed to checkpoint HW")
+		}
 	}
 
 	// Start the term with this replica's offset at its log end and every
@@ -2535,8 +2542,22 @@ func (p *partition) markPendingExpand(r *replicator, inSync bool) (epoch uint64,
 // the entries that assigned them, so any epoch up to the local Raft log's last
 // index at startup may have been. Leading it again would continue a term whose
 // state (the log tail, pending ISR additions) may be gone.
+//
+// A partition with no other replica has nobody to diverge from and an ISR that
+// can't grow: it isn't fenced (becoming leader lowers its HW to its log end).
 func (p *partition) mustFence(epoch uint64) bool {
+	if len(p.replicas) <= 1 {
+		return false
+	}
 	return epoch <= atomic.LoadUint64(&p.srv.startupRaftIndex)
+}
+
+// isFencing reports whether this server is fencing the epoch it leads the
+// partition in (see mustFence).
+func (p *partition) isFencing() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.Leader == p.srv.config.Clustering.ServerID && p.fencingEpoch == p.LeaderEpoch && !p.isLeading
 }
 
 // epochEnd returns the largest leader epoch in the partition's log at most the

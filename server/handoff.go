@@ -134,7 +134,7 @@ func (s *Server) handOffLedPartitions(ctx context.Context) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		if leader, _ := p.GetLeader(); leader != self || p.IsPaused() || p.ISRSize() <= 1 {
+		if leader, _ := p.GetLeader(); leader != self || p.IsPaused() || p.ISRSize() <= 1 || p.isFencing() {
 			continue
 		}
 		candidate, epoch := p.handoffCandidate()

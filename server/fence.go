@@ -10,6 +10,11 @@ import (
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 
+// maxConcurrentFences limits how many fence attempts run at once (each makes
+// a Raft proposal), so a server restarting with many led partitions doesn't
+// flood the metadata leader.
+const maxConcurrentFences = 16
+
 // fenceKey identifies a partition leader epoch being fenced by this server.
 // Partition objects are replaced (resume, restore), so the fence looks the
 // partition up each time.
@@ -19,12 +24,24 @@ type fenceKey struct {
 	epoch     uint64
 }
 
+// logEnd is a position in a partition's log: the largest leader epoch at most
+// the fenced one, and that epoch's last offset. Entries of the same epoch at
+// the same offset are identical, so of two logs the one with the larger
+// (epoch, end) has every entry the other has up to its end, and more.
+type logEnd struct {
+	epoch uint64
+	end   int64
+}
+
+func (a logEnd) longerThan(b logEnd) bool {
+	return a.epoch > b.epoch || (a.epoch == b.epoch && a.end > b.end)
+}
+
 // memberEnd is what an ISR member reported about the fenced epoch.
 type memberEnd struct {
 	id       string
-	answered bool // It answered with the epoch's end
-	epoch    uint64
-	end      int64
+	answered bool // It reported its log end
+	logEnd
 }
 
 // fenceAction is what fencing a restarted leader's epoch does next.
@@ -36,16 +53,17 @@ const (
 	fenceBump                       // Lead in a new leader epoch
 )
 
-// decideFence decides how to fence leader epoch e, given this server's end of
-// that epoch, whether its HW is past its log end (it lost messages it had
-// committed), and what the other ISR members reported. A member that has the
-// epoch with a longer end has messages this server lost: it takes over. If
-// none does, this server leads in a new epoch, unless it lost committed
-// messages and some member didn't answer (that member may have them).
-func decideFence(e uint64, ownEnd int64, lostCommitted bool, members []memberEnd) (fenceAction, string) {
+// decideFence decides how to fence a leader epoch given this server's log end
+// and what the other ISR members reported. Committed messages are on every
+// ISR member, but writes aren't fsynced, so after a crash any of them may have
+// lost some: the longest log takes over (or this server, in a new epoch, if
+// it's the longest). While a member hasn't answered it may be the longest, so
+// it waits, unless waitedEnough: a member silent that long would have been
+// dropped from the ISR by a leader anyway.
+func decideFence(own logEnd, members []memberEnd, waitedEnough bool) (fenceAction, string) {
 	var (
 		best       string
-		bestEnd    = ownEnd
+		bestEnd    = own
 		unanswered = false
 	)
 	for _, m := range members {
@@ -53,27 +71,54 @@ func decideFence(e uint64, ownEnd int64, lostCommitted bool, members []memberEnd
 			unanswered = true
 			continue
 		}
-		if m.epoch == e && m.end > bestEnd {
-			best, bestEnd = m.id, m.end
+		if m.longerThan(bestEnd) {
+			best, bestEnd = m.id, m.logEnd
 		}
+	}
+	if unanswered && !waitedEnough {
+		return fenceWait, ""
 	}
 	if best != "" {
 		return fenceHandOff, best
 	}
-	if lostCommitted && unanswered {
-		return fenceWait, ""
-	}
 	return fenceBump, ""
+}
+
+// startFence starts fencing the given leader epoch unless it's already being
+// fenced.
+func (s *Server) startFence(key fenceKey) {
+	s.fencesMu.Lock()
+	defer s.fencesMu.Unlock()
+	if s.fences == nil {
+		s.fences = make(map[fenceKey]struct{})
+		s.fenceSlots = make(chan struct{}, maxConcurrentFences)
+	}
+	if _, ok := s.fences[key]; ok {
+		return
+	}
+	s.fences[key] = struct{}{}
+	s.logger.Infof("Partition [stream=%s, partition=%d] may have been led by this server in epoch %d "+
+		"before it started; fencing that epoch before leading", key.stream, key.partition, key.epoch)
+	s.startGoroutine(func() {
+		s.fenceRestartedLeader(key)
+		s.fencesMu.Lock()
+		delete(s.fences, key)
+		s.fencesMu.Unlock()
+	})
 }
 
 // fenceRestartedLeader fences a leader epoch this server may have led before
 // it started (see partition.mustFence), so it never continues that term: it
-// hands the leadership off to an ISR member whose log has more of the epoch,
-// or moves to a new leader epoch (followers then reconcile with it). It
-// retries until the partition's leader or epoch changes or the server stops.
+// hands the leadership off to the ISR member with the longest log, or moves to
+// a new leader epoch (followers then reconcile with it). It retries until the
+// partition's leader or epoch changes or the server stops.
 func (s *Server) fenceRestartedLeader(key fenceKey) {
-	self := s.config.Clustering.ServerID
-	backoff := 100 * time.Millisecond
+	var (
+		self     = s.config.Clustering.ServerID
+		started  = time.Now()
+		backoff  = 100 * time.Millisecond
+		lastWarn time.Time
+	)
 	for {
 		select {
 		case <-s.shutdownCh:
@@ -87,28 +132,37 @@ func (s *Server) fenceRestartedLeader(key fenceKey) {
 		if leader, epoch := p.GetLeader(); leader != self || epoch != key.epoch {
 			return // Done (or someone else replaced this leader)
 		}
-		if s.tryFence(p, key) {
+		waitedEnough := time.Since(started) >= s.config.Clustering.ReplicaMaxLagTime
+		s.fenceSlots <- struct{}{}
+		done, waiting := s.tryFence(p, key, waitedEnough)
+		<-s.fenceSlots
+		if done {
 			return
+		}
+		if waiting && time.Since(lastWarn) > 10*time.Second {
+			s.logger.Warnf("Partition %s: waiting for every ISR member to report its log before "+
+				"leading or handing off (at most %s)", p, s.config.Clustering.ReplicaMaxLagTime)
+			lastWarn = time.Now()
 		}
 		select {
 		case <-s.shutdownCh:
 			return
 		case <-time.After(backoff):
 		}
-		if backoff < 2*time.Second {
+		if backoff < time.Second {
 			backoff *= 2
 		}
 	}
 }
 
-// tryFence makes one attempt; it returns true when the fence is done.
-func (s *Server) tryFence(p *partition, key fenceKey) bool {
+// tryFence makes one attempt. It returns whether the fence is done, and
+// whether it's waiting for members to answer.
+func (s *Server) tryFence(p *partition, key fenceKey, waitedEnough bool) (bool, bool) {
 	self := s.config.Clustering.ServerID
-	_, ownEnd, ok := p.epochEnd(key.epoch)
+	ownEpoch, ownEnd, ok := p.epochEnd(key.epoch)
 	if !ok {
-		return false
+		return false, false
 	}
-	lostCommitted := p.log.HighWatermark() > p.log.NewestOffset()
 
 	var (
 		members []memberEnd
@@ -130,16 +184,17 @@ func (s *Server) tryFence(p *partition, key fenceKey) bool {
 	}
 	wg.Wait()
 
-	action, candidate := decideFence(key.epoch, ownEnd, lostCommitted, members)
+	action, candidate := decideFence(logEnd{ownEpoch, ownEnd}, members, waitedEnough)
 	switch action {
 	case fenceWait:
-		s.logger.Warnf("Partition %s lost committed messages and some ISR members didn't answer; "+
-			"waiting before leading", p)
-		return false
+		return false, true
 	case fenceBump:
-		if lostCommitted {
-			// Nobody has more: what's past the log end is gone.
-			p.log.OverrideHighWatermark(p.log.NewestOffset())
+		for _, m := range members {
+			if !m.answered {
+				s.logger.Errorf("Partition %s: ISR member %s didn't report its log within %s; leading "+
+					"without it, which loses any committed messages only it has", p, m.id,
+					s.config.Clustering.ReplicaMaxLagTime)
+			}
 		}
 		candidate = self
 	}
@@ -153,26 +208,36 @@ func (s *Server) tryFence(p *partition, key fenceKey) bool {
 		ExpectedLeader:      self,
 		ExpectedLeaderEpoch: key.epoch,
 	})
-	if st == nil {
-		if candidate == self {
-			s.logger.Infof("Partition %s moves to a new leader epoch", p)
+	if st != nil {
+		if st.Code() == codes.FailedPrecondition {
+			// The leader changed meanwhile (e.g. followers failed it over),
+			// or the candidate left the ISR: the next attempt sees the
+			// current state.
+			s.logger.Debugf("Fencing partition %s: %s", p, st.Message())
 		} else {
-			s.logger.Infof("Handed off partition %s to %s, whose log has more of epoch %d",
-				p, candidate, key.epoch)
+			s.logger.Warnf("Failed to fence partition %s, retrying: %s", p, st.Message())
 		}
-		return true
+		return false, false
 	}
-	if st.Code() == codes.FailedPrecondition {
-		// The leader changed meanwhile (e.g. followers failed it over), or the
-		// candidate left the ISR: the next attempt sees the current state.
-		s.logger.Debugf("Fencing partition %s: %s", p, st.Message())
-	} else {
-		s.logger.Warnf("Failed to fence partition %s, retrying: %s", p, st.Message())
+	if candidate == self {
+		s.logger.Infof("Partition %s moves to a new leader epoch", p)
+		return true, false
 	}
-	return false
+	s.logger.Infof("Handed off partition %s to %s, whose log has more of it", p, candidate)
+
+	// This server lacks messages the new leader has, some possibly committed:
+	// leave the ISR (while it keeps MinISR members) so a failover can't elect
+	// it before it caught up. It rejoins once it has every committed message.
+	newLeader, newEpoch, applied := waitForLeaderChange(ctx, p, self, key.epoch)
+	if applied && p.ISRSize() > p.minISR {
+		if st := s.shrinkSelf(ctx, p, newLeader, newEpoch); st != nil {
+			s.logger.Warnf("Failed to leave ISR of partition %s after handing it off: %s", p, st.Message())
+		}
+	}
+	return true, false
 }
 
-// probeEpochEnd asks an ISR member for its end of the fenced epoch.
+// probeEpochEnd asks an ISR member for its log end at the fenced epoch.
 func (s *Server) probeEpochEnd(id string, key fenceKey) memberEnd {
 	m := memberEnd{id: id}
 	req, err := proto.MarshalPartitionStatusRequest(&proto.PartitionStatusRequest{
