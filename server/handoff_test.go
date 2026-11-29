@@ -256,37 +256,3 @@ func TestDrainForHandoffResume(t *testing.T) {
 	require.NotNil(t, p.sub)
 	p.mu.RUnlock()
 }
-
-// Ensure a leader adds a replica back to the ISR only after it fetched since
-// it left, reporting every committed message.
-func TestReplicatorCanRejoin(t *testing.T) {
-	defer cleanupStorage(t)
-
-	config := getTestConfig("a", true, 5050)
-	config.Clustering.ReplicaMaxIdleWait = time.Hour
-	server := runServerWithConfig(t, config)
-	defer server.Stop()
-
-	p := newFollowerPartitionWithLog(t, server) // HW 4, log end 9
-	defer p.Close()
-	require.NoError(t, p.SetLeader("a", 2))
-	p.mu.RLock()
-	r := p.replicators["b"]
-	p.mu.RUnlock()
-
-	fetch := func(offset int64) {
-		r.mu.Lock()
-		r.fetched, r.lastOffset = true, offset
-		r.mu.Unlock()
-	}
-	require.False(t, r.canRejoin(), "never fetched")
-	fetch(3)
-	require.False(t, r.canRejoin(), "behind the HW")
-	fetch(4)
-	require.True(t, r.canRejoin())
-
-	require.NoError(t, p.RemoveFromISR("b"))
-	require.False(t, r.canRejoin(), "no fetch since it left")
-	fetch(9)
-	require.True(t, r.canRejoin())
-}

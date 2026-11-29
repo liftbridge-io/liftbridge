@@ -152,7 +152,7 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			partition = log.ShrinkISROp.Partition
 		)
 		if skipped := s.checkISRChange(log.ShrinkISROp.Checked, stream, partition, log.ShrinkISROp.Leader,
-			log.ShrinkISROp.LeaderEpoch, replica, false, index); skipped != nil {
+			log.ShrinkISROp.LeaderEpoch, replica, false, 0, index); skipped != nil {
 			return skipped, nil
 		}
 		if err := s.applyShrinkISR(stream, replica, partition, index); err != nil {
@@ -177,7 +177,7 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			partition = log.ExpandISROp.Partition
 		)
 		if skipped := s.checkISRChange(log.ExpandISROp.Checked, stream, partition, log.ExpandISROp.Leader,
-			log.ExpandISROp.LeaderEpoch, replica, true, index); skipped != nil {
+			log.ExpandISROp.LeaderEpoch, replica, true, log.ExpandISROp.ExpectedEpoch, index); skipped != nil {
 			return skipped, nil
 		}
 		if err := s.applyExpandISR(stream, replica, partition, index); err != nil {
@@ -199,6 +199,10 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 		if err := s.applyPauseStream(stream, partitions, resumeAll); err != nil {
 			return nil, err
 		}
+		if log.PauseStreamOp.Fence {
+			// An empty list pauses every partition.
+			s.fencePartitions(stream, partitions, len(partitions) == 0, index)
+		}
 	case proto.Op_SET_STREAM_READONLY:
 		var (
 			stream     = log.SetStreamReadonlyOp.Stream
@@ -215,6 +219,9 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 		)
 		if err := s.applyResumeStream(stream, partitions, recovered); err != nil {
 			return nil, err
+		}
+		if log.ResumeStreamOp.Fence {
+			s.fencePartitions(stream, partitions, false, index)
 		}
 	case proto.Op_CREATE_CONSUMER_GROUP:
 		var (
@@ -481,7 +488,7 @@ func (s *Server) applyCreateStream(protoStream *proto.Stream, recovered bool, ep
 // restoring a snapshot gives the same state as before. It returns a non-nil
 // result if the entry must be skipped.
 func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, leader string,
-	leaderEpoch uint64, replica string, add bool, index uint64) *opSkipped {
+	leaderEpoch uint64, replica string, add bool, expectedEpoch, index uint64) *opSkipped {
 
 	if !checked {
 		return nil
@@ -497,7 +504,7 @@ func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, 
 	if p.GetEpoch() >= index {
 		return nil
 	}
-	if problem := isrChangeProblem(p, leader, leaderEpoch, replica, add); problem != "" {
+	if problem := isrChangeProblem(p, leader, leaderEpoch, replica, add, expectedEpoch); problem != "" {
 		s.logger.Warnf("fsm: Skipping ISR change for partition [stream=%s, partition=%d]: %s",
 			stream, partitionID, problem)
 		return &opSkipped{reason: problem}
@@ -594,6 +601,33 @@ func (s *Server) applyPauseStream(stream string, partitions []int32, resumeAll b
 
 	s.logger.Debugf("fsm: Paused stream %s", stream)
 	return nil
+}
+
+// fencePartitions sets the epoch of the given partitions of the stream (or all
+// of them) to the index of the entry applied, so that requests made before it
+// (which name the epoch they expect) can't apply after it.
+func (s *Server) fencePartitions(streamName string, partitionIDs []int32, all bool, index uint64) {
+	stream := s.metadata.GetStream(streamName)
+	if stream == nil {
+		return
+	}
+	for id, p := range stream.GetPartitions() {
+		if !all && !containsInt32(partitionIDs, id) {
+			continue
+		}
+		if p.GetEpoch() < index {
+			p.SetEpoch(index)
+		}
+	}
+}
+
+func containsInt32(values []int32, value int32) bool {
+	for _, v := range values {
+		if v == value {
+			return true
+		}
+	}
+	return false
 }
 
 // applyResumeStream unpauses the given stream partitions in the metadata

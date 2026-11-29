@@ -117,6 +117,23 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   discarded and rebuilt from the log when it opens. Earlier versions can't
   read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
   each partition directory first. Mixed-version clusters aren't supported.
+- **Adding a replica back to the ISR can no longer lose committed messages**
+  ([#492](https://github.com/liftbridge-io/liftbridge/issues/492)): the
+  partition leader kept committing without the replica until its own server
+  applied the change, while the metadata leader (which elections read) could
+  add it first, so messages acknowledged with `AckPolicy_ALL` in between could
+  be missing on a replica that was then elected. From the moment the leader
+  requests the addition until it applies on the leader, commits also wait for
+  that replica; a replica is requested only after it fetched in the current
+  term, reporting every committed message. Requests name the partition epoch
+  they expect and apply only at that epoch, and pausing or resuming a stream
+  now changes its partitions' epoch, so a late request can't apply. A replica
+  that stops fetching while its addition is pending stalls `AckPolicy_ALL`
+  commits until it's added and then dropped (about 1–2×
+  `replica.max.lag.time`), or, if the metadata quorum is down, until it's
+  back. Upgrading: as for the fixes below, stop every server first and don't
+  roll back. Not covered yet: a partition leader restarting in the same leader
+  epoch ([#487](https://github.com/liftbridge-io/liftbridge/issues/487)).
 - **Leader elections and ISR changes can no longer lose committed messages**
   ([#478](https://github.com/liftbridge-io/liftbridge/issues/478),
   [#486](https://github.com/liftbridge-io/liftbridge/issues/486)): an
