@@ -113,9 +113,15 @@ $ make kind-down
 ## Shutdown
 
 Liftbridge shuts down gracefully on `SIGTERM` (what `docker stop`, Kubernetes
-and systemd send) and `SIGINT` (Ctrl-C): it stops accepting client requests,
-shuts down its Raft node, closes its streams and exits with status 0, or 1 if
-an error occurred while shutting down. A second `SIGTERM` or `SIGINT` while it
+and systemd send) and `SIGINT` (Ctrl-C). First, for up to
+`clustering.shutdown.handoff.timeout` (default 5s), it hands off the leadership
+of the partitions it leads to caught-up replicas and leaves the in-sync replica
+set of partitions it follows, so the rest of the cluster keeps committing
+messages without waiting for timeouts. Then it stops accepting client
+requests, shuts down its Raft node, closes its streams and exits with status 0,
+or 1 if an error occurred while shutting down. Keep the handoff timeout below
+your orchestrator's stop timeout (Docker waits 10s by default, Kubernetes
+`terminationGracePeriodSeconds`, 30s by default). A second `SIGTERM` or `SIGINT` while it
 is shutting down makes it exit immediately with status 1.
 
 When running Liftbridge from a wrapper script, start it with `exec` so it

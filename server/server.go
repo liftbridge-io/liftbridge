@@ -242,11 +242,11 @@ func (s *Server) Start() (err error) {
 func (s *Server) Stop() error {
 	// Hand off partition leadership first, while Raft, NATS and the
 	// partitions still run. Only once, and only if Start completed.
+	health.SetNotServing()
+
 	if atomic.LoadInt32(&s.started) == 1 {
 		s.handoffOnce.Do(s.handOffLeadership)
 	}
-
-	health.SetNotServing()
 
 	// Stop telemetry collector.
 	if s.telemetry != nil {

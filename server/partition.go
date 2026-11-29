@@ -967,21 +967,11 @@ func (p *partition) becomeLeader(epoch uint64) error {
 	}
 
 	// Subscribe to the NATS subject and begin sequencing messages.
-	// TODO: This should be drained on shutdown.
-	// The send is bounded by stop: once the processing loop has exited nobody
-	// receives, and a blocked send would block NATS dispatch forever.
-	leaderStop := p.stopLeader
-	sub, err := p.srv.nc.QueueSubscribe(p.getSubject(), p.Group, func(m *nats.Msg) {
-		select {
-		case recvChan <- m:
-		case <-leaderStop:
-		}
-	})
+	sub, err := p.subscribePublishes(recvChan, p.stopLeader)
 	if err != nil {
 		return abort(errors.Wrap(err, "failed to subscribe to NATS"))
 	}
 	subs = append(subs, sub)
-	sub.SetPendingLimits(-1, -1)
 	p.sub = sub
 	p.srv.nc.Flush()
 
@@ -2012,6 +2002,10 @@ func (p *partition) RemoveFromISR(replica string) error {
 		return fmt.Errorf("%s not a replica", replica)
 	}
 	delete(p.isr, replica)
+	if r, ok := p.replicators[replica]; ok && p.isLeading {
+		// It rejoins only after fetching again, with every committed message.
+		r.removedFromISR()
+	}
 
 	// Also update the ISR on the protobuf so this state is persisted.
 	p.Isr = make([]string, 0, len(p.isr))
@@ -2308,12 +2302,30 @@ func (p *partition) handoffCandidate() (string, uint64) {
 			continue
 		}
 		offset := rep.getLatestOffset()
-		if offset < hw || offset <= bestOffset {
+		if offset < hw || (best != "" && offset <= bestOffset) {
 			continue
 		}
 		best, bestOffset = id, offset
 	}
 	return best, p.LeaderEpoch
+}
+
+// subscribePublishes subscribes to the partition's NATS subject, passing
+// publishes to recvChan for the processing loop. The send is bounded by stop:
+// once the processing loop has exited nobody receives, and a blocked send
+// would block NATS dispatch forever.
+func (p *partition) subscribePublishes(recvChan chan *nats.Msg, stop chan struct{}) (*nats.Subscription, error) {
+	sub, err := p.srv.nc.QueueSubscribe(p.getSubject(), p.Group, func(m *nats.Msg) {
+		select {
+		case recvChan <- m:
+		case <-stop:
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	sub.SetPendingLimits(-1, -1)
+	return sub, nil
 }
 
 // drainForHandoff stops taking publishes for the partition in the given leader
@@ -2327,18 +2339,27 @@ func (p *partition) drainForHandoff(ctx context.Context, epoch uint64) bool {
 		p.mu.Unlock()
 		return false
 	}
-	if p.sub != nil {
-		if err := p.sub.Unsubscribe(); err != nil {
-			p.srv.logger.Warnf("Failed to stop taking publishes for partition %s: %v", p, err)
-		}
-		p.sub = nil
-	}
+	sub := p.sub
+	p.sub = nil
 	recvChan := p.recvChan
 	p.mu.Unlock()
 
+	// Drain rather than unsubscribe: publishes NATS already received for the
+	// subscription are still delivered to the processing loop.
+	if sub != nil {
+		if err := sub.Drain(); err != nil {
+			p.srv.logger.Warnf("Failed to stop taking publishes for partition %s: %v", p, err)
+		}
+		for sub.IsValid() && ctx.Err() == nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
 	// Wait for the received publishes to be appended (the buffer is empty
-	// and the log end stays put), then for them to be committed.
+	// and the log end stays put for longer than a batch can be held), then
+	// for them to be committed.
 	var (
+		stable      = 100*time.Millisecond + p.srv.config.BatchMaxTime
 		lastEnd     = p.log.NewestOffset()
 		stableSince = time.Now()
 	)
@@ -2347,7 +2368,7 @@ func (p *partition) drainForHandoff(ctx context.Context, epoch uint64) bool {
 		if end != lastEnd || len(recvChan) > 0 {
 			lastEnd, stableSince = end, time.Now()
 		}
-		if time.Since(stableSince) >= 100*time.Millisecond && p.log.HighWatermark() >= end {
+		if time.Since(stableSince) >= stable && p.log.HighWatermark() >= end {
 			return true
 		}
 		select {
@@ -2355,5 +2376,36 @@ func (p *partition) drainForHandoff(ctx context.Context, epoch uint64) bool {
 			return true
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+// resumePublishes takes publishes for the partition again after a drain whose
+// leadership handoff failed, if this server still leads it in the given
+// epoch.
+func (p *partition) resumePublishes(epoch uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.isLeading || p.LeaderEpoch != epoch || p.sub != nil || p.closing {
+		return
+	}
+	sub, err := p.subscribePublishes(p.recvChan, p.stopLeader)
+	if err != nil {
+		p.srv.logger.Errorf("Failed to take publishes again for partition %s: %v", p, err)
+		return
+	}
+	p.sub = sub
+}
+
+// stopFollowingForShutdown stops following the partition's leader, so this
+// server, shutting down, doesn't fetch again after leaving the ISR (the leader
+// would add it back, then wait for it).
+func (p *partition) stopFollowingForShutdown() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.isFollowing || p.closing {
+		return
+	}
+	if err := p.stopFollowing(); err != nil {
+		p.srv.logger.Warnf("Failed to stop following partition %s: %v", p, err)
 	}
 }

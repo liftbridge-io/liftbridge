@@ -41,7 +41,8 @@ type replicator struct {
 	leader       string
 	epoch        uint64
 	headersBuf   [28]byte // scratch buffer for reading message headers
-	fetched      bool     // The replica sent a request in this leader term
+	fetched      bool     // The replica sent a request in this leader term (since it last left the ISR)
+	lastOffset   int64    // Latest offset the replica reported
 	writer       replicationProtocolWriter
 	waiter       <-chan struct{}
 }
@@ -86,6 +87,7 @@ func (r *replicator) start(stop <-chan struct{}) {
 		r.mu.Lock()
 		r.lastSeen = req.received
 		r.fetched = true
+		r.lastOffset = req.Offset
 		r.mu.Unlock()
 
 		// Update the ISR replica's latest offset for the partition. This is
@@ -174,7 +176,7 @@ func (r *replicator) tick(stop <-chan struct{}) {
 				r.replica, r.partition, lastSeenElapsed, lastCaughtUpElapsed)
 
 			r.shrinkISR()
-		} else if !outOfSync && r.hasFetched() && !r.partition.inISR(r.replica) {
+		} else if !outOfSync && r.canRejoin() && !r.partition.inISR(r.replica) {
 			// Add replica back into ISR.
 			r.partition.srv.logger.Infof("Replica %s for partition %s caught back up with leader, "+
 				"rejoining ISR", r.replica, r.partition)
@@ -258,17 +260,23 @@ func (r *replicator) replicate(
 	return nil
 }
 
-// caughtUp is called when the follower has caught up with the leader's log.
-// This will register a data waiter on the log so that the leader can notify
-// the follower when new data is available to replicate.
-// hasFetched reports whether the replica sent a request in this leader term.
-// lastSeen starts at the term's start, so without a request a replica that's
-// down (e.g. one that just handed off its leadership and stopped) would look
-// in sync.
-func (r *replicator) hasFetched() bool {
+// canRejoin reports whether the replica may be added back to the ISR: it
+// fetched since it left the ISR (or since the term started: lastSeen starts
+// at the term's start, so a replica that's down, e.g. one that just stopped,
+// would otherwise look in sync), and it has every committed message.
+func (r *replicator) canRejoin() bool {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.fetched
+	fetched, offset := r.fetched, r.lastOffset
+	r.mu.RUnlock()
+	return fetched && offset >= r.partition.log.HighWatermark()
+}
+
+// removedFromISR records that the replica left the ISR: it must fetch again
+// before it can rejoin.
+func (r *replicator) removedFromISR() {
+	r.mu.Lock()
+	r.fetched = false
+	r.mu.Unlock()
 }
 
 // fetchedRecently reports whether the replica sent a request in this leader
@@ -279,6 +287,9 @@ func (r *replicator) fetchedRecently(within time.Duration) bool {
 	return r.fetched && time.Since(r.lastSeen) <= within
 }
 
+// caughtUp is called when the follower has caught up with the leader's log.
+// This will register a data waiter on the log so that the leader can notify
+// the follower when new data is available to replicate.
 func (r *replicator) caughtUp(stop <-chan struct{}, leo int64, req replicationRequest) {
 	r.mu.Lock()
 	r.lastCaughtUp = req.received

@@ -1635,8 +1635,8 @@ func (m *metadataAPI) getClusterServerIDs() ([]string, error) {
 }
 
 // electNewPartitionLeader replaces the given leader of the partition, as of
-// the given leader epoch, with a member of its ISR, and applies this through
-// Raft. It fails if the partition's leader changed since (a report about an
+// the given leader epoch, with a member of its ISR (the given candidate, if
+// not empty), and applies this through Raft. It fails if the partition's leader changed since (a report about an
 // earlier leader must not depose a later one), if there's no other ISR
 // member, or if this server is not the metadata leader.
 func (m *metadataAPI) electNewPartitionLeader(ctx context.Context, stream string, partitionID int32,

@@ -15,12 +15,16 @@ import (
 // for its leaders to drop it from their ISR (ReplicaMaxLagTime), as in Kafka's
 // controlled shutdown. Within ShutdownHandoffTimeout it:
 //
-//   - leaves the ISR of partitions it follows, when they keep at least
-//     max(2, MinISR) members, so their leaders don't wait for it and it isn't
-//     picked to take over another partition;
 //   - hands off each partition it leads to a live, caught-up ISR member
 //     (after taking no more publishes for it and letting received ones
-//     commit), then leaves that partition's ISR.
+//     commit), then leaves that partition's ISR while it keeps at least
+//     MinISR members;
+//   - leaves the ISR of partitions it follows, when they keep at least
+//     max(2, MinISR) members, so their leaders don't wait for it and it isn't
+//     picked to take over another partition.
+//
+// It stops following each partition whose ISR it left, so it doesn't fetch
+// (and get added back) before it stops.
 //
 // Every failure is logged and the stop continues: followers' failover remains
 // the fallback. It gives up early if there's no metadata leader to ask.
@@ -54,11 +58,16 @@ func (s *Server) handOffLeadership() {
 	// given another partition's leadership meanwhile (e.g. by another server
 	// shutting down).
 	for pass := 0; pass < 3 && ctx.Err() == nil; pass++ {
-		led, ok := s.leaveFollowedISRs(ctx)
-		if !ok || led == 0 {
-			break
+		if pass > 0 {
+			// Let candidates fetch and the metadata settle before retrying.
+			select {
+			case <-ctx.Done():
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
-		if !s.handOffLedPartitions(ctx) {
+		handedOff := s.handOffLedPartitions(ctx)
+		led, left := s.leaveFollowedISRs(ctx)
+		if led == 0 || !handedOff || !left {
 			break
 		}
 	}
@@ -73,9 +82,14 @@ func (s *Server) leaveFollowedISRs(ctx context.Context) (int, bool) {
 	self := s.config.Clustering.ServerID
 	led := 0
 	for _, p := range s.localPartitions() {
+		if p.IsPaused() {
+			continue
+		}
 		leader, epoch := p.GetLeader()
 		if leader == self {
-			led++
+			if p.ISRSize() > 1 {
+				led++
+			}
 			continue
 		}
 		isr := p.GetISR()
@@ -91,7 +105,9 @@ func (s *Server) leaveFollowedISRs(ctx context.Context) (int, bool) {
 			if st.Code() != codes.FailedPrecondition {
 				return led, false
 			}
+			continue
 		}
+		p.stopFollowingForShutdown()
 	}
 	return led, true
 }
@@ -150,6 +166,7 @@ func (s *Server) handOffLedPartitions(ctx context.Context) bool {
 		cancel()
 		if st != nil {
 			s.logger.Warnf("Failed to hand off leadership of partition %s to %s: %s", p, candidate, st.Message())
+			p.resumePublishes(epoch)
 			if st.Code() != codes.FailedPrecondition {
 				// The metadata leader is unreachable or failing (e.g. this
 				// is the last server of the cluster stopping): don't spend
@@ -166,10 +183,18 @@ func (s *Server) handOffLedPartitions(ctx context.Context) bool {
 			continue
 		}
 		s.logger.Infof("Handed off leadership of partition %s to %s", p, newLeader)
+		if p.ISRSize() <= p.minISR {
+			// Leaving would stop commits until this server is back and
+			// rejoins; staying, the new leader resumes committing as soon as
+			// this server fetches again after restarting.
+			continue
+		}
 		st = s.shrinkSelf(ctx, p, newLeader, newEpoch)
 		if st != nil {
 			s.logger.Warnf("Failed to leave ISR of partition %s after handing it off: %s", p, st.Message())
+			continue
 		}
+		p.stopFollowingForShutdown()
 	}
 	return true
 }

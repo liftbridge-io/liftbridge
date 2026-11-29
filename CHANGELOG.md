@@ -13,6 +13,32 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 
 ## Unreleased
 
+### Improvements
+- **Graceful shutdown hands off partition leadership**: a server stopping
+  gracefully (SIGTERM/SIGINT, or `Server.Stop`) left its partitions' followers
+  to notice it was gone after `replica.max.leader.timeout` (15s) and its
+  leaders to drop it from the ISR after `replica.max.lag.time` (15s), so
+  `AckPolicy_ALL` publishes stalled for up to ~30s per stopped server (every
+  server, in a rolling restart). Now, within the new
+  `clustering.shutdown.handoff.timeout` (default 5s, 0 disables), it hands off
+  each partition it leads to a caught-up ISR member, after taking no more
+  publishes for it and letting received ones commit, then leaves its ISR
+  (while it keeps at least `min.insync.replicas` members); and it leaves the
+  ISR of partitions it follows (while they keep at least
+  max(2, `min.insync.replicas`) members), as in Kafka's controlled shutdown.
+  Failures are logged and the stop continues; followers' failover still
+  covers it. The server reports NOT_SERVING on its health check while it
+  does this. Publishes in flight during the handoff can fail with an ack
+  timeout and should be retried by the client; with `AckPolicy_LEADER`,
+  messages the new leader hadn't replicated yet are lost, as on any leader
+  change. Keep the timeout below your orchestrator's stop timeout (Docker:
+  10s). It only works once the metadata leader runs this version (until then
+  each stop spends about 2s before falling back to failover). Applications
+  embedding the server: `Stop` can take up to the timeout longer; tests that
+  stop a server to simulate a failure should set it to 0. A leader now only
+  adds a replica back to the ISR after it fetched since leaving it, reporting
+  every committed message.
+
 ### Bug Fixes
 - **Crash recovery for segments** ([#479](https://github.com/liftbridge-io/liftbridge/issues/479)):
   if the process died between writing a message to a segment's log file and
