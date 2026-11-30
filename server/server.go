@@ -84,6 +84,7 @@ type Server struct {
 	metadata           *metadataAPI
 	shutdownCh         chan struct{}
 	raftInitialized    chan struct{}
+	raftInitOnce       sync.Once // Closes raftInitialized
 	raft               atomic.Value
 	leaderSub          *nats.Subscription
 	fsmMu              sync.Mutex    // Serializes FSM applies, restores and recovery
@@ -269,12 +270,8 @@ func (s *Server) Stop() error {
 	s.logger.Info("Shutting down...")
 
 	// Close the raftInitialized channel in case the Raft node was never
-	// initialized to prevent a deadlock.
-	select {
-	case <-s.raftInitialized:
-	default:
-		close(s.raftInitialized)
-	}
+	// initialized to prevent a deadlock (setRaft won't publish one now).
+	s.raftInitOnce.Do(func() { close(s.raftInitialized) })
 
 	close(s.shutdownCh)
 	if s.grpcServer != nil {
@@ -664,10 +661,19 @@ func (s *Server) startRaftLeadershipLoop(node *raftNode) {
 
 // setRaft sets the Raft node for the server. This should only be called once
 // on server start.
-func (s *Server) setRaft(r *raftNode) {
+// setRaft publishes the Raft node. It returns false, publishing nothing, if
+// the server stopped meanwhile (Stop holds s.mu while stopping, and closed
+// raftInitialized): the caller shuts the node down.
+func (s *Server) setRaft(r *raftNode) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutdown {
+		return false
+	}
 	s.raft.Store(r)
-	close(s.raftInitialized)
+	s.raftInitOnce.Do(func() { close(s.raftInitialized) })
 	s.logger.Debug("Raft node initialized")
+	return true
 }
 
 // getRaft returns the Raft node for the server.

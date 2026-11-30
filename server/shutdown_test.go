@@ -207,3 +207,22 @@ func TestStopDuringRecovery(t *testing.T) {
 		t.Fatal("Stop hung during recovery")
 	}
 }
+
+// Ensure a server stopped while starting, after its Raft node started but
+// before it's published, fails to start cleanly: no double close of
+// raftInitialized, and the node is shut down.
+func TestStopBeforeRaftPublished(t *testing.T) {
+	defer cleanupStorage(t)
+	testBeforeSetRaft = func(s *Server) { require.NoError(t, s.Stop()) }
+	defer func() { testBeforeSetRaft = nil }()
+
+	server := New(getTestConfig("a", true, 5050))
+	require.Error(t, server.Start())
+	require.NoError(t, server.Stop())
+
+	// The ports and data are free: a new server starts.
+	testBeforeSetRaft = nil
+	server = runServerWithConfig(t, getTestConfig("a", true, 5050))
+	defer server.Stop()
+	getMetadataLeader(t, 10*time.Second, server)
+}
