@@ -31,6 +31,17 @@ func waitForStarted(t *testing.T, s *Server, name string, id int32) *partition {
 	}
 }
 
+// waitForSnapshotInstalled waits until the server has a snapshot (Raft records
+// an installed snapshot's index only after the FSM restored it, and restoring
+// already starts the partitions).
+func waitForSnapshotInstalled(t *testing.T, s *Server) {
+	deadline := time.Now().Add(10 * time.Second)
+	for s.getRaft().Stats()["last_snapshot_index"] == "0" {
+		require.True(t, time.Now().Before(deadline), "no snapshot installed")
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // Ensure partitions start after a restart whose metadata is all covered by a
 // snapshot (no entry is applied to finish the replay), and take writes.
 func TestSnapshotCoveredRestartStartsPartitions(t *testing.T) {
@@ -143,7 +154,7 @@ func TestRuntimeSnapshotInstallStartsPartitions(t *testing.T) {
 	s3 = runServerWithConfig(t, s3Config)
 	defer s3.Stop()
 	waitForStarted(t, s3, "new", 0)
-	require.NotEqual(t, "0", s3.getRaft().Stats()["last_snapshot_index"], "no snapshot installed")
+	waitForSnapshotInstalled(t, s3)
 	p := waitForStarted(t, s3, "bar", 0)
 	_, err = os.Stat(filepath.Join(s3Config.DataDir, "streams", "gone"))
 	require.True(t, os.IsNotExist(err), "data of a deleted stream kept")
@@ -265,7 +276,7 @@ func TestSnapshotInstallDuringReplayKeepsRecreatedStream(t *testing.T) {
 	s3 = runServerWithConfig(t, s3Config)
 	defer s3.Stop()
 	waitForStarted(t, s3, "bar", 0)
-	require.NotEqual(t, "0", s3.getRaft().Stats()["last_snapshot_index"])
+	waitForSnapshotInstalled(t, s3)
 	_, err = os.Stat(marker)
 	require.NoError(t, err, "data of the recreated stream removed")
 }
