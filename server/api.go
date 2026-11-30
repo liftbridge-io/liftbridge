@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	gnatsd "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"
@@ -95,6 +96,11 @@ func (a *apiServer) CreateStream(ctx context.Context, req *client.CreateStreamRe
 		return nil, e
 	}
 
+	if st := a.ensureSubjectsAllowed(streamSubjects(req.Subject, req.Partitions), true, req.Name); st != nil {
+		a.logger.Errorf("api: Failed to create stream %s: %v", req.Name, st.Message())
+		return nil, st.Err()
+	}
+
 	err := a.ensureCreateStreamPrecondition(req)
 	if err != nil {
 		a.logger.Errorf("api: Failed to create stream %s: %v", req.Name, err)
@@ -156,6 +162,11 @@ func (a *apiServer) PauseStream(ctx context.Context, req *client.PauseStreamRequ
 		return nil, err
 	}
 
+	if isReservedStream(req.Name) {
+		a.logger.Errorf("api: Failed to pause stream: stream is reserved")
+		return nil, status.Error(codes.InvalidArgument, "Stream is reserved")
+	}
+
 	if len(req.Partitions) == 0 {
 		stream := a.metadata.GetStream(req.Name)
 		if stream == nil {
@@ -192,6 +203,11 @@ func (a *apiServer) SetStreamReadonly(ctx context.Context, req *client.SetStream
 	if err != nil {
 		a.logger.Errorf("api: Failed to authorize call on resource: %v", err)
 		return nil, err
+	}
+
+	if isReservedStream(req.Name) {
+		a.logger.Errorf("api: Failed to set stream readonly flag: stream is reserved")
+		return nil, status.Error(codes.InvalidArgument, "Stream is reserved")
 	}
 
 	if len(req.Partitions) == 0 {
@@ -379,8 +395,7 @@ func (a *apiServer) Publish(ctx context.Context, req *client.PublishRequest) (
 	// TODO: Deprecate in favor of PublishAsync and log a warning.
 	a.logger.Debugf("api: Publish [stream=%s, partition=%d]", req.Stream, req.Partition)
 
-	// Authorize first so a denied client can't tell whether the stream or
-	// partition exists.
+	// Authorize before anything else, like every other handler.
 	if err := a.ensureAuthorizationPermission(ctx, req.Stream, "Publish"); err != nil {
 		a.logger.Errorf("api: Failed to authorize call on resource: %v", err)
 		return nil, err
@@ -388,6 +403,12 @@ func (a *apiServer) Publish(ctx context.Context, req *client.PublishRequest) (
 	if e := ensureNotReservedStream(req.Stream); e != nil {
 		a.logger.Errorf("api: Failed to publish message: %v", e.Message)
 		return nil, convertPublishAsyncError(e)
+	}
+	if req.AckInbox != "" {
+		if st := a.ensureSubjectsAllowed([]string{req.AckInbox}, true, ""); st != nil {
+			a.logger.Errorf("api: Failed to publish message: ack inbox: %v", st.Message())
+			return nil, st.Err()
+		}
 	}
 
 	return a.publishInternal(ctx, req)
@@ -475,14 +496,24 @@ func (a *apiServer) PublishToSubject(ctx context.Context, req *client.PublishToS
 	*client.PublishToSubjectResponse, error) {
 	a.logger.Debugf("api: PublishToSubject [subject=%s]", req.Subject)
 
-	if req.AckInbox == "" {
-		req.AckInbox = a.getAckInbox()
-	}
-
 	e := a.ensureAuthorizationPermission(ctx, req.Subject, "PublishToSubject")
 	if e != nil {
 		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
 		return nil, e
+	}
+
+	// The subject is the authorized object, so it may be another stream's
+	// subject; it may not reach the cluster's internal subjects. A
+	// client-chosen ack inbox may not reach those or another stream.
+	if st := a.ensureSubjectsAllowed([]string{req.Subject}, false, ""); st != nil {
+		a.logger.Errorf("api: Failed to publish message: %v", st.Message())
+		return nil, st.Err()
+	}
+	if req.AckInbox == "" {
+		req.AckInbox = a.getAckInbox()
+	} else if st := a.ensureSubjectsAllowed([]string{req.AckInbox}, true, ""); st != nil {
+		a.logger.Errorf("api: Failed to publish message: ack inbox: %v", st.Message())
+		return nil, st.Err()
 	}
 
 	var (
@@ -828,6 +859,64 @@ func (a *apiServer) ensureCursorGroupPermission(ctx context.Context, cursorID st
 		return nil
 	}
 	return a.ensureGroupPermission(ctx, strings.TrimPrefix(cursorID, groupCursorPrefix))
+}
+
+// streamSubjects returns the NATS subjects a stream's partitions use: the
+// stream subject for partition 0 and "<subject>.<n>" for the others.
+func streamSubjects(subject string, partitions int32) []string {
+	if partitions < 1 {
+		partitions = 1
+	}
+	subjects := make([]string, 0, partitions)
+	subjects = append(subjects, subject)
+	for i := int32(1); i < partitions; i++ {
+		subjects = append(subjects, fmt.Sprintf("%s.%d", subject, i))
+	}
+	return subjects
+}
+
+// ensureSubjectsAllowed rejects client-chosen NATS subjects (stream subjects,
+// ack inboxes, PublishToSubject subjects) that would reach data the client
+// isn't authorized for. A subject may never match the cluster's internal
+// subjects (<namespace>.>: Raft, replication, acks, cursors, activity). With
+// authorization enabled and checkStreams set, subjects must also be literal
+// and not used by an existing stream: permissions are per stream name, so a
+// subject shared with, or capturing, another stream would read and write that
+// stream's messages. ownStream, if set, is the stream being created: its own
+// subjects don't count, so creating an existing stream still returns
+// AlreadyExists.
+func (a *apiServer) ensureSubjectsAllowed(subjects []string, checkStreams bool, ownStream string) *status.Status {
+	namespace := a.config.Clustering.Namespace
+	internal := namespace + ".>"
+	for _, subject := range subjects {
+		if subject == namespace || gnatsd.SubjectsCollide(subject, internal) {
+			return status.New(codes.InvalidArgument,
+				fmt.Sprintf("Subject %s overlaps the cluster's internal subjects", subject))
+		}
+	}
+	if !a.config.TLSClientAuthz || !checkStreams {
+		return nil
+	}
+	for _, subject := range subjects {
+		if !gnatsd.IsValidLiteralSubject(subject) {
+			return status.New(codes.InvalidArgument,
+				fmt.Sprintf("Subject %s has wildcards, which aren't allowed with authorization enabled", subject))
+		}
+	}
+	for _, stream := range a.metadata.GetStreams() {
+		if stream.GetName() == ownStream {
+			continue
+		}
+		for _, existing := range streamSubjects(stream.GetSubject(), int32(len(stream.GetPartitions()))) {
+			for _, subject := range subjects {
+				if gnatsd.SubjectsCollide(subject, existing) {
+					return status.New(codes.InvalidArgument,
+						fmt.Sprintf("Subject %s is used by another stream", subject))
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ensureNotReservedStream rejects client publishes to the server's own streams

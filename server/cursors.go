@@ -136,8 +136,13 @@ func (c *cursorManager) SetCursor(ctx context.Context, streamName, cursorID stri
 		AckPolicy: client.AckPolicy_ALL,
 	})
 	if err != nil {
-		if st, ok := status.FromError(err); ok && st.Code() != codes.Unknown {
-			return st
+		// Pass on the codes that tell a client to retry; anything else
+		// describes the internal cursors stream, not the caller's request.
+		if st, ok := status.FromError(err); ok {
+			switch st.Code() {
+			case codes.Unavailable, codes.FailedPrecondition, codes.DeadlineExceeded:
+				return st
+			}
 		}
 		return status.New(codes.Internal, err.Error())
 	}

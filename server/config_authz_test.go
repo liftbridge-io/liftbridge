@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,6 +34,30 @@ tls:
 `))
 	require.NoError(t, err)
 	require.False(t, config.TLSClientAuthz)
+
+	// Earlier versions enforced authorization with this configuration (they
+	// read the wrong key): refuse it rather than stop enforcing on upgrade.
+	_, err = NewConfig(writeTestConfig(t, `
+tls:
+  client.auth.enabled: true
+  client.authz.enabled: false
+  client.authz.model: model.conf
+  client.authz.policy: policy.csv
+`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "earlier versions enforced authorization")
+
+	// Unrecognized booleans are errors, not false.
+	_, err = NewConfig(writeTestConfig(t, `
+tls:
+  client.authz.enabled: "yes"
+`))
+	require.Error(t, err)
+	_, err = NewConfig(writeTestConfig(t, `
+tls:
+  client.auth.enabled: "on"
+`))
+	require.Error(t, err)
 }
 
 // Authorization without TLS, client certificates, a model and a policy fails
@@ -44,7 +69,7 @@ func TestValidateAuthz(t *testing.T) {
 	config.TLSClientAuthz = true
 	err := config.validateAuthz()
 	require.Error(t, err)
-	for _, key := range []string{"tls.key", "tls.client.auth.enabled",
+	for _, key := range []string{"tls.key", "tls.client.auth.enabled", "tls.client.auth.ca",
 		"tls.client.authz.model", "tls.client.authz.policy"} {
 		require.Contains(t, err.Error(), key)
 	}
@@ -52,6 +77,8 @@ func TestValidateAuthz(t *testing.T) {
 	config.TLSKey, config.TLSCert = "key.pem", "cert.pem"
 	config.TLSClientAuth = true
 	config.TLSClientAuthzModel, config.TLSClientAuthzPolicy = "model.conf", "policy.csv"
+	require.Error(t, config.validateAuthz()) // Still no client CA.
+	config.TLSClientAuthCA = "ca.pem"
 	require.NoError(t, config.validateAuthz())
 
 	config.TLSClientAuth = false
@@ -78,9 +105,17 @@ func TestRedactNATSURL(t *testing.T) {
 		require.NotContains(t, got, "t0ken", tc.in)
 	}
 
-	// Config files and environment values aren't split on commas.
+	// An entry with a comma and userinfo is ambiguous (the comma may be in a
+	// password), so it is redacted whole; without userinfo it is split.
 	got := redactNATSURLs([]string{"nats://u:secret1@h1:4222,nats://u2:secret2@h2:4222", "nats://h3:4222"})
-	require.Equal(t, "nats://redacted@h1:4222, nats://redacted@h2:4222, nats://h3:4222", got)
+	require.Equal(t, "<redacted>, nats://h3:4222", got)
+	got = redactNATSURLs([]string{"nats://admin:secret,more@host:4222"})
+	require.Equal(t, "<redacted>", got)
+	got = redactNATSURLs([]string{"nats://h1:4222,nats://h2:4222"})
+	require.Equal(t, "nats://h1:4222, nats://h2:4222", got)
+
+	// Query strings and fragments are dropped.
+	require.Equal(t, "nats://host:4222", redactNATSURL("nats://host:4222?token=secret#secret"))
 
 	config := NewDefaultConfig()
 	config.NATS.Servers = []string{"nats://user:secret@host:4222"}
@@ -95,5 +130,10 @@ func TestRedactNATSConnectError(t *testing.T) {
 	require.True(t, strings.Contains(parseErr.Error(), "secret"))
 
 	redacted := redactNATSConnectError(parseErr)
+	require.NotContains(t, redacted.Error(), "secret")
+
+	// The parse error itself can quote part of the password.
+	redacted = redactNATSConnectError(&url.Error{Op: "parse", URL: "nats://user:secret@host",
+		Err: errors.New(`invalid port ":secret" after host`)})
 	require.NotContains(t, redacted.Error(), "secret")
 }

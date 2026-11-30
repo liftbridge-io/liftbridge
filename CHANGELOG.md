@@ -29,21 +29,39 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   longer needed for cursors.
 - **Incomplete authorization configuration fails startup**:
   `tls.client.authz.enabled` now requires `tls.key`, `tls.cert`,
-  `tls.client.auth.enabled`, `tls.client.authz.model` and
-  `tls.client.authz.policy`.
+  `tls.client.auth.enabled`, `tls.client.auth.ca`, `tls.client.authz.model`
+  and `tls.client.authz.policy`.
+- **`tls.client.authz.enabled` is read from its own key.** Earlier versions
+  took its value from `tls.client.auth.enabled`. A configuration with
+  `tls.client.authz.enabled: false`, client authentication on and a model and
+  policy set used to enforce authorization; it now refuses to start, so set
+  `tls.client.authz.enabled: true` to keep enforcing it. One with
+  `tls.client.authz.enabled: true` and client authentication off used to run
+  without authorization; it now refuses to start.
+- **Invalid values for `tls.client.auth.enabled` and `tls.client.authz.enabled`
+  are errors** (for example `yes`); they used to read as false.
+- **Stream subjects can't use the cluster's internal namespace**
+  (`<clustering.namespace>.`), and neither can `PublishToSubject` subjects or
+  ack inboxes. With authorization enabled, stream subjects must also be
+  literal and unique, and ack inboxes can't be another stream's subject.
+- **Clients can't pause or set readonly the internal streams.**
 
 ### Security
 - Subscribe checks authorization before subscribing, so a denied group
   subscription can no longer replace the partition's current group member or
   resume a paused stream (#470).
 - The consumer-group APIs are authorized (see Breaking Changes).
-- `tls.client.authz.enabled` was read from `tls.client.auth.enabled`'s value;
-  it's now read from its own key.
-- Publish checks authorization before looking the stream up, so a denied
-  client can't tell whether a stream exists.
+- A stream's subject wasn't checked, so a client allowed to create one stream
+  could attach it to an internal subject or another stream's subject and read
+  or write data it had no permission for, including consumer groups' cursors
+  (see Breaking Changes).
+- `tls.client.authz.enabled` was read from `tls.client.auth.enabled`'s value
+  (see Breaking Changes).
+- Publish checks authorization first, like every other call.
 - Authorization failures return the gRPC status `PermissionDenied` (and
-  `Unauthenticated` without a client identity) instead of `Unknown`; messages
-  are unchanged.
+  `Unauthenticated` for a certificate with no common name) instead of
+  `Unknown`, with the same messages; a policy evaluation error returns
+  `Internal`.
 - NATS server URLs are redacted in logs and connection errors: user, password
   and token credentials no longer appear (#468).
 - Dependencies: nats-server v2.15.3, nats.go v1.56.0, grpc v1.85.0, protobuf
@@ -86,8 +104,9 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
-- With authorization enabled, cursors and the activity stream failed: the
-  server's own writes went through client authorization.
+- **Cursors and the activity stream with authorization enabled**: the
+  server's own writes went through client authorization, so the activity
+  stream failed and cursors needed a `Publish` permission on `__cursors`.
 
 - **Commit logs survive power loss**
   ([#482](https://github.com/liftbridge-io/liftbridge/issues/482),

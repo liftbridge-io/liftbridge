@@ -68,9 +68,14 @@ Refer to the `tls` settings in
 [Configuration](./configuration.md#configuration-settings) for more details.
 
 Authorization requires `tls.key` and `tls.cert`, `tls.client.auth.enabled`
-(the client certificate's common name is the client identity),
-`tls.client.authz.model` and `tls.client.authz.policy`. A server with
+and `tls.client.auth.ca` (the client certificate's common name is the client
+identity, so certificates must come from your CA, not any publicly trusted
+one), `tls.client.authz.model` and `tls.client.authz.policy`. A server with
 `tls.client.authz.enabled` and any of these missing refuses to start.
+
+Clients must not be able to reach the NATS port Liftbridge uses internally:
+NATS traffic isn't subject to these permissions. Keep it on a private network
+or protect it with NATS authentication.
 
 An example of configuration on server side for authorization
 
@@ -132,8 +137,23 @@ In this example, `client1` is authorized to perform a set of actions on stream
   is needed. Clients can't publish to the internal streams (`__cursors`,
   `__activity`); they can still subscribe to them with a `Subscribe`
   permission.
-- A denied call returns the gRPC status `PermissionDenied`; a client without a
-  certificate identity gets `Unauthenticated`.
+- A denied call returns the gRPC status `PermissionDenied`; a certificate with
+  an empty common name gets `Unauthenticated`.
+- Every client needs `FetchMetadata` on `*`, which lists all streams, their
+  subjects and partitions, and any group's coordinator: names aren't secret.
+  Subscribing to `__cursors` shows every group's committed positions, and
+  `__activity` shows stream and group events; grant `Subscribe` on them only
+  to clients that should see that.
+
+### Stream subjects
+
+Each stream is attached to a NATS subject. Subjects in the cluster's internal
+namespace (`<clustering.namespace>.`, `liftbridge-default.` by default) are
+reserved: no stream, `PublishToSubject` call or ack inbox may use them. With
+authorization enabled, a stream's subject must also be literal (no `*` or `>`
+wildcards) and not used by another stream, and a client-chosen ack inbox may
+not be another stream's subject: permissions are granted per stream name, and
+a stream sharing another's subject would read and write its messages.
 - `policy.csv` is the local file to store authorization policy. A corrupted file may result in API fails to server requests (due to policy configuration errors), or API crashes ( if the `policy.csv` is totally corrupted).
 
 ### Consumer groups

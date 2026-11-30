@@ -328,3 +328,78 @@ func TestEnsureAuthorizationPermissionCodes(t *testing.T) {
 	config.TLSClientAuthz = false
 	require.NoError(t, a.ensureAuthorizationPermission(context.Background(), "foo", "Publish"))
 }
+
+// Client-chosen NATS subjects can't reach the cluster's internal subjects
+// (forging cursors, reading Raft/replication traffic), and reserved streams
+// can't be paused or made readonly by clients.
+func TestClientSubjectsCantReachInternalSubjects(t *testing.T) {
+	defer cleanupStorage(t)
+	config := getTestConfig("a", true, 5050)
+	config.CursorsStream.Partitions = 1
+	s := runServerWithConfig(t, config)
+	defer s.Stop()
+	getMetadataLeader(t, 10*time.Second, s)
+	waitForPartition(t, 10*time.Second, cursorsStream, 0, s)
+
+	conn, err := grpc.Dial("localhost:5050", grpc.WithInsecure())
+	require.NoError(t, err)
+	defer conn.Close()
+	api := proto.NewAPIClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ns := config.Clustering.Namespace
+
+	for _, subject := range []string{ns + ".cursors", ns + ".activity", ns + ".>", ">", "*.cursors", ns} {
+		_, err = api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "mine", Subject: subject})
+		requireCode(t, err, codes.InvalidArgument)
+	}
+	// "*" itself is fine, but its partition subjects ("*.1") would reach them.
+	_, err = api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "mine", Subject: "*", Partitions: 2})
+	requireCode(t, err, codes.InvalidArgument)
+
+	_, err = api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "foo", Subject: "foo"})
+	require.NoError(t, err)
+	waitForPartition(t, 10*time.Second, "foo", 0, s)
+	_, err = api.Publish(ctx, &proto.PublishRequest{Stream: "foo", Value: []byte("x"),
+		AckInbox: ns + ".cursors", AckPolicy: proto.AckPolicy_LEADER})
+	requireCode(t, err, codes.InvalidArgument)
+	_, err = api.PublishToSubject(ctx, &proto.PublishToSubjectRequest{Subject: ns + ".activity", Value: []byte("x")})
+	requireCode(t, err, codes.InvalidArgument)
+	_, err = api.PublishToSubject(ctx, &proto.PublishToSubjectRequest{Subject: "foo", Value: []byte("x"),
+		AckInbox: ns + ".cursors"})
+	requireCode(t, err, codes.InvalidArgument)
+
+	_, err = api.PauseStream(ctx, &proto.PauseStreamRequest{Name: cursorsStream})
+	requireCode(t, err, codes.InvalidArgument)
+	_, err = api.SetStreamReadonly(ctx, &proto.SetStreamReadonlyRequest{Name: cursorsStream, Readonly: true})
+	requireCode(t, err, codes.InvalidArgument)
+}
+
+// With authorization enabled, a stream can't take another stream's subjects
+// or use wildcards (permissions are per stream name), and an ack inbox can't
+// point at another stream. Re-creating a stream still returns AlreadyExists.
+func TestAuthzStreamSubjects(t *testing.T) {
+	defer cleanupStorage(t)
+	s := startAuthzServer(t, authzTestConfig(t))
+	createAuthzStream(t, "foo")
+	waitForPartition(t, 10*time.Second, "foo", 0, s)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	api := authzRawClient(t, "client1")
+
+	// client1 may create "bar", but not on foo's subject or a wildcard.
+	_, err := api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "bar", Subject: "foo"})
+	requireCode(t, err, codes.InvalidArgument)
+	_, err = api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "bar", Subject: "baz.*"})
+	requireCode(t, err, codes.InvalidArgument)
+	_, err = api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "bar", Subject: "*"})
+	requireCode(t, err, codes.InvalidArgument)
+	_, err = api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "foo", Subject: "foo"})
+	requireCode(t, err, codes.AlreadyExists)
+	_, err = api.CreateStream(ctx, &proto.CreateStreamRequest{Name: "bar", Subject: "bar"})
+	require.NoError(t, err)
+
+	_, err = api.Publish(ctx, &proto.PublishRequest{Stream: "foo", Value: []byte("x"),
+		AckInbox: "bar", AckPolicy: proto.AckPolicy_LEADER})
+	requireCode(t, err, codes.InvalidArgument)
+}
