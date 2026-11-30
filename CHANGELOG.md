@@ -50,6 +50,9 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 
 ### Bug Fixes
 
+- **PublishAsync stops handling a request once authorization refused it**:
+  the refusal was returned to the client, but the request was then processed
+  like any other.
 - **A shutdown handoff whose request failed no longer leaves the stopped
   server in the new leader's ISR**: a leader change the stopping server gave
   up on (its request timed out) could still apply on the metadata leader, and
