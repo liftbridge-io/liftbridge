@@ -504,10 +504,11 @@ func TestStreamReceiveMsgFromReplica(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Wait to receive initial messages.
+	// Wait to receive initial messages. The follower learns the leader's HW
+	// as it advances, not after its idle wait (#491).
 	select {
 	case <-ch1:
-	case <-time.After(10 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("Did not receive all expected messages")
 	}
 
@@ -528,7 +529,7 @@ func TestStreamReceiveMsgFromReplica(t *testing.T) {
 	// Wait to receive remaining messages.
 	select {
 	case <-ch2:
-	case <-time.After(10 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("Did not receive all expected messages")
 	}
 

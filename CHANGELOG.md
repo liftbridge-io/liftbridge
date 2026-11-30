@@ -117,6 +117,15 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   discarded and rebuilt from the log when it opens. Earlier versions can't
   read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
   each partition directory first. Mixed-version clusters aren't supported.
+- **Followers learn the high watermark as it advances**
+  ([#491](https://github.com/liftbridge-io/liftbridge/issues/491)): a caught-up
+  follower's fetch was answered with the high watermark before the leader
+  advanced it for the offset the fetch reported, and the leader only woke idle
+  followers for new data, so a follower (and reads from it with
+  `ReadISRReplica`, and its high watermark checkpoint) lagged up to
+  `clustering.replica.max.idle.wait` (10s by default) behind the leader. Now
+  the leader also wakes an idle follower when the high watermark advances past
+  what it last sent it.
 - **Warnings and errors are no longer dropped while replaying the Raft log at
   startup** ([#489](https://github.com/liftbridge-io/liftbridge/issues/489)):
   unless `logging.recovery` was enabled, all log output was discarded during

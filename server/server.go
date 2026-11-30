@@ -879,7 +879,7 @@ func (s *Server) handlePartitionStatusRequest(m *nats.Msg) {
 
 // handlePartitionNotification is a NATS handler used to process notifications
 // from a leader that new data is available on a partition for the follower to
-// replicate if the follower is idle.
+// replicate, or that its HW advanced, if the follower is idle.
 //
 // When a follower reaches the end of the log, it starts to sleep in between
 // replication requests to avoid overloading the leader. However, this causes

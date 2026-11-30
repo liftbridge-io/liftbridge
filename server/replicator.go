@@ -49,7 +49,8 @@ type replicator struct {
 	proposeNow   chan struct{}                           // Re-propose a pending ISR addition without waiting for the next tick
 	expand       func(*proto.ExpandISROp) *status.Status // Proposes an ISR addition (replaced in tests)
 	writer       replicationProtocolWriter
-	waiter       <-chan struct{}
+	waiter       <-chan struct{} // Set while the replica is caught up and idle (woken on new data)
+	sentHW       int64           // HW in the last response sent to the replica
 }
 
 func newReplicator(epoch uint64, replica string, p *partition) *replicator {
@@ -64,7 +65,36 @@ func newReplicator(epoch uint64, replica string, p *partition) *replicator {
 		expand: func(req *proto.ExpandISROp) *status.Status {
 			return p.srv.metadata.ExpandISR(context.Background(), req)
 		},
+		sentHW: -1,
 	}
+}
+
+// hwAdvanced is called by the commit loop after the HW advanced to hw. It
+// reports whether the replica must be woken to learn it: it's idle (caught up
+// at its last request, so it would otherwise only fetch after its idle wait)
+// and its last response had a lower HW. Caught-up requests are answered right
+// away, usually before the commit loop advanced the HW for the offset they
+// reported, so without this the replica (and reads from it) lag behind the
+// leader's HW for up to its idle wait.
+//
+// No wake-up is lost: caughtUp registers the waiter before the response reads
+// the HW, and the commit loop sets the HW before calling this, so either this
+// sees the waiter and a lower sentHW, or the response carries the new HW.
+func (r *replicator) hwAdvanced(hw int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.waiter == nil || r.sentHW >= hw {
+		return false
+	}
+	r.sentHW = hw // At most one wake-up per advance (best effort, as for new data)
+	return true
+}
+
+// setSentHW records the HW of a response sent to the replica.
+func (r *replicator) setSentHW(hw int64) {
+	r.mu.Lock()
+	r.sentHW = hw
+	r.mu.Unlock()
 }
 
 // start a long-running replication loop for the given leader epoch until the
@@ -423,8 +453,10 @@ func (w *protocolWriter) Write(offset int64, headers, message []byte) error {
 
 func (w *protocolWriter) Flush(write func([]byte) error) error {
 	data := w.buf.Bytes()
-	// Replace the HW.
-	proto.Encoding.PutUint64(data[w.dataPos+8:], uint64(w.log.HighWatermark()))
+	// Replace the HW, and record exactly the value sent (see hwAdvanced).
+	hw := w.log.HighWatermark()
+	proto.Encoding.PutUint64(data[w.dataPos+8:], uint64(hw))
+	w.replicator.setSentHW(hw)
 
 	if err := write(data); err != nil {
 		w.Reset()

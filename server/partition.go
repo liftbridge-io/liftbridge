@@ -780,7 +780,8 @@ func (p *partition) ReadonlyTimestamps() EventTimestamps {
 // added commit latency when new messages are published to the log since the
 // follower is idle. As a result, the leader will note when a follower is
 // caught up and send a notification in order to wake an idle follower back up
-// when new data is written to the log.
+// when new data is written to the log, or when the HW advanced past what the
+// follower last learned.
 func (p *partition) Notify() {
 	if p.IsLeader() {
 		// If we are now the leader, do nothing.
@@ -1666,7 +1667,19 @@ func (p *partition) commitLoop(stop chan struct{}) {
 		// pending against a HW this round is about to pass.
 		minLatest := min(latestOffsets)
 		p.log.SetHighWatermark(minLatest)
+		// Wake idle followers that haven't learned the HW (see
+		// replicator.hwAdvanced), outside the lock.
+		var wake []string
+		hw := p.log.HighWatermark()
+		for replica, r := range p.replicators {
+			if r.hwAdvanced(hw) {
+				wake = append(wake, replica)
+			}
+		}
 		p.mu.RUnlock()
+		for _, replica := range wake {
+			p.sendPartitionNotification(replica)
+		}
 		committed, err := p.commitQueue.TakeUntil(func(pending interface{}) bool {
 			return pending.(*client.Ack).Offset <= minLatest
 		})
@@ -1818,7 +1831,8 @@ func (p *partition) replicationRequestLoop(leader string, epoch uint64, stop <-c
 			// Check in with leader to maintain health status.
 			continue
 		case <-p.notify:
-			// Leader has signalled more data is available.
+			// Leader has signalled more data is available, or a HW
+			// advance.
 			continue
 		}
 	}
@@ -2279,7 +2293,7 @@ func (p *partition) updateISRLatestOffset(replica string, offset int64) {
 }
 
 // sendPartitionNotification sends a message to the given partition replica to
-// indicate new data is available in the log.
+// wake it if it's idle: new data is available in the log, or the HW advanced.
 func (p *partition) sendPartitionNotification(replica string) {
 	req, err := proto.MarshalPartitionNotification(&proto.PartitionNotification{
 		Stream:    p.Stream,

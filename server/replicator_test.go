@@ -926,7 +926,10 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 	_, err = nc.Subscribe(inbox, func(msg *nats.Msg) {
 		req, err := proto.UnmarshalPartitionNotification(msg.Data)
 		require.NoError(t, err)
-		notifications <- req
+		select { // HW wake-ups may arrive too
+		case notifications <- req:
+		default:
+		}
 	})
 	require.NoError(t, err)
 	require.NoError(t, nc.Flush())
