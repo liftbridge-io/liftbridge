@@ -3,8 +3,6 @@ package commitlog
 import (
 	"time"
 
-	"github.com/pkg/errors"
-
 	"github.com/liftbridge-io/liftbridge/server/logger"
 )
 
@@ -40,168 +38,113 @@ func newDeleteCleaner(opts deleteCleanerOptions) *deleteCleaner {
 // Clean will enforce the log retention policy by deleting old segments.
 // Deletion only occurs at the segment granularity.
 func (c *deleteCleaner) Clean(segments []*segment) ([]*segment, error) {
-	var err error
+	kept, toDelete := c.plan(segments)
+	return kept, c.deleteSegments(toDelete)
+}
+
+// plan returns the segments the retention policy keeps and those it deletes
+// (always the oldest ones, never the last). It doesn't delete anything.
+func (c *deleteCleaner) plan(segments []*segment) ([]*segment, []*segment) {
 	if len(segments) == 0 || c.noRetentionLimits() {
 		return segments, nil
 	}
-
-	c.Logger.Debugf("Cleaning log %s based on retention policy %+v", c.Name, c.Retention)
-	defer c.Logger.Debugf("Finished cleaning log %s", c.Name)
+	var toDelete []*segment
 
 	// Limit by age first.
 	if c.Retention.Age > 0 {
-		segments, err = c.applyAgeLimit(segments)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to apply age retention limit")
-		}
+		segments = c.applyAgeLimit(segments, &toDelete)
 	}
 
 	// Next limit by number of messages.
 	if c.Retention.Messages > 0 {
-		segments, err = c.applyMessagesLimit(segments)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to apply message retention limit")
-		}
+		segments = c.applyMessagesLimit(segments, &toDelete)
 	}
 
 	// Lastly limit by number of bytes.
 	if c.Retention.Bytes > 0 {
-		segments, err = c.applyBytesLimit(segments)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to apply bytes retention limit")
-		}
+		segments = c.applyBytesLimit(segments, &toDelete)
 	}
 
-	return segments, nil
+	return segments, toDelete
 }
 
 func (c *deleteCleaner) noRetentionLimits() bool {
 	return c.Retention.Bytes == 0 && c.Retention.Messages == 0 && c.Retention.Age == 0
 }
 
-func (c *deleteCleaner) applyMessagesLimit(segments []*segment) ([]*segment, error) {
+func (c *deleteCleaner) applyMessagesLimit(segments []*segment, toDelete *[]*segment) []*segment {
 	// We must retain at least the active segment.
 	if len(segments) <= 1 {
-		return segments, nil
+		return segments
 	}
 
 	// We start at the most recent segment and work our way backwards until we
 	// meet the retention size.
-	var (
-		lastSeg         = segments[len(segments)-1]
-		cleanedSegments = []*segment{lastSeg}
-		totalMessages   = lastSeg.MessageCount()
-	)
-
-	var i int
-	for i = len(segments) - 2; i > -1; i-- {
-		s := segments[i]
-		totalMessages += s.MessageCount()
+	totalMessages := segments[len(segments)-1].MessageCount()
+	i := len(segments) - 2
+	for ; i > -1; i-- {
+		totalMessages += segments[i].MessageCount()
 		if totalMessages > c.Retention.Messages {
 			break
 		}
-		cleanedSegments = append([]*segment{s}, cleanedSegments...)
 	}
-	if i > -1 {
-		// Collect segments to delete
-		toDelete := make([]*segment, 0, i+1)
-		for ; i > -1; i-- {
-			toDelete = append(toDelete, segments[i])
-		}
-		// Delete segments using mark-then-delete for consistency
-		if err := c.deleteSegments(toDelete); err != nil {
-			return nil, err
-		}
-	}
-
-	return cleanedSegments, nil
+	*toDelete = append(*toDelete, segments[:i+1]...)
+	return segments[i+1:]
 }
 
-func (c *deleteCleaner) applyBytesLimit(segments []*segment) ([]*segment, error) {
+func (c *deleteCleaner) applyBytesLimit(segments []*segment, toDelete *[]*segment) []*segment {
 	// We must retain at least the active segment.
 	if len(segments) <= 1 {
-		return segments, nil
+		return segments
 	}
 
 	// We start at the most recent segment and work our way backwards until we
 	// meet the retention size.
-	var (
-		lastSeg         = segments[len(segments)-1]
-		cleanedSegments = []*segment{lastSeg}
-		totalBytes      = lastSeg.Position()
-	)
-
-	var i int
-	for i = len(segments) - 2; i > -1; i-- {
-		s := segments[i]
-		totalBytes += s.Position()
+	totalBytes := segments[len(segments)-1].Position()
+	i := len(segments) - 2
+	for ; i > -1; i-- {
+		totalBytes += segments[i].Position()
 		if totalBytes > c.Retention.Bytes {
 			break
 		}
-		cleanedSegments = append([]*segment{s}, cleanedSegments...)
 	}
-	if i > -1 {
-		// Collect segments to delete
-		toDelete := make([]*segment, 0, i+1)
-		for ; i > -1; i-- {
-			toDelete = append(toDelete, segments[i])
-		}
-		// Delete segments using mark-then-delete for consistency
-		if err := c.deleteSegments(toDelete); err != nil {
-			return nil, err
-		}
-	}
-
-	return cleanedSegments, nil
+	*toDelete = append(*toDelete, segments[:i+1]...)
+	return segments[i+1:]
 }
 
-func (c *deleteCleaner) applyAgeLimit(segments []*segment) ([]*segment, error) {
+func (c *deleteCleaner) applyAgeLimit(segments []*segment, toDelete *[]*segment) []*segment {
 	// We must retain at least the active segment.
 	if len(segments) <= 1 {
-		return segments, nil
+		return segments
 	}
-
-	var (
-		ttl      = computeTTL(c.Retention.Age)
-		idx      int
-		toDelete []*segment
-	)
 
 	// Collect all segments whose last-written timestamp is less than the TTL
 	// with the exception of the active (last) segment.
-	for i, seg := range segments {
-		if i != len(segments)-1 && seg.lastWriteTime < ttl {
-			toDelete = append(toDelete, seg)
-		} else {
-			idx = i
-			break
-		}
+	ttl := computeTTL(c.Retention.Age)
+	idx := 0
+	for idx < len(segments)-1 && segments[idx].lastWriteTime < ttl {
+		idx++
 	}
-
-	// Delete segments using mark-then-delete for consistency
-	if len(toDelete) > 0 {
-		if err := c.deleteSegments(toDelete); err != nil {
-			return nil, err
-		}
-	}
-
-	return segments[idx:], nil
+	*toDelete = append(*toDelete, segments[:idx]...)
+	return segments[idx:]
 }
 
-// deleteSegments deletes the given segments using a mark-then-delete approach.
-// This ensures that if deletion fails partway through, the segments are already
-// removed from the read path (marked as deleted) and won't cause inconsistency.
-// The actual file deletion can be retried on the next cleanup cycle.
-func (c *deleteCleaner) deleteSegments(segments []*segment) error {
-	// Phase 1: Mark all segments as deleted to remove them from read path.
-	// This is atomic per-segment and ensures readers won't see these segments.
+// markDeleted removes the segments from the read path: a reader holding one
+// gets ErrSegmentReplaced once it's closed and looks the segments up again.
+func markDeleted(segments []*segment) {
 	for _, seg := range segments {
 		seg.MarkDeleted()
+		seg.Lock()
+		seg.replaced = true
+		seg.Unlock()
 	}
+}
 
-	// Phase 2: Actually delete the files. If this fails partway through,
-	// the segments are already marked deleted and won't be visible to readers.
-	// Remaining files will be cleaned up on the next cleanup cycle.
+// deleteSegments marks the given segments deleted and deletes their files.
+// It keeps going past failures (the files are deleted on a later run or at
+// restart, as head segments) and returns the first.
+func (c *deleteCleaner) deleteSegments(segments []*segment) error {
+	markDeleted(segments)
 	var firstErr error
 	for _, seg := range segments {
 		if err := seg.Delete(); err != nil {
@@ -209,9 +152,7 @@ func (c *deleteCleaner) deleteSegments(segments []*segment) error {
 			if firstErr == nil {
 				firstErr = err
 			}
-			// Continue trying to delete other segments
 		}
 	}
-
 	return firstErr
 }

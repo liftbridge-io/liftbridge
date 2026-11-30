@@ -3,6 +3,7 @@ package commitlog
 
 import (
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,6 +50,8 @@ type commitLog struct {
 	hwWaiters        map[contextReader]chan bool
 	leaderEpochCache *leaderEpochCache
 	deleted          bool
+	cleanMu          sync.Mutex // Serializes Clean
+	truncatedBelow   int64      // Lowest offset truncated since the current compaction run started (guarded by mu)
 	Options
 }
 
@@ -67,6 +70,8 @@ type Options struct {
 	HWCheckpointInterval time.Duration // Frequency to checkpoint HW to disk
 	ConcurrencyControl   bool          // Optimistic Concurrency Control
 	Logger               logger.Logger
+
+	compactHook func() // Tests: called before each compacted segment is installed
 }
 
 // New creates a new CommitLog and starts a background goroutine which
@@ -631,8 +636,18 @@ func (l *commitLog) Truncate(offset int64) error {
 	if seg == nil {
 		return l.leaderEpochCache.ClearLatest(offset)
 	}
+	if offset <= l.hw {
+		// Committed messages are on every ISR member, so a replica never
+		// truncates them; compaction relies on it (see commitCompacted).
+		l.Logger.Warnf("Truncating log %s at offset %d, at or below its high watermark %d", l.Path, offset, l.hw)
+	}
+	if offset < l.truncatedBelow {
+		l.truncatedBelow = offset
+	}
 
-	// Delete all following segments.
+	// Delete all following segments (readers holding one look the segments
+	// up again).
+	markDeleted(l.segments[idx+1:])
 	deleted := 0
 	for i := idx + 1; i < len(l.segments); i++ {
 		if err := l.segments[i].Delete(); err != nil {
@@ -649,6 +664,7 @@ func (l *commitLog) Truncate(offset int64) error {
 		if idx == 0 {
 			replace = true
 		} else {
+			markDeleted([]*segment{seg})
 			if err := seg.Delete(); err != nil {
 				return err
 			}
@@ -666,6 +682,11 @@ func (l *commitLog) Truncate(offset int64) error {
 
 	// Replace segment containing offset with truncated segment.
 	if replace {
+		// A truncated segment left by an interrupted truncation would be
+		// appended to.
+		if err := removeSegmentFiles(seg.path, seg.BaseOffset, truncatedSuffix); err != nil {
+			return err
+		}
 		var (
 			ss              = newSegmentScanner(seg)
 			newSegment, err = seg.Truncated()
@@ -673,13 +694,23 @@ func (l *commitLog) Truncate(offset int64) error {
 		if err != nil {
 			return err
 		}
-		for ms, e, err := ss.Scan(); err == nil; ms, e, err = ss.Scan() {
-			if ms.Offset() < offset {
-				if err := newSegment.WriteMessageSet(ms, []*entry{e}); err != nil {
-					return err
-				}
-			} else {
+		for {
+			ms, e, err := ss.Scan()
+			if err == io.EOF {
 				break
+			}
+			if err != nil {
+				// Not the end of the segment: never install a partial
+				// copy.
+				newSegment.Delete() // nolint: errcheck
+				return err
+			}
+			if ms.Offset() >= offset {
+				break
+			}
+			if err := newSegment.WriteMessageSet(ms, []*entry{e}); err != nil {
+				newSegment.Delete() // nolint: errcheck
+				return err
 			}
 		}
 		if err = newSegment.Replace(seg); err != nil {
@@ -768,9 +799,19 @@ func (l *commitLog) checkAndPerformSplit() (bool, error) {
 }
 
 func (l *commitLog) split(oldActiveSegment *segment) error {
+	// Under the lock: a truncation replaces the active segment and the list
+	// together, and a closed log must not get a new segment.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.IsClosed() {
+		return ErrCommitLogClosed
+	}
+	if l.activeSegment() != oldActiveSegment {
+		return ErrSegmentExists
+	}
 	offset := l.NewestOffset() + 1
 	l.Logger.Debugf("Appending new log segment for %s with base offset %d", l.Path, offset)
-	segment, err := newSegment(l.Path, offset, l.MaxSegmentBytes, true, "")
+	newSeg, err := newSegment(l.Path, offset, l.MaxSegmentBytes, true, "")
 	if err != nil {
 		return err
 	}
@@ -779,14 +820,13 @@ func (l *commitLog) split(oldActiveSegment *segment) error {
 	// it, so delete the new segment and return ErrSegmentExists.
 	if !atomic.CompareAndSwapPointer(
 		(*unsafe.Pointer)(unsafe.Pointer(&l.vActiveSegment)),
-		unsafe.Pointer(oldActiveSegment), unsafe.Pointer(segment)) {
-		segment.Delete() // nolint: errcheck
+		unsafe.Pointer(oldActiveSegment), unsafe.Pointer(newSeg)) {
+		newSeg.Delete() // nolint: errcheck
 		return ErrSegmentExists
 	}
-	l.mu.Lock()
-	segments := append(l.segments, segment)
-	l.segments = segments
-	l.mu.Unlock()
+	// Copy on write: readers search the list without the lock.
+	segments := make([]*segment, 0, len(l.segments)+1)
+	l.segments = append(append(segments, l.segments...), newSeg)
 	return nil
 }
 
@@ -819,48 +859,145 @@ func (l *commitLog) cleanerLoop() {
 	}
 }
 
+// errCompactionAborted stops a compaction run whose key map may no longer
+// match the log (see commitCompacted).
+var errCompactionAborted = errors.New("compaction aborted: log truncated below its high watermark")
+
 // Clean applies retention and compaction rules against the log, if applicable.
+//
+// Retention changes the segment list under the log lock. Compaction scans and
+// rewrites segments without it, then installs each rewritten segment under the
+// lock only if the log is still open, the segment is still in the log (not
+// truncated away or replaced) and no truncation reached the HW the run uses.
+// So concurrent truncations, closes and deletions are never undone, and they
+// wait at most for one segment to be installed.
 func (l *commitLog) Clean() error {
-	l.mu.RLock()
-	oldSegments := l.segments
-	l.mu.RUnlock()
-	cleaned, err := l.clean(oldSegments)
-	if err != nil {
+	l.cleanMu.Lock()
+	defer l.cleanMu.Unlock()
+
+	if err := l.applyRetention(); err != nil {
 		return err
 	}
-	l.mu.Lock()
-	newSegments := l.segments
-	if len(newSegments) > len(oldSegments) {
-		// New segments were added while cleaning. Add them to the cleaned
-		// ones.
-		cleaned = append(cleaned, newSegments[len(oldSegments):]...)
+	if !l.Compact {
+		return nil
 	}
-	l.segments = cleaned
-	// Drop leader epochs that only covered deleted segments. Epoch start
-	// offsets otherwise stay where they were written: compaction removes
-	// messages but not epochs, and must not move an epoch's start to its
-	// first surviving message (followers truncate against these offsets; a
-	// replica that fetches the compacted range assigns the epoch at the gap's
-	// start, see append).
-	err = l.leaderEpochCache.ClearEarliest(l.segments[0].BaseOffset)
+
+	l.mu.Lock()
+	if l.IsClosed() {
+		l.mu.Unlock()
+		return ErrCommitLogClosed
+	}
+	var (
+		segments = l.segments
+		hw       = l.hw
+	)
+	l.truncatedBelow = math.MaxInt64
 	l.mu.Unlock()
+
+	_, err := l.compactCleaner.compactWith(hw, segments, l.isCompactable, func(old, cleaned *segment) (*segment, error) {
+		if l.compactHook != nil {
+			l.compactHook()
+		}
+		return l.commitCompacted(old, cleaned, hw)
+	})
+	if errors.Cause(err) == errCompactionAborted {
+		l.Logger.Debugf("Stopped compacting log %s: truncated below its high watermark", l.Path)
+		return nil
+	}
 	return err
 }
 
-// clean returns the segments after applying retention and, if enabled,
-// compaction.
-func (l *commitLog) clean(segments []*segment) ([]*segment, error) {
-	cleaned, err := l.deleteCleaner.Clean(segments)
+// applyRetention deletes the segments the retention policy doesn't keep.
+func (l *commitLog) applyRetention() error {
+	l.mu.Lock()
+	if l.IsClosed() {
+		l.mu.Unlock()
+		return ErrCommitLogClosed
+	}
+	kept, toDelete := l.deleteCleaner.plan(l.segments)
+	if len(toDelete) == 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	markDeleted(toDelete)
+	l.segments = append([]*segment(nil), kept...)
+	err := l.clearEarliestEpochs()
+	l.mu.Unlock()
+
+	// They're out of the log: delete the files without holding the lock.
+	if derr := l.deleteCleaner.deleteSegments(toDelete); derr != nil && err == nil {
+		err = derr
+	}
+	return err
+}
+
+// commitCompacted installs a compacted segment in place of the original one
+// (empty: the original is removed), unless the log was closed, the original is
+// no longer one of its segments other than the last (truncated away, replaced,
+// or now active), or a truncation since the compaction run started reached the
+// run's HW (its key map may then keep superseded messages or drop latest
+// ones). The cleaned segment is deleted if it isn't installed.
+func (l *commitLog) commitCompacted(old, cleaned *segment, hw int64) (*segment, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.IsClosed() {
+		cleaned.Delete() // nolint: errcheck
+		return nil, ErrCommitLogClosed
+	}
+	idx := -1
+	for i, seg := range l.segments {
+		if seg == old {
+			idx = i
+			break
+		}
+	}
+	if l.truncatedBelow <= hw || idx < 0 || idx == len(l.segments)-1 {
+		cleaned.Delete() // nolint: errcheck
+		if l.truncatedBelow <= hw {
+			return nil, errCompactionAborted
+		}
+		return old, nil // Skip this segment
+	}
+
+	// Copy on write: readers search the list without the lock.
+	segments := make([]*segment, 0, len(l.segments))
+	segments = append(segments, l.segments[:idx]...)
+	installed, err := replaceSegment(old, cleaned)
 	if err != nil {
 		return nil, err
 	}
-	if l.Compact {
-		cleaned, err = l.compactCleaner.Compact(l.HighWatermark(), cleaned)
-		if err != nil {
-			return nil, err
+	if installed != nil {
+		segments = append(segments, installed)
+	}
+	segments = append(segments, l.segments[idx+1:]...)
+	l.segments = segments
+	if idx == 0 {
+		return installed, l.clearEarliestEpochs()
+	}
+	return installed, nil
+}
+
+// isCompactable reports whether the segment is still one of the log's
+// segments other than the last (not truncated away, nor now active).
+func (l *commitLog) isCompactable(seg *segment) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for i, s := range l.segments {
+		if s == seg {
+			return i < len(l.segments)-1
 		}
 	}
-	return cleaned, nil
+	return false
+}
+
+// clearEarliestEpochs drops leader epochs that only covered deleted segments.
+// Epoch start offsets otherwise stay where they were written: compaction
+// removes messages but not epochs, and must not move an epoch's start to its
+// first surviving message (followers truncate against these offsets; a
+// replica that fetches the compacted range assigns the epoch at the gap's
+// start, see append). Must hold mu.
+func (l *commitLog) clearEarliestEpochs() error {
+	return l.leaderEpochCache.ClearEarliest(l.segments[0].BaseOffset)
 }
 
 func (l *commitLog) checkpointHWLoop() {

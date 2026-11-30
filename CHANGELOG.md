@@ -117,6 +117,22 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   discarded and rebuilt from the log when it opens. Earlier versions can't
   read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
   each partition directory first. Mixed-version clusters aren't supported.
+- **Log cleaning no longer loses or resurrects messages when a log is closed
+  or truncated meanwhile**
+  ([#488](https://github.com/liftbridge-io/liftbridge/issues/488)): compaction
+  took any read error for the end of a segment, so a log closed while it was
+  compacting (pausing the partition, deleting the stream, shutting down)
+  replaced segments with partial or empty copies, losing committed messages
+  for good; and cleaning installed a segment list computed before a
+  concurrent truncation (a follower reconciling with a new leader), bringing
+  back truncated segments and leaving the active segment out of the list. Now
+  compaction installs each rewritten segment under the log lock, only if the
+  log is still open and the segment still part of it, and stops if a
+  truncation reached the high watermark it compacts up to; retention changes
+  the segment list under the lock; read errors abort instead of truncating
+  the copy; rolling a new segment is atomic with truncation; and readers in a
+  segment retention deletes move on instead of failing. A truncation waits at
+  most for one segment to be installed.
 - **Partitions start after a restart covered by a snapshot, or after a
   snapshot installed at runtime**
   ([#498](https://github.com/liftbridge-io/liftbridge/issues/498)): restored

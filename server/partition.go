@@ -1149,8 +1149,10 @@ func (p *partition) stopFollowing() error {
 	// Wait for the loop to exit, so a new term never runs concurrently with an
 	// in-progress truncation or append from this one. Release the mutex while
 	// waiting since the loop acquires it. The loop's blocking calls are bounded
-	// by the stop channel (requests use a context cancelled on stop), and it
-	// reports the leader asynchronously, because this may run on the Raft FSM
+	// by the stop channel (requests use a context cancelled on stop) or short
+	// (a log truncation waits at most for a compaction to install one
+	// segment, see commitLog.Clean), and it reports the leader
+	// asynchronously, because this may run on the Raft FSM
 	// goroutine with the metadata mutex held (e.g. DeleteStream). Callers that
 	// resume after this returns must re-check p.closing (see close).
 	p.mu.Unlock()

@@ -1,7 +1,9 @@
 package commitlog
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 )
 
@@ -75,4 +77,19 @@ func roundDown(total, factor int64) int64 {
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// removeSegmentFiles removes the log and index files of a segment with the
+// given suffix (e.g. a temporary copy left by an interrupted cleaning or
+// truncation), if present.
+func removeSegmentFiles(path string, baseOffset int64, suffix string) error {
+	for _, name := range []string{
+		filepath.Join(path, fmt.Sprintf(fileFormat, baseOffset, logSuffix+suffix)),
+		filepath.Join(path, fmt.Sprintf(fileFormat, baseOffset, indexSuffix+suffix)),
+	} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
