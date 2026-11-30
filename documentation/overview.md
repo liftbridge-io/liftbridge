@@ -3,11 +3,11 @@ id: overview
 title: Liftbridge Overview
 ---
 
-Liftbridge is a streaming and pipeline engine for [Arc](https://github.com/basekick-labs/arc)
-and the lakehouse. It ingests events into durable, replicated streams and moves
-them to Arc, S3, Iceberg and other destinations through native pipelines and
-open source sinks. The streaming core described in these docs is what ships
-today; pipelines and sinks are in development (see the [roadmap](./roadmap.md)).
+Liftbridge is an open source streaming and pipeline engine. It ingests events
+into durable, replicated streams and moves them where they need to go through
+native pipelines and connectors, every one of them open source and free. The
+streaming core described in these docs is what ships today; pipelines and
+connectors are in development (see the [roadmap](./roadmap.md)).
 
 Liftbridge is a single binary written in [Go](https://go.dev), as is its
 canonical client, [go-liftbridge](https://github.com/liftbridge-io/go-liftbridge).

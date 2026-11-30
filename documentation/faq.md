@@ -5,12 +5,12 @@ title: Frequently Asked Questions
 
 ## What is Liftbridge?
 
-Liftbridge is a streaming and pipeline engine for [Arc](https://github.com/basekick-labs/arc)
-and the lakehouse. Clients publish to streams, which are partitioned for
-horizontal scalability, replicated for high availability, and recorded to a
-durable write-ahead log. Native pipelines and open source sinks that move
-streams to Arc, S3, Iceberg and other destinations are in development (see the
-[roadmap](./roadmap.md)).
+Liftbridge is an open source streaming and pipeline engine. Clients publish to
+streams, which are partitioned for horizontal scalability, replicated for high
+availability, and recorded to a durable write-ahead log. Native pipelines and
+connectors that move streams to other systems (lakehouses, object storage,
+databases, analytics engines) are in development, all open source and free
+(see the [roadmap](./roadmap.md)).
 
 Internally, Liftbridge uses [NATS](https://nats.io) for cluster communication,
 and can run it embedded in the process, so a deployment has nothing else to

@@ -3,10 +3,9 @@ id: roadmap
 title: Product Roadmap
 ---
 
-Liftbridge is becoming a streaming and pipeline engine: durable, replicated
-streams in front of [Arc](https://github.com/basekick-labs/arc) and other
-destinations, with native pipelines and open source sinks, all in a single
-binary.
+Liftbridge is becoming an open source streaming and pipeline engine: durable,
+replicated streams with native pipelines and connectors, all in a single
+binary, and every connector free.
 
 This page describes the direction, not a schedule: items may change, move or
 look different when they ship. To give input, [open an issue](https://github.com/liftbridge-io/liftbridge/issues/new)
@@ -22,11 +21,13 @@ Define pipelines (inputs, processors, outputs) and run them inside Liftbridge,
 next to the streams they read from, instead of running a separate connector
 cluster.
 
-### Open source sinks
+### Open source connectors
 
-Deliver streams to where the data is analyzed. Arc first, then S3 (Parquet),
-Iceberg and more. Every sink is open source, and contributions of new ones
-are welcome: open an issue to propose one.
+Move streams to where the data is stored and analyzed, and bring data in from
+other systems. Every connector is open source and free: no enterprise tier.
+The first sinks are [Arc](https://github.com/basekick-labs/arc), S3 (Parquet)
+and Iceberg; contributions of new ones are welcome: open an issue to propose
+one.
 
 ### NATS as an internal detail
 
@@ -81,7 +82,7 @@ for the full list.
 
 ## Contributing
 
-Contributions are welcome, especially sinks. To work on something:
+Contributions are welcome, especially connectors. To work on something:
 
 1. Check for an existing issue or open a new one
 2. Comment on the issue to say you're working on it
