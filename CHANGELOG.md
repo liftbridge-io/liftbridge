@@ -117,6 +117,24 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   discarded and rebuilt from the log when it opens. Earlier versions can't
   read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
   each partition directory first. Mixed-version clusters aren't supported.
+- **Partitions start after a restart covered by a snapshot, or after a
+  snapshot installed at runtime**
+  ([#498](https://github.com/liftbridge-io/liftbridge/issues/498)): restored
+  partitions only started when replay applied a particular entry, so a server
+  whose metadata was all in a snapshot (a quiet cluster), or that installed a
+  snapshot from the metadata leader after lagging behind, kept them stopped
+  (neither leading nor following) until another restart. Now the server
+  restores the latest snapshot itself before starting Raft, replays every
+  entry it had when it started as recovered (replay used to stop at the
+  commit index a new metadata leader reports, which can be stale, so a
+  replayed stream deletion could remove the data of the stream recreated after
+  it), and starts the partitions once those entries are applied or were
+  overwritten. A snapshot installed at runtime removes the data of streams it
+  doesn't have (or that were recreated meanwhile) and starts its partitions;
+  this server's partitions in it are fenced as after a restart (#487).
+  Snapshots no longer include streams deleted during a replay. If the latest
+  snapshot can't be read, the server now fails to start instead of falling
+  back to an older one (which would skip the entries in between).
 - **A restarted partition leader no longer continues its leader epoch**
   ([#487](https://github.com/liftbridge-io/liftbridge/issues/487)): a server
   that led a partition and restarted (a crash or power loss, or a stop whose

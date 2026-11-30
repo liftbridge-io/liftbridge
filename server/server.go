@@ -86,8 +86,8 @@ type Server struct {
 	raftInitialized    chan struct{}
 	raft               atomic.Value
 	leaderSub          *nats.Subscription
-	recoveryStarted    bool
-	latestRecoveredLog *raft.Log
+	fsmMu              sync.Mutex    // Serializes FSM applies, restores and recovery
+	recovery           recoveryState // Guarded by fsmMu
 	mu                 sync.RWMutex
 	shutdown           bool
 	running            bool
@@ -125,6 +125,9 @@ func New(config *Config) *Server {
 		shutdownCh:      make(chan struct{}),
 		raftInitialized: make(chan struct{}),
 	}
+	// Set before Raft starts: starting partitions (e.g. when recovery
+	// finishes) uses it.
+	s.api = &apiServer{Server: s}
 	s.metadata = newMetadataAPI(s)
 	s.activity = newActivityManager(s)
 	s.cursors = newCursorManager(s)
@@ -292,6 +295,11 @@ func (s *Server) Stop() error {
 	// Partitions keep their last metadata view until closed. gRPC is stopped
 	// (though handlers already running may still publish), so mostly
 	// publishes arriving directly over NATS reach them meanwhile.
+	// Recovery starts nothing from here on (applies racing shutdown still
+	// run, as Raft waits for them).
+	s.fsmMu.Lock()
+	s.recovery.stopped = true
+	s.fsmMu.Unlock()
 	if raft := s.getRaft(); raft != nil {
 		if err := raft.shutdown(); err != nil {
 			errs = append(errs, errors.Wrap(err, "failed to shut down Raft"))
@@ -541,7 +549,6 @@ func (s *Server) startAPIServer() error {
 
 	grpcServer := grpc.NewServer(opts...)
 	s.grpcServer = grpcServer
-	s.api = &apiServer{Server: s}
 	client.RegisterAPIServer(grpcServer, s.api)
 
 	health.Register(grpcServer)

@@ -434,6 +434,10 @@ func (s *Server) detectBootstrapMisconfig() {
 // createRaftNode creates and starts an embedded Raft node for replicating
 // cluster metadata. It returns a bool indicating if the Raft node had existing
 // state that was loaded.
+// testRaftTrailingLogs, if set, is the number of Raft log entries kept after
+// a snapshot (tests use it to make lagging servers install snapshots).
+var testRaftTrailingLogs uint64
+
 func (s *Server) createRaftNode() (*raftNode, bool, error) {
 	path := filepath.Join(s.config.DataDir, "raft")
 
@@ -445,6 +449,13 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 	if s.config.Clustering.RaftSnapshotThreshold != 0 {
 		config.SnapshotThreshold = s.config.Clustering.RaftSnapshotThreshold
 	}
+	if testRaftTrailingLogs != 0 {
+		config.TrailingLogs = testRaftTrailingLogs
+	}
+	// The server restores the latest snapshot itself before starting Raft
+	// (see prepareRecovery), so every FSM restore is a snapshot installed at
+	// runtime.
+	config.NoSnapshotRestoreOnStart = true
 
 	// Setup a channel for reliable leader notifications.
 	raftNotifyCh := make(chan bool, 1)
@@ -501,6 +512,18 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 	}
 	atomic.StoreUint64(&s.startupRaftIndex, lastIndex)
 
+	if existingState {
+		if err := s.prepareRecovery(snapshots, logStore); err != nil {
+			tr.Close()
+			logStore.Close()
+			return nil, false, fmt.Errorf("failed to recover metadata: %w", err)
+		}
+	} else {
+		s.fsmMu.Lock()
+		s.recovery.firstApply = true
+		s.fsmMu.Unlock()
+	}
+
 	// Instantiate the Raft node.
 	node, err := raft.NewRaft(config, s, cacheStore, logStore, snapshots, tr)
 	if err != nil {
@@ -524,6 +547,15 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		notifyCh:  raftNotifyCh,
 	}
 	s.setRaft(raftNode)
+
+	// Finish replaying the metadata the server started with if no applied
+	// entry does (see recoveryState.caughtUp).
+	s.fsmMu.Lock()
+	replaying := s.recovery.active
+	s.fsmMu.Unlock()
+	if replaying {
+		s.startGoroutine(func() { s.watchRecovery(raftNode) })
+	}
 
 	// Handle requests to join the cluster.
 	subj := fmt.Sprintf("%s.join", s.baseMetadataRaftSubject())
