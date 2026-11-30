@@ -879,14 +879,14 @@ func (s *Server) handlePartitionStatusRequest(m *nats.Msg) {
 
 // handlePartitionNotification is a NATS handler used to process notifications
 // from a leader that new data is available on a partition for the follower to
-// replicate if the follower is idle.
+// replicate, or that its HW advanced, if the follower is idle.
 //
 // When a follower reaches the end of the log, it starts to sleep in between
 // replication requests to avoid overloading the leader. However, this causes
 // added commit latency when new messages are published to the log since the
 // follower is idle. As a result, the leader will note when a follower is
 // caught up and send a notification in order to wake an idle follower back up
-// when new data is written to the log.
+// when new data is written to the log or the HW advances.
 func (s *Server) handlePartitionNotification(m *nats.Msg) {
 	req, err := proto.UnmarshalPartitionNotification(m.Data)
 	if err != nil {

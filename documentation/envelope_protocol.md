@@ -82,7 +82,7 @@ This is the Liftbridge-specific message type the envelope contains:
 | 11      | ServerInfoResponse        | Response to ServerInfoRequest                          | yes      |
 | 12      | PartitionStatusRequest    | Request to get partition status                        | yes      |
 | 13      | PartitionStatusResponse   | Response to PartitionStatusRequest                     | yes      |
-| 14      | PartitionNotification     | Signal new data is available for partition             | yes      |
+| 14      | PartitionNotification     | Signal new data or a HW advance for partition          | yes      |
 
 ### CRC-32C [4 bytes, optional]
 
