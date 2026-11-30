@@ -333,9 +333,10 @@ type ClusteringConfig struct {
 	ReplicaMaxLagTime       time.Duration
 	ReplicaMaxLeaderTimeout time.Duration
 	ReplicaFetchTimeout     time.Duration
-	// ShutdownHandoffTimeout bounds how long a graceful stop spends handing
+	// ShutdownHandoffTimeout bounds how long a graceful stop starts handing
 	// off the leadership of partitions this server leads (and leaving the ISR
-	// of those it follows) before shutting down. 0 disables it.
+	// of those it follows) before shutting down; a handoff that started
+	// finishes past it. 0 disables it.
 	ShutdownHandoffTimeout time.Duration
 	ReplicaMaxIdleWait     time.Duration
 	MinISR                 int

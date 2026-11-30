@@ -113,11 +113,13 @@ $ make kind-down
 ## Shutdown
 
 Liftbridge shuts down gracefully on `SIGTERM` (what `docker stop`, Kubernetes
-and systemd send) and `SIGINT` (Ctrl-C). First, for up to
+and systemd send) and `SIGINT` (Ctrl-C). First, for
 `clustering.shutdown.handoff.timeout` (default 5s), it hands off the leadership
-of the partitions it leads to caught-up replicas and leaves the in-sync replica
-set of partitions it follows, so the rest of the cluster keeps committing
-messages without waiting for timeouts. Then it stops accepting client
+of the partitions it leads to caught-up replicas, a few at a time, and leaves
+the in-sync replica set of partitions it follows, so the rest of the cluster
+keeps committing messages without waiting for timeouts. A partition whose
+handoff already started finishes, normally within a second; if the metadata
+leader is unresponsive this can take up to about 13s past the timeout. Then it stops accepting client
 requests, shuts down its Raft node, closes its streams and exits with status 0,
 or 1 if an error occurred while shutting down. Keep the handoff timeout below
 your orchestrator's stop timeout (Docker waits 10s by default, Kubernetes

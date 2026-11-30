@@ -143,6 +143,11 @@ func (r *raftNode) applyOperation(ctx context.Context, op *proto.RaftLog,
 	r.Lock()
 	defer r.Unlock()
 
+	// Waiting for the lock may have used up the caller's time: don't queue
+	// an operation it has given up on (Raft would still apply it).
+	if err := ctx.Err(); err != nil {
+		return failedFuture{err}, nil
+	}
 	deadline := computeDeadline(ctx)
 
 	if checkPreconditions != nil {
@@ -662,6 +667,13 @@ func (s *Server) addAsVoter(node *raft.Raft) (bool, error) {
 func (s *Server) baseMetadataRaftSubject() string {
 	return fmt.Sprintf("%s.raft.metadata", s.config.Clustering.Namespace)
 }
+
+// failedFuture is an ApplyFuture for an operation that wasn't applied.
+type failedFuture struct{ err error }
+
+func (f failedFuture) Error() error          { return f.err }
+func (f failedFuture) Response() interface{} { return nil }
+func (f failedFuture) Index() uint64         { return 0 }
 
 func computeDeadline(ctx context.Context) time.Time {
 	deadline, ok := ctx.Deadline()
