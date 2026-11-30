@@ -33,6 +33,60 @@ type apiServer struct {
 	*Server
 }
 
+const (
+	// leaderInterestWait bounds how long a publish waits for this node's NATS
+	// server to learn of a new partition leader's subscription.
+	leaderInterestWait = 250 * time.Millisecond
+	// leaderInterestWindow is how long after a partition leader change
+	// publishes may wait for it.
+	leaderInterestWindow = 5 * time.Second
+)
+
+// waitForLeaderInterest waits briefly until this node's NATS server knows a
+// subscriber for a stream partition's subject. NATS delivers only to known
+// interest, and over routes a new partition leader's subscription reaches the
+// other nodes a moment after it subscribes: a publish in that window would be
+// dropped. So right after a leader change (leaderInterestWindow), a publish
+// waits up to leaderInterestWait, or the context's deadline, for it. If the
+// subscription doesn't arrive, the partition isn't waited for again until its
+// next leader change, and the publish goes ahead as it would have before (a
+// leader that's gone is handled by failover; publishes with acks time out).
+// Publishes to a partition that has interest, or whose leader didn't change
+// recently, never wait.
+func (a *apiServer) waitForLeaderInterest(ctx context.Context, stream string, partition int32, subject string) {
+	acc := a.natsAccount
+	if acc == nil || acc.SubscriptionInterest(subject) {
+		return
+	}
+	p := a.metadata.GetPartition(stream, partition)
+	if p == nil {
+		return
+	}
+	leader, epoch := p.GetLeader()
+	if leader == "" || p.interestWaitFailed.Load() == epoch+1 ||
+		time.Since(time.Unix(0, p.leaderChangedAt.Load())) > leaderInterestWindow {
+		return
+	}
+	deadline := time.Now().Add(leaderInterestWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	for wait := time.Millisecond; time.Now().Before(deadline); wait *= 2 {
+		if remaining := time.Until(deadline); wait > remaining {
+			wait = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if acc.SubscriptionInterest(subject) {
+			return
+		}
+	}
+	p.interestWaitFailed.Store(epoch + 1)
+}
+
 // enforce authorization policy per action/subject/object
 func (a *apiServer) enforcePolicy(subject, object, action string) (bool, error) {
 
@@ -454,7 +508,7 @@ func (a *apiServer) publishInternal(ctx context.Context, req *client.PublishRequ
 		resp = new(client.PublishResponse)
 	)
 
-	ack, err := a.publish(ctx, subject, req.AckInbox, req.AckPolicy, msg)
+	ack, err := a.publish(ctx, subject, req.AckInbox, req.Partition, req.AckPolicy, msg)
 	if err != nil {
 		a.logger.Errorf("api: Failed to publish message: %v", err)
 		return nil, err
@@ -529,7 +583,7 @@ func (a *apiServer) PublishToSubject(ctx context.Context, req *client.PublishToS
 		resp = new(client.PublishToSubjectResponse)
 	)
 
-	ack, err := a.publish(ctx, req.Subject, req.AckInbox, req.AckPolicy, msg)
+	ack, err := a.publish(ctx, req.Subject, req.AckInbox, 0, req.AckPolicy, msg)
 	if err != nil {
 		a.logger.Errorf("api: Failed to publish message: %v", err)
 		return nil, err
@@ -1055,7 +1109,10 @@ func (a *apiServer) getPublishSubject(req *client.PublishRequest) (string, *clie
 	return subject, nil
 }
 
-func (a *apiServer) publish(ctx context.Context, subject, ackInbox string,
+// publish publishes a message on subject. For a stream message (msg.Stream
+// set), partitionID is its partition, used to wait for a new leader's
+// subscription (waitForLeaderInterest).
+func (a *apiServer) publish(ctx context.Context, subject, ackInbox string, partitionID int32,
 	ackPolicy client.AckPolicy, msg *client.Message) (*client.Ack, error) {
 
 	buf, err := proto.MarshalPublish(msg)
@@ -1065,6 +1122,9 @@ func (a *apiServer) publish(ctx context.Context, subject, ackInbox string,
 
 	// If AckPolicy is NONE or a timeout isn't specified, then we will fire and
 	// forget.
+	if msg.Stream != "" {
+		a.waitForLeaderInterest(ctx, msg.Stream, partitionID, subject)
+	}
 	_, hasDeadline := ctx.Deadline()
 	if ackPolicy == client.AckPolicy_NONE || !hasDeadline {
 		if err := a.ncPublishes.Publish(subject, buf); err != nil {
@@ -1358,6 +1418,7 @@ func (p *publishAsyncSession) publishLoop() error {
 			})
 			continue
 		}
+		p.waitForLeaderInterest(p.stream.Context(), req.Stream, req.Partition, subject)
 		if err := p.ncPublishes.Publish(subject, msg); err != nil {
 			err = errors.Wrap(err, "failed to publish to NATS")
 			p.logger.Errorf("api: Failed to publish async message: %v", err)

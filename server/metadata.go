@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -2014,7 +2015,28 @@ func (m *metadataAPI) propagateRequest(ctx context.Context, req *proto.Propagate
 	ctx, cancel := ensureTimeout(ctx, defaultPropagateTimeout)
 	defer cancel()
 
-	resp, err := m.nc.RequestWithContext(ctx, m.getPropagateInbox(), data)
+	// Over NATS routes, a new metadata leader's subscription reaches this
+	// server shortly after it subscribes: retry "no responders" until the
+	// deadline, and handle the request locally if this server took over.
+	var resp *nats.Msg
+	backoff := 10 * time.Millisecond
+	for {
+		resp, err = m.nc.RequestWithContext(ctx, m.getPropagateInbox(), data)
+		if !stderrors.Is(err, nats.ErrNoResponders) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false, status.New(codes.Internal, err.Error())
+		case <-time.After(backoff):
+		}
+		if m.IsLeader() {
+			return nil, true, nil
+		}
+		if backoff < 200*time.Millisecond {
+			backoff *= 2
+		}
+	}
 	if err != nil {
 		return nil, false, status.New(codes.Internal, err.Error())
 	}

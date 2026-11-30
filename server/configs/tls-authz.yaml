@@ -15,4 +15,3 @@ clustering:
   server.id: a
   namespace: a
   raft.bootstrap.seed: true
-nats.embedded: true

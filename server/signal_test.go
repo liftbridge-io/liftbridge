@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,18 +29,16 @@ func TestSignalHelperProcess(t *testing.T) {
 		t.Skip("helper process for signal tests")
 	}
 	dataDir := os.Getenv(signalHelperEnv + "_DIR")
-	natsPort := os.Getenv(signalHelperEnv + "_NATS_PORT")
-
-	natsConf := filepath.Join(dataDir, "nats.conf")
-	if err := os.WriteFile(natsConf, []byte("port: "+natsPort+"\n"), 0o644); err != nil {
+	routePort, err := strconv.Atoi(os.Getenv(signalHelperEnv + "_ROUTE_PORT"))
+	if err != nil {
 		fmt.Println("ERROR", err)
 		os.Exit(3)
 	}
 	config := getTestConfig("a", true, 0)
+	// A free route port, so the helper doesn't collide with test servers.
+	config.Clustering.Listen.Port = routePort
+	config.Clustering.Seeds = nil
 	config.DataDir = filepath.Join(dataDir, "data")
-	config.EmbeddedNATS = true
-	config.EmbeddedNATSConfig = natsConf
-	config.NATS.Servers = []string{"nats://127.0.0.1:" + natsPort}
 	config.LogSilent = false
 	config.Telemetry.Enabled = false
 	config.DisableSignalHandling = mode == "no-signals"
@@ -96,7 +95,7 @@ func startSignalHelper(t *testing.T, mode string) *signalHelper {
 	cmd.Env = append(os.Environ(),
 		signalHelperEnv+"="+mode,
 		signalHelperEnv+"_DIR="+t.TempDir(),
-		fmt.Sprintf("%s_NATS_PORT=%d", signalHelperEnv, freePort(t)),
+		fmt.Sprintf("%s_ROUTE_PORT=%d", signalHelperEnv, freePort(t)),
 	)
 	h := &signalHelper{cmd: cmd, output: &lockedBuffer{}, done: make(chan struct{})}
 	// With a non-file writer, Wait waits for output copying to finish, so no

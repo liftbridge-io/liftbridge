@@ -17,5 +17,3 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -o liftbridge
 
 FROM debian:bookworm-slim
 COPY --from=build-base /workspace/liftbridge /liftbridge
-RUN apt-get update && apt-get install -y netcat-openbsd
-COPY docker/dev-cluster/wait-for.sh /wait-for.sh

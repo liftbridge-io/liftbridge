@@ -9,7 +9,6 @@ import (
 
 	lift "github.com/liftbridge-io/go-liftbridge/v2"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
-	natsdTest "github.com/nats-io/nats-server/v2/test"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -546,13 +545,8 @@ func TestConsumerGroupStreamDeleted(t *testing.T) {
 func TestConsumerGroupCoordinatorFailover(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.CursorsStream.Partitions = 1
 	s1Config.Groups.CoordinatorTimeout = 50 * time.Millisecond
 	s1 := runServerWithConfig(t, s1Config)

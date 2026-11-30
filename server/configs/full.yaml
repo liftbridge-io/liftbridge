@@ -47,19 +47,21 @@ clustering:
   shutdown.handoff.timeout: 3s
   min.insync.replicas: '1'
   replication.max.bytes: 1024
+  listen: 0.0.0.0:7393
+  advertise: node-foo:7393
+  seeds:
+    - node-a:7393
+    - node-b:7393
+  secret: s3cret
+  tls:
+    cert: route-cert.pem
+    key: route-key.pem
+    ca: route-ca.pem
 
 activity.stream:
   enabled: true
   publish.timeout: 1m
   publish.ack.policy: leader
-
-nats:
-  embedded: true
-  embedded.config: nats.conf
-  servers:
-    - nats://localhost:4222
-  user: user
-  password: pass
 
 cursors:
   stream:

@@ -26,3 +26,6 @@ liftbridge
 MODERNIZATION.md
 RAFT_UPGRADE_PLAN.md
 bench/results/
+
+# Data written by docker/dev-cluster runs
+docker/dev-cluster/data/

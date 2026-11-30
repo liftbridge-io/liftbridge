@@ -2,6 +2,12 @@
 
 This document outlines a proposed contribution to extend Telegraf's existing NATS consumer input plugin with optional Liftbridge support.
 
+> **Note:** Liftbridge no longer exposes NATS: it runs inside every node and
+> only Liftbridge nodes connect to it (see [Clustering](./embedded_nats.md)).
+> The raw-NATS parts of this proposal (subscribing to Liftbridge's subjects
+> directly) no longer apply; a consumer goes through the Liftbridge gRPC API.
+> Kept for reference.
+
 ## Background
 
 Liftbridge uses NATS as its underlying transport layer. When messages are published to a Liftbridge stream, they flow through NATS subjects. The current Telegraf NATS consumer plugin can subscribe to these subjects and receive messages in real-time, but it cannot:

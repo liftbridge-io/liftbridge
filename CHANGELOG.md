@@ -14,6 +14,32 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 ## Unreleased
 
 ### Breaking Changes
+- **NATS runs inside every node and is no longer exposed.** Liftbridge no
+  longer connects to an external NATS server or exposes one: each node runs
+  NATS internally, and nodes connect to each other through routes, so no node
+  (not even the bootstrap seed) is a single point of failure for the
+  cluster's network. Connect nodes with the new `clustering.listen` (default
+  `127.0.0.1:9393`), `clustering.seeds` (required unless the node bootstraps
+  the cluster) and `clustering.secret` (required when listening off
+  loopback); `clustering.advertise` and `clustering.tls.*` are optional, with
+  matching `--clustering-*` flags. See
+  [Clustering](./documentation/embedded_nats.md).
+  - `clustering.secret` is required for any node that connects to others
+    (seeds or other bootstrap peers), even on loopback; without one, a node
+    accepts no routes. Without route TLS the secret travels in clear: use
+    `clustering.tls.*` on networks you don't control.
+  - NATS's maximum payload follows `clustering.replication.max.bytes` (at
+    least 1MB, up to 64MB), replacing the NATS server's own setting.
+  - Removed: `nats.servers`, `nats.user`, `nats.password`, `nats.tls.*`,
+    `nats.embedded.config`, `--nats-servers` and `--embedded-nats-config`;
+    setting one fails startup. `nats.embedded` and `--embedded-nats` are
+    accepted with a deprecation warning and have no effect.
+  - Applications can no longer publish to or capture Liftbridge's NATS
+    subjects directly; use the Liftbridge API.
+  - Go embedders: `Config.NATS`, `Config.EmbeddedNATS` and
+    `Config.EmbeddedNATSConfig` were removed.
+  - NATS's own warnings and errors are now always logged; `logging.nats`
+    controls its informational output.
 - **Go 1.27**: building Liftbridge requires Go 1.27.4 or later (Go 1.25 is no
   longer supported upstream). Docker images build with `golang:1.27-alpine`.
 - **Consumer groups need a policy with authorization enabled**: joining,

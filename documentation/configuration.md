@@ -30,21 +30,22 @@ COMMANDS:
    help, h  Shows a list of commands or help for one command
 
 GLOBAL OPTIONS:
-   --config FILE, -c FILE                      load configuration from FILE
-   --server-id value, --id value               ID of the server in the cluster if there is no stored ID (default: random ID)
-   --namespace value, --ns value               cluster namespace (default: "liftbridge-default")
-   --nats-servers ADDR[,ADDR], -n ADDR[,ADDR]  connect to NATS cluster at ADDR[,ADDR] (default: "nats://127.0.0.1:4222")
-   --embedded-nats, -e                         run a NATS server embedded in this process
-   --embedded-nats-config FILE, --nc FILE      load configuration for embedded NATS server from FILE
-   --data-dir DIR, -d DIR                      store data in DIR (default: "/tmp/liftbridge/<namespace>")
-   --port value, -p value                      port to bind to (default: 9292)
-   --tls-cert value                            server certificate file
-   --tls-key value                             private key for server certificate
-   --level value, -l value                     logging level [debug|info|warn|error] (default: "info")
-   --raft-bootstrap-seed                       bootstrap the Raft cluster by electing self as leader if there is no existing state
-   --raft-bootstrap-peers value                bootstrap the Raft cluster with the provided list of peer IDs if there is no existing state
-   --help, -h                                  show help
-   --version, -v                               print the version
+   --config FILE, -c FILE                    load configuration from FILE
+   --server-id value, --id value             ID of the server in the cluster if there is no stored ID (default: random ID)
+   --namespace value, --ns value             cluster namespace (default: "liftbridge-default")
+   --clustering-listen HOST:PORT             listen for other Liftbridge nodes on HOST:PORT (default: 127.0.0.1:9393)
+   --clustering-advertise HOST:PORT          address other nodes should use to reach this one, HOST:PORT (default: the listen address)
+   --clustering-seeds HOST:PORT[,HOST:PORT]  other nodes to connect to, HOST:PORT[,HOST:PORT]
+   --clustering-secret value                 shared secret authenticating nodes (required when --clustering-listen isn't loopback; prefer the config file)
+   --data-dir DIR, -d DIR                    store data in DIR (default: "/tmp/liftbridge/<namespace>")
+   --port value, -p value                    port to bind to (default: 9292)
+   --tls-cert value                          server certificate file
+   --tls-key value                           private key for server certificate
+   --level value, -l value                   logging level [debug|info|warn|error] (default: "info")
+   --raft-bootstrap-seed                     bootstrap the Raft cluster by electing self as leader if there is no existing state
+   --raft-bootstrap-peers value              bootstrap the Raft cluster with the provided list of peer IDs if there is no existing state
+   --help, -h                                show help
+   --version, -v                             print the version
 ```
 
 ## Configuration File Format
@@ -84,10 +85,14 @@ logging:
   level: debug
   raft: true
 
-# Define NATS cluster to connect to.
-nats.servers:
-  - nats://localhost:4300
-  - nats://localhost:4301
+# Connect this node to the rest of the cluster.
+clustering:
+  listen: 0.0.0.0:9393
+  seeds:
+    - node-a:9393
+    - node-b:9393
+    - node-c:9393
+  secret: change-me
 
 # Specify message stream settings.
 streams:
@@ -138,33 +143,26 @@ the setting in the configuration file and the CLI flag if it exists.
 | logging.level | level, l | The logging level. | string | info | [debug, info, warn, error] |
 | logging.recovery | | Log messages resulting from the replay of the Raft log on server recovery (prefixed with `-->`), at the configured level. Without it, only warnings and errors are logged during replay (as configured by `logging.level`), and replayed changes are logged at debug level. | bool | false | |
 | logging.raft | | Enables logging in the Raft subsystem. | bool | false | |
-| logging.nats | | Enables logging for the embedded NATS server, if enabled (see [`nats.embedded`](#nats-configuration-settings)). | bool | false | |
+| logging.nats | | Enables informational and debug logging for the NATS server running inside Liftbridge. Its warnings and errors (for example route failures) are always logged. | bool | false | |
 | data.dir | data-dir, d | The directory to store data in. | string | /tmp/liftbridge/namespace | |
 | batch.max.messages | | The maximum number of messages to batch when writing to disk. | int | 1024 |
 | batch.max.time | | The maximum time to wait to batch more messages when writing to disk. | duration | 0 | |
 | metadata.cache.max.age | | The maximum age of cached broker metadata. | duration | 2m | |
-| nats | | NATS configuration. | map | | [See below](#nats-configuration-settings) |
 | streams | | Write-ahead log configuration for message streams. | map | | [See below](#streams-configuration-settings) |
 | clustering | | Broker cluster configuration. | map | | [See below](#clustering-configuration-settings) |
 | activity | | Meta activity event stream configuration. | map | | [See below](#activity-configuration-settings) |
 | cursors | | Cursor management configuration. | map | | [See below](#cursors-configuration-settings) |
 | groups | | Consumer group configuration. | map | | [See below](#groups-configuration-settings) |
 
-### NATS Configuration Settings
+### Removed NATS Settings
 
-Below is the list of the configuration settings for the `nats` section of
-the configuration file.
-
-| Name | Flag | Description | Type | Default | Valid Values |
-|:----|:----|:----|:----|:----|:----|
-| servers | nats-servers, n | List of NATS hosts to connect to. | list | nats://localhost:4222 | |
-| user | | Username to use to connect to NATS servers. | string | | |
-| password | | Password to use to connect to NATS servers. | string | | |
-| tls.cert | | Path to NATS certificate file. | string | | |
-| tls.key | | Path to NATS key file. | string | | |
-| tls.ca  | | Path to NATS CA Root file. | string | | |
-| embedded | embedded-nats, e | Run a NATS server embedded in the process. | bool | false | |
-| embedded.config | embedded-nats-config, nc | Path to [configuration file](https://docs.nats.io/nats-server/configuration) for embedded NATS server. | string | | |
+Liftbridge runs NATS inside every node and isn't configured to use another
+NATS server. The `nats.servers`, `nats.user`, `nats.password`, `nats.tls.*` and
+`nats.embedded.config` settings, and the `--nats-servers` and
+`--embedded-nats-config` flags, were removed: setting one fails startup. Use
+the `clustering.listen`, `clustering.seeds` and `clustering.secret` settings
+below to connect nodes. `nats.embedded` and `--embedded-nats` are accepted with
+a deprecation warning and have no effect.
 
 ### Streams Configuration Settings
 
@@ -210,7 +208,14 @@ the configuration file.
 | replica.fetch.timeout | | Timeout duration for follower replication requests. | duration | 3s | |
 | shutdown.handoff.timeout | | How long a graceful shutdown may spend preparing partitions before stopping: the server hands off the leadership of partitions it leads to a caught-up ISR member (then leaves their ISR while they keep at least `min.insync.replicas` members) and leaves the ISR of partitions it follows (while they keep at least max(2, `min.insync.replicas`) members), so clients don't wait for `replica.max.leader.timeout` and `replica.max.lag.time`. Partitions are handed off a few at a time; one whose handoff already started finishes even past the timeout (normally within a second, up to about 13s if the metadata leader is unresponsive). Keep it below your orchestrator's stop timeout (e.g. Docker's 10s, Kubernetes' `terminationGracePeriodSeconds`). 0 disables it. | duration | 5s | |
 | min.insync.replicas | | Specifies the minimum number of replicas that must acknowledge a stream write before it can be committed. If the ISR drops below this size, messages cannot be committed. | int | 1 | [1,...] |
-| replication.max.bytes | | The maximum payload size, in bytes, a leader can send to followers for replication messages. This controls the amount of data that can be transferred for individual replication requests. If a leader receives a published message larger than this size, it will return an ack error to the client. Because replication is done over NATS, this cannot exceed the [`max_payload`](https://docs.nats.io/nats-server/configuration#limits) limit configured on the NATS cluster. Thus, this defaults to 1MB, which is the default value for `max_payload`. This should generally be set to match the value of `max_payload`. Setting it too low will preclude the replication of messages larger than it and negatively impact performance. This value should also be the same for all servers in the cluster. | int | 1048576 | |
+| replication.max.bytes | | The maximum payload size, in bytes, a leader can send to followers for replication messages. This controls the amount of data that can be transferred for individual replication requests. If a leader receives a published message larger than this size, it will return an ack error to the client. NATS's maximum payload follows this setting (at least 1MB), so it also bounds the size of a published message; up to 64MB. Setting it too low will preclude the replication of messages larger than it and negatively impact performance. This value should also be the same for all servers in the cluster. | int | 1048576 | |
+| listen | clustering-listen | Address the route listener binds to: other Liftbridge nodes connect here. Loopback by default (and a node without `secret` accepts no routes); set a reachable address for a multi-node cluster. Port 0 picks a free port. | host:port | 127.0.0.1:9393 | |
+| advertise | clustering-advertise | Route address other nodes should dial, if it differs from `listen` (NAT, containers). | host:port | | |
+| seeds | clustering-seeds | Route addresses of other nodes to connect to. Give every node the full list; its own address is ignored. Required unless the node bootstraps the cluster (`raft.bootstrap.seed` or `raft.bootstrap.peers`). | list | | |
+| secret | clustering-secret | Shared secret routes are authenticated with. Required for a node with `seeds` (or other `raft.bootstrap.peers`), and whenever `listen` isn't loopback. Without it, a node requires a random secret of its own and accepts no routes. Sent in clear without route TLS; see [Clustering](./embedded_nats.md#securing-routes). Prefer the config file over the flag. Can't start with `$2`. | string | | |
+| tls.cert | | Certificate this node presents on routes. Enables route TLS with `tls.key` and `tls.ca` (all three or none). | string | | |
+| tls.key | | Private key for `tls.cert`. | string | | |
+| tls.ca | | CA that route peers' certificates must chain to (any key usage). Use a CA dedicated to the cluster's nodes. Hostnames aren't checked (peers are dialed by IP). | string | | |
 
 ### Activity Configuration Settings
 

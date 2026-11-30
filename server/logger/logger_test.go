@@ -164,13 +164,21 @@ func TestNoopNATSLoggerDoesNotLog(t *testing.T) {
 
 	// These should not produce output
 	natsLog.Noticef("test")
-	natsLog.Warnf("test")
-	natsLog.Errorf("test")
 	natsLog.Debugf("test")
 	natsLog.Tracef("test")
 
 	if buf.Len() > 0 {
 		t.Errorf("expected no output from noop logger, got: %s", buf.String())
+	}
+
+	// Warnings and errors are always forwarded, and Fatalf doesn't exit.
+	natsLog.Warnf("route warning")
+	natsLog.Errorf("route error")
+	natsLog.Fatalf("route fatal")
+	for _, want := range []string{"route warning", "route error", "route fatal"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("expected %q in output, got: %s", want, buf.String())
+		}
 	}
 }
 

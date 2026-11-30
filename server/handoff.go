@@ -343,9 +343,10 @@ func (s *Server) settleHandoff(p *partition, epoch uint64) handoffOutcome {
 		} else if e != epoch {
 			return handoffKept
 		}
-		if time.Now().After(deadline) || !s.ncRaft.IsConnected() {
-			// Nothing can be settled without the metadata leader (e.g.
-			// the NATS host stopped first).
+		if time.Now().After(deadline) || s.metadataLeaderUnreachable() {
+			// Nothing can be settled without the metadata leader (this
+			// server has no route to it). An election in progress is
+			// waited for until the deadline.
 			return handoffUnsettled
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), handoffStepTimeout)

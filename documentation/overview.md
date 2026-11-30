@@ -16,9 +16,8 @@ is replicated with Raft), no JVM, and client libraries are implemented using
 [gRPC](https://grpc.io).
 
 Internally, Liftbridge uses [NATS](https://nats.io) for cluster communication.
-It can run a NATS server embedded in the process (see
-[Embedded NATS](./embedded_nats.md)), so a deployment has nothing else to
-run.
+NATS runs inside every Liftbridge node and isn't exposed (see
+[Clustering](./embedded_nats.md)), so a deployment has nothing else to run.
 
 Streams in Liftbridge are partitioned for horizontal scalability. By default,
 streams have a single partition. Each partition has a leader and is replicated

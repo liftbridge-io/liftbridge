@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,7 +16,7 @@ import (
 
 	"github.com/hashicorp/raft"
 	lift "github.com/liftbridge-io/go-liftbridge/v2"
-	natsdTest "github.com/nats-io/nats-server/v2/test"
+	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -50,13 +51,51 @@ func getTestConfig(id string, bootstrap bool, port int) *Config {
 	config.LogRaft = true
 	config.Clustering.ServerID = id
 	config.LogLevel = uint32(log.DebugLevel)
-	config.EmbeddedNATS = bootstrap
+	// Every node runs NATS internally; test nodes mesh over loopback routes
+	// on a port derived from their ID and seed the standard test nodes.
+	config.Clustering.Listen = HostPort{Host: "127.0.0.1", Port: testRoutePort(id)}
+	config.Clustering.Seeds = testRouteSeeds()
+	config.Clustering.Secret = "test-route-secret"
 	config.LogSilent = true
 	config.Port = port
 	config.Telemetry.Enabled = false
 	// Tests stop servers to simulate failures; handoff tests enable this.
 	config.Clustering.ShutdownHandoffTimeout = 0
 	return config
+}
+
+// testRouteIDs are the server IDs tests use; each gets a fixed loopback route
+// port, and every test node seeds all of them.
+var testRouteIDs = []string{"a", "b", "c", "d", "e", "s1", "s2", "s3", "test", "z"}
+
+// testRoutePort returns the route port for a test server ID.
+func testRoutePort(id string) int {
+	for i, known := range testRouteIDs {
+		if known == id {
+			return 16101 + i
+		}
+	}
+	h := fnv.New32a()
+	h.Write([]byte(id))
+	return 16200 + int(h.Sum32()%700)
+}
+
+// testRouteSeeds returns the route addresses of the standard test servers.
+func testRouteSeeds() []string {
+	seeds := make([]string, len(testRouteIDs))
+	for i, id := range testRouteIDs {
+		seeds[i] = fmt.Sprintf("127.0.0.1:%d", testRoutePort(id))
+	}
+	return seeds
+}
+
+// testNATSConn opens a NATS connection to a running server's embedded NATS
+// server (its client listener only accepts this process, with a token).
+func testNATSConn(s *Server) (*nats.Conn, error) {
+	opts := nats.GetDefaultOptions()
+	opts.InProcessServer = s.embeddedNATS
+	opts.Token = s.natsToken
+	return opts.Connect()
 }
 
 func runServerWithConfig(t *testing.T, config *Config) *Server {
@@ -232,7 +271,6 @@ func TestNoSeed(t *testing.T) {
 		raftJoinAttempts = defaultRaftJoinAttempts
 	}()
 	s1Config := getTestConfig("a", false, 0)
-	s1Config.EmbeddedNATS = true
 	server := New(s1Config)
 	err := server.Start()
 	require.Error(t, err)
@@ -412,7 +450,6 @@ func TestBootstrapManualConfig(t *testing.T) {
 
 	// Configure first server.
 	s1Config := getTestConfig("a", false, 0)
-	s1Config.EmbeddedNATS = true
 	s1Config.Clustering.RaftBootstrapPeers = []string{"b"}
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
@@ -458,9 +495,6 @@ func TestBootstrapManualConfigMaxQuorum(t *testing.T) {
 
 	for i, id := range serverIDs {
 		config := getTestConfig(id, false, 0)
-		if id == "a" {
-			config.EmbeddedNATS = true
-		}
 		config.Clustering.RaftBootstrapPeers = []string{"a", "b", "c"}
 		config.Clustering.RaftMaxQuorumSize = 2
 		server := runServerWithConfig(t, config)
@@ -527,7 +561,6 @@ func TestBootstrapMisconfiguration(t *testing.T) {
 	// Configure second server on same cluster as a seed too. Servers should
 	// stop.
 	s2Config := getTestConfig("b", true, 0)
-	s2Config.EmbeddedNATS = false
 	s2 := New(s2Config)
 	s2FatalLogger := &captureFatalLogger{}
 	s2.logger = s2FatalLogger
@@ -581,9 +614,6 @@ func TestBootstrapConcurrentWithActivityStream(t *testing.T) {
 	for _, id := range ids {
 		go func(id string) {
 			config := getTestConfig(id, false, 0)
-			if id == "s1" {
-				config.EmbeddedNATS = true
-			}
 			config.Clustering.ServerID = id
 			config.Clustering.RaftBootstrapPeers = ids
 			config.ActivityStream.Enabled = true
@@ -612,13 +642,8 @@ func TestBootstrapConcurrentWithActivityStream(t *testing.T) {
 func TestMetadataLeaderFailover(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 0)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 

@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/nats-io/nats.go"
 	"github.com/urfave/cli"
 
 	"github.com/liftbridge-io/liftbridge/server"
@@ -76,19 +75,33 @@ func overrideFromFlags(c *cli.Context, config *server.Config) error {
 	if c.IsSet("tls-key") {
 		config.TLSKey = c.String("tls-key")
 	}
-	if c.IsSet("nats-servers") {
-		natsServers, err := normalizeNatsServers(c.StringSlice("nats-servers"))
+	if c.IsSet("clustering-listen") {
+		hp, err := server.ParseHostPort(c.String("clustering-listen"), config.Clustering.Listen.Host)
 		if err != nil {
-			return err
+			return fmt.Errorf("invalid --clustering-listen: %v", err)
 		}
-		config.NATS.Servers = natsServers
+		config.Clustering.Listen = *hp
+	}
+	if c.IsSet("clustering-advertise") {
+		config.Clustering.Advertise = c.String("clustering-advertise")
+	}
+	if c.IsSet("clustering-seeds") {
+		config.Clustering.Seeds = splitList(c.StringSlice("clustering-seeds"))
+	}
+	if c.IsSet("clustering-secret") {
+		config.Clustering.Secret = c.String("clustering-secret")
+	}
+	// NATS runs inside every node now.
+	for _, removed := range []string{"nats-servers", "embedded-nats-config"} {
+		if c.IsSet(removed) {
+			return fmt.Errorf("--%s was removed: Liftbridge runs NATS internally on every node. "+
+				"Connect nodes with --clustering-listen and --clustering-seeds "+
+				"(and --clustering-secret off loopback)", removed)
+		}
 	}
 	if c.IsSet("embedded-nats") {
-		config.EmbeddedNATS = true
-	}
-	if c.IsSet("embedded-nats-config") {
-		config.EmbeddedNATS = true
-		config.EmbeddedNATSConfig = c.String("embedded-nats-config")
+		fmt.Fprintln(os.Stderr, "warning: --embedded-nats is deprecated and has no effect: "+
+			"NATS always runs inside Liftbridge. Remove it; it will be rejected in a future release.")
 	}
 	return nil
 }
@@ -108,21 +121,27 @@ func getFlags() []cli.Flag {
 			Usage: "cluster namespace",
 			Value: server.DefaultNamespace,
 		},
-		cli.StringSliceFlag{
-			Name:  "nats-servers, n",
-			Usage: fmt.Sprintf("connect to NATS cluster at `ADDR[,ADDR]` (default: %q)", nats.DefaultURL),
-			// NOTE: cannot use Value here as urfave/cli has another bug
-			// where it does not replace this value with the specified values but appends them:-(
-			// Value: &cli.StringSlice{nats.DefaultURL},
-		},
-		cli.BoolFlag{
-			Name:  "embedded-nats, e",
-			Usage: "run a NATS server embedded in this process",
+		cli.StringFlag{
+			Name:  "clustering-listen",
+			Usage: fmt.Sprintf("listen for other Liftbridge nodes on `HOST:PORT` (default: 127.0.0.1:%d)", server.DefaultClusterPort),
 		},
 		cli.StringFlag{
-			Name:  "embedded-nats-config, nc",
-			Usage: "load configuration for embedded NATS server from `FILE`",
+			Name:  "clustering-advertise",
+			Usage: "address other nodes should use to reach this one, `HOST:PORT` (default: the listen address)",
 		},
+		cli.StringSliceFlag{
+			Name:  "clustering-seeds",
+			Usage: "other nodes to connect to, `HOST:PORT[,HOST:PORT]`",
+		},
+		cli.StringFlag{
+			Name:  "clustering-secret",
+			Usage: "shared secret authenticating nodes (required when --clustering-listen isn't loopback; prefer the config file)",
+		},
+		// Removed: kept defined so using them prints guidance instead of
+		// "flag provided but not defined".
+		cli.StringSliceFlag{Name: "nats-servers, n", Hidden: true},
+		cli.BoolFlag{Name: "embedded-nats, e", Hidden: true},
+		cli.StringFlag{Name: "embedded-nats-config, nc", Hidden: true},
 		cli.StringFlag{
 			Name:  "data-dir, d",
 			Usage: "store data in `DIR` (default: \"/tmp/liftbridge/<namespace>\")",
@@ -156,25 +175,18 @@ func getFlags() []cli.Flag {
 	}
 }
 
-func normalizeNatsServers(natsServers []string) ([]string, error) {
-	if natsServers != nil {
-		// urlfave.cli has issues with *Slice flags - it doesn't yet parse
-		// command-line entries the same way as env vars, see
-		// https://github.com/urfave/cli/pull/605
-		// It has been around since Mar 2017 so don't hold your breath for a fix!
-		// ... so we are manually splitting here for now.
-		// We also need to handle possible multiple --nats-servers on the cli as this is supported.
-		allNatsServers := make([]string, 0)
-		for _, natsServersString := range natsServers {
-			currNatsServers := strings.Split(natsServersString, ",")
-			for i := range currNatsServers {
-				if trimmedNatsServer := strings.TrimSpace(currNatsServers[i]); trimmedNatsServer != "" {
-					// TODO: validate the server URL and return error?
-					allNatsServers = append(allNatsServers, trimmedNatsServer)
-				}
+// splitList flattens comma-separated values from a repeatable slice flag.
+// urfave/cli doesn't split command-line entries the way it splits environment
+// variables (https://github.com/urfave/cli/pull/605), and the flag may be
+// given more than once.
+func splitList(values []string) []string {
+	var out []string
+	for _, value := range values {
+		for _, item := range strings.Split(value, ",") {
+			if item = strings.TrimSpace(item); item != "" {
+				out = append(out, item)
 			}
 		}
-		return allNatsServers, nil
 	}
-	return nil, nil
+	return out
 }

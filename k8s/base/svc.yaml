@@ -7,11 +7,17 @@ spec:
   selector:
     app: liftbridge
   clusterIP: "None"
+  # Nodes resolve each other's routes before they're ready.
+  publishNotReadyAddresses: true
   ports:
     - name: grpc
       protocol: TCP
       port: 9292
       targetPort: grpc
+    - name: routes
+      protocol: TCP
+      port: 9393
+      targetPort: routes
 ---
 apiVersion: v1
 kind: Service
