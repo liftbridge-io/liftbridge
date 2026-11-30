@@ -69,6 +69,7 @@ type segment struct {
 	waiters        map[interface{}]chan struct{}
 	sealed         bool
 	closed         bool
+	dirty          bool // Written since its log was last synced
 	replaced       bool
 	deleted        bool // marked for deletion, excluded from read path
 	// uncleanIndex records whether the index was found preallocated past its
@@ -306,6 +307,7 @@ func (s *segment) write(p []byte, entries []*entry) (n int, err error) {
 		return 0, ErrSegmentClosed
 	}
 	n, err = s.writer.Write(p)
+	s.dirty = true
 	if err != nil {
 		return n, errors.Wrap(err, "log write failed")
 	}
@@ -394,13 +396,22 @@ func (s *segment) Close() error {
 }
 
 func (s *segment) close() error {
+	return s.closeSync(true)
+}
+
+// closeSync closes the segment, syncing its log first if sync is set and it
+// was written since it was last synced (not for data about to be deleted).
+func (s *segment) closeSync(sync bool) error {
 	if s.closed {
 		return nil
 	}
 	// The log before the index: a cleanly closed index vouches for the log
 	// (see recover), so it must not reach the disk first.
-	if err := syncFile(s.log); err != nil {
-		return err
+	if sync && s.dirty {
+		if err := syncFile(s.log); err != nil {
+			return err
+		}
+		s.dirty = false
 	}
 	if err := s.log.Close(); err != nil {
 		return err
@@ -417,26 +428,34 @@ func (s *segment) close() error {
 // vouches for the log, see recover). It returns ErrSegmentClosed if the
 // segment was closed (closing syncs it).
 func (s *segment) Sync() error {
-	s.RLock()
-	defer s.RUnlock()
-	if s.closed {
-		return ErrSegmentClosed
-	}
-	if err := syncFile(s.log); err != nil {
+	if err := s.SyncLog(); err != nil {
 		return err
 	}
 	return s.Index.Sync()
 }
 
-// SyncLog makes the segment's log durable. It returns ErrSegmentClosed if the
-// segment was closed (closing syncs it).
+// SyncLog makes the segment's log durable, without holding the segment's lock
+// during the sync (appends and reads go on). It returns ErrSegmentClosed if
+// the segment was closed (closing syncs it).
 func (s *segment) SyncLog() error {
-	s.RLock()
-	defer s.RUnlock()
+	s.Lock()
 	if s.closed {
+		s.Unlock()
 		return ErrSegmentClosed
 	}
-	return syncFile(s.log)
+	log := s.log
+	s.dirty = false // Writes from here on make it dirty again
+	s.Unlock()
+	if err := syncFile(log); err != nil {
+		s.RLock()
+		closed := s.closed
+		s.RUnlock()
+		if closed && errors.Is(err, os.ErrClosed) {
+			return ErrSegmentClosed // Closed meanwhile (closing syncs it)
+		}
+		return err
+	}
+	return nil
 }
 
 // Cleaned creates a cleaned segment for this segment.
@@ -455,7 +474,7 @@ func (s *segment) Replace(old *segment) error {
 	defer s.Unlock()
 	old.Lock()
 	defer old.Unlock()
-	if err := old.close(); err != nil {
+	if err := old.closeSync(false); err != nil { // Its data is being replaced
 		return err
 	}
 	if err := s.close(); err != nil {
@@ -470,8 +489,9 @@ func (s *segment) Replace(old *segment) error {
 		return err
 	}
 	// Make the renames durable: until then the old files may come back.
+	// The files are already replaced: a failure can't be undone or retried.
 	if err := syncDir(s.path); err != nil {
-		return err
+		panic(errors.Wrap(err, "failed to make segment replacement durable"))
 	}
 	s.suffix = ""
 	log, err := os.OpenFile(s.logPath(), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644)
@@ -542,7 +562,11 @@ func (s *segment) findEntryByTimestamp(timestamp int64) (*entry, error) {
 
 // Delete closes the segment and then deletes its log and index files.
 func (s *segment) Delete() error {
-	if err := s.Close(); err != nil {
+	// Its data is about to be removed: don't sync it.
+	s.Lock()
+	err := s.closeSync(false)
+	s.Unlock()
+	if err != nil {
 		return err
 	}
 	s.Lock()

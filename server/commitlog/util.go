@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 
 	"github.com/pkg/errors"
 )
@@ -125,10 +126,10 @@ func syncDir(path string) error {
 // fsOpHook, if set, is called before each file operation that matters for
 // durability: "create", "sync", "dirsync", "rename", "unlink", "checkpoint"
 // (tests check their order).
-var fsOpHook func(op, path string)
+var fsOpHook atomic.Value // func(op, path string)
 
 func fsOp(op, path string) {
-	if fsOpHook != nil {
-		fsOpHook(op, path)
+	if hook, ok := fsOpHook.Load().(func(op, path string)); ok && hook != nil {
+		hook(op, path)
 	}
 }

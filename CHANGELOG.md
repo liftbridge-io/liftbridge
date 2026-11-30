@@ -65,10 +65,8 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   watermark checkpoint is synced. New messages are flushed periodically
   (`streams.flush.interval`, by default every 5s with the high watermark
   checkpoint, which is now only rewritten when it changed). A failed fsync of
-  a log on a flush, roll or truncation stops the server instead of being
-  retried (the data it was for may be lost).
-- **`streams.concurrency.control` in the server configuration is applied**:
-  streams only used it when set on the stream itself.
+  a log on a flush, roll, truncation or segment replacement stops the server
+  instead of being retried (the data it was for may be lost).
 - **A segment roll no longer races an append**
   ([#484](https://github.com/liftbridge-io/liftbridge/issues/484)): an
   age-based segment roll (`streams.segment.max.age`) from the log cleaner

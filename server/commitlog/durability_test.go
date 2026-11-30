@@ -21,7 +21,7 @@ type opLog struct {
 
 func recordOps(t *testing.T) *opLog {
 	o := &opLog{synced: make(map[string]int64)}
-	fsOpHook = func(op, path string) {
+	fsOpHook.Store(func(op, path string) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		o.ops = append(o.ops, op+" "+filepath.Base(path))
@@ -30,8 +30,8 @@ func recordOps(t *testing.T) *opLog {
 				o.synced[path] = fi.Size()
 			}
 		}
-	}
-	t.Cleanup(func() { fsOpHook = nil })
+	})
+	t.Cleanup(func() { fsOpHook.Store(func(op, path string) {}) })
 	return o
 }
 
@@ -314,4 +314,75 @@ func TestLowerHWCheckpointIsDurable(t *testing.T) {
 	checkpoint := ops.after(start-1, "checkpoint", hwFileName)
 	require.GreaterOrEqual(t, checkpoint, 0)
 	require.Greater(t, ops.after(checkpoint, "dirsync", ""), checkpoint, "lowered HW not made durable")
+}
+
+// Ensure an append (or a cleaner roll) on a closed log whose active segment is
+// due to roll returns instead of retrying forever.
+func TestRollOnClosedLogReturns(t *testing.T) {
+	path := tempDir(t)
+	defer remove(t, path)
+	cl, err := New(durabilityOptions(path))
+	require.NoError(t, err)
+	l := cl.(*commitLog)
+	for !l.activeSegment().CheckSplit(0) {
+		appendN(t, l, 1)
+	}
+	require.NoError(t, l.Close())
+
+	done := make(chan error, 2)
+	go func() {
+		_, err := l.Append([]*Message{{Value: []byte("x")}})
+		done <- err
+	}()
+	go func() {
+		_, err := l.rollIfDue()
+		done <- err
+	}()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			require.Error(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("a roll on a closed log never returned")
+		}
+	}
+}
+
+// Ensure appends don't wait for a flush's fsync.
+func TestFlushDoesNotBlockAppends(t *testing.T) {
+	path := tempDir(t)
+	defer remove(t, path)
+	cl, err := New(Options{Path: path, MaxSegmentBytes: 1 << 20, CleanerInterval: time.Hour, HWCheckpointInterval: time.Hour})
+	require.NoError(t, err)
+	l := cl.(*commitLog)
+	defer l.Close()
+	appendN(t, l, 1)
+
+	syncing := make(chan struct{})
+	release := make(chan struct{})
+	fsOpHook.Store(func(op, path string) {
+		if op == "sync" && strings.HasSuffix(path, logSuffix) {
+			close(syncing)
+			<-release
+		}
+	})
+	defer fsOpHook.Store(func(op, path string) {})
+	flushed := make(chan error, 1)
+	go func() { flushed <- l.flush() }()
+	<-syncing
+
+	appended := make(chan error, 1)
+	go func() {
+		_, err := l.Append([]*Message{{Value: []byte("x")}})
+		appended <- err
+	}()
+	select {
+	case err := <-appended:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("append waited for the flush's fsync")
+	}
+	close(release)
+	require.NoError(t, <-flushed)
 }

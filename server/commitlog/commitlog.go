@@ -133,6 +133,8 @@ func New(opts Options) (CommitLog, error) {
 		deleteCleaner:    cleaner,
 		compactCleaner:   compactCleaner,
 		hw:               -1,
+		checkpointedHW:   -1,
+		syncedGen:        ^uint64(0), // Sync once after opening (data may be only in the page cache)
 		closed:           make(chan struct{}),
 		hwWaiters:        make(map[contextReader]chan bool),
 		leaderEpochCache: epochCache,
@@ -823,6 +825,13 @@ func (l *commitLog) checkAndPerformSplit() (bool, error) {
 		// no writes meanwhile; a truncation may close or replace it.
 		if err := activeSegment.Sync(); err != nil {
 			if errors.Cause(err) == ErrSegmentClosed {
+				if l.IsClosed() {
+					return false, ErrCommitLogClosed
+				}
+				if l.activeSegment() == activeSegment {
+					// A truncation is replacing it: wait for the new one.
+					time.Sleep(time.Millisecond)
+				}
 				continue
 			}
 			panic(errors.Wrap(err, "failed to sync segment before rolling"))
@@ -1084,7 +1093,8 @@ func (l *commitLog) flushLoop() {
 
 // flush syncs the active segment's log if it was written since the last
 // flush, then checkpoints the HW if it changed since the last checkpoint. The
-// sync runs outside the log lock (appends and HW updates go on meanwhile).
+// sync holds no log or segment lock (appends, reads and HW updates go on
+// meanwhile).
 func (l *commitLog) flush() error {
 	l.checkpointMu.Lock()
 	defer l.checkpointMu.Unlock()
