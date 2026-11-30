@@ -136,7 +136,7 @@ the setting in the configuration file and the CLI flag if it exists.
 | tls.client.authz.model | | ACL authorization configuration model. See [Casbin ACL example](https://github.com/casbin/casbin#examples) | string | |
 | tls.client.authz.policy | | ACL authorization policy defenition file. See [Casbin ACL example](https://github.com/casbin/casbin#examples) | string | |
 | logging.level | level, l | The logging level. | string | info | [debug, info, warn, error] |
-| logging.recovery | | Log messages resulting from the replay of the Raft log on server recovery. | bool | false | |
+| logging.recovery | | Log debug and info messages resulting from the replay of the Raft log on server recovery (prefixed with `-->`). Warnings and errors are always logged. | bool | false | |
 | logging.raft | | Enables logging in the Raft subsystem. | bool | false | |
 | logging.nats | | Enables logging for the embedded NATS server, if enabled (see [`nats.embedded`](#nats-configuration-settings)). | bool | false | |
 | data.dir | data-dir, d | The directory to store data in. | string | /tmp/liftbridge/namespace | |

@@ -152,10 +152,10 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			partition = log.ShrinkISROp.Partition
 		)
 		if skipped := s.checkISRChange(log.ShrinkISROp.Checked, stream, partition, log.ShrinkISROp.Leader,
-			log.ShrinkISROp.LeaderEpoch, replica, false, 0, index); skipped != nil {
+			log.ShrinkISROp.LeaderEpoch, replica, false, 0, index, recovered); skipped != nil {
 			return skipped, nil
 		}
-		if err := s.applyShrinkISR(stream, replica, partition, index); err != nil {
+		if err := s.applyShrinkISR(stream, replica, partition, index, recovered); err != nil {
 			return nil, err
 		}
 	case proto.Op_CHANGE_LEADER:
@@ -164,7 +164,7 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			leader    = log.ChangeLeaderOp.Leader
 			partition = log.ChangeLeaderOp.Partition
 		)
-		if skipped := s.checkLeaderChange(log.ChangeLeaderOp, index); skipped != nil {
+		if skipped := s.checkLeaderChange(log.ChangeLeaderOp, index, recovered); skipped != nil {
 			return skipped, nil
 		}
 		if err := s.applyChangePartitionLeader(stream, leader, partition, index); err != nil {
@@ -177,7 +177,7 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 			partition = log.ExpandISROp.Partition
 		)
 		if skipped := s.checkISRChange(log.ExpandISROp.Checked, stream, partition, log.ExpandISROp.Leader,
-			log.ExpandISROp.LeaderEpoch, replica, true, log.ExpandISROp.ExpectedEpoch, index); skipped != nil {
+			log.ExpandISROp.LeaderEpoch, replica, true, log.ExpandISROp.ExpectedEpoch, index, recovered); skipped != nil {
 			return skipped, nil
 		}
 		if err := s.applyExpandISR(stream, replica, partition, index); err != nil {
@@ -272,9 +272,10 @@ func (s *Server) startedRecovery() {
 		// are visually distinct.
 		s.logger.Prefix("--> ")
 	} else {
-		// If LogRecovery is disabled, we need to suppress logs while replaying
-		// the Raft log. Do this by discarding the log output.
-		s.logger.Silent(true)
+		// If LogRecovery is disabled, suppress debug and info output while
+		// replaying the Raft log; warnings and errors (e.g. from recovering
+		// commit logs after an unclean shutdown) still get through.
+		s.logger.Quiet(true)
 	}
 }
 
@@ -285,9 +286,8 @@ func (s *Server) stoppedRecoveryLogging() {
 		// If LogRecovery is enabled, clear the logging prefix.
 		s.logger.Prefix("")
 	} else {
-		// If LogRecovery is disabled, we need to restore the previous log
-		// output.
-		s.logger.Silent(false)
+		// If LogRecovery is disabled, restore the previous log level.
+		s.logger.Quiet(false)
 	}
 }
 
@@ -490,7 +490,7 @@ func (s *Server) applyCreateStream(protoStream *proto.Stream, recovered bool, ep
 // restoring a snapshot gives the same state as before. It returns a non-nil
 // result if the entry must be skipped.
 func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, leader string,
-	leaderEpoch uint64, replica string, add bool, expectedEpoch, index uint64) *opSkipped {
+	leaderEpoch uint64, replica string, add bool, expectedEpoch, index uint64, recovered bool) *opSkipped {
 
 	if !checked {
 		return nil
@@ -499,7 +499,7 @@ func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, 
 	if p == nil {
 		// Deleted after the precondition ran. Applying would fail (and
 		// panic) on every server.
-		s.logger.Warnf("fsm: Skipping ISR change for partition [stream=%s, partition=%d]: no such partition",
+		s.entryWarnf(recovered, "fsm: Skipping ISR change for partition [stream=%s, partition=%d]: no such partition",
 			stream, partitionID)
 		return &opSkipped{reason: "no such partition"}
 	}
@@ -507,7 +507,7 @@ func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, 
 		return nil
 	}
 	if problem := isrChangeProblem(p, leader, leaderEpoch, replica, add, expectedEpoch); problem != "" {
-		s.logger.Warnf("fsm: Skipping ISR change for partition [stream=%s, partition=%d]: %s",
+		s.entryWarnf(recovered, "fsm: Skipping ISR change for partition [stream=%s, partition=%d]: %s",
 			stream, partitionID, problem)
 		return &opSkipped{reason: problem}
 	}
@@ -516,13 +516,13 @@ func (s *Server) checkISRChange(checked bool, stream string, partitionID int32, 
 
 // checkLeaderChange re-checks a leader change entry when it's applied, if it
 // was written with the leader it replaces (see checkISRChange).
-func (s *Server) checkLeaderChange(op *proto.ChangeLeaderOp, index uint64) *opSkipped {
+func (s *Server) checkLeaderChange(op *proto.ChangeLeaderOp, index uint64, recovered bool) *opSkipped {
 	if op.ExpectedLeaderEpoch == 0 {
 		return nil
 	}
 	p := s.metadata.GetPartition(op.Stream, op.Partition)
 	if p == nil {
-		s.logger.Warnf("fsm: Skipping leader change for partition [stream=%s, partition=%d]: no such partition",
+		s.entryWarnf(recovered, "fsm: Skipping leader change for partition [stream=%s, partition=%d]: no such partition",
 			op.Stream, op.Partition)
 		return &opSkipped{reason: "no such partition"}
 	}
@@ -530,7 +530,7 @@ func (s *Server) checkLeaderChange(op *proto.ChangeLeaderOp, index uint64) *opSk
 		return nil
 	}
 	if problem := leaderChangeProblem(p, op.ExpectedLeader, op.ExpectedLeaderEpoch, op.Leader); problem != "" {
-		s.logger.Warnf("fsm: Skipping leader change for partition [stream=%s, partition=%d]: %s",
+		s.entryWarnf(recovered, "fsm: Skipping leader change for partition [stream=%s, partition=%d]: %s",
 			op.Stream, op.Partition, problem)
 		return &opSkipped{reason: problem}
 	}
@@ -540,14 +540,25 @@ func (s *Server) checkLeaderChange(op *proto.ChangeLeaderOp, index uint64) *opSk
 // applyShrinkISR removes the given replica from the partition and updates the
 // partition epoch. If the partition epoch is greater than or equal to the
 // specified epoch, this does nothing.
-func (s *Server) applyShrinkISR(stream, replica string, partitionID int32, epoch uint64) error {
+func (s *Server) applyShrinkISR(stream, replica string, partitionID int32, epoch uint64, recovered bool) error {
 	if err := s.metadata.RemoveFromISR(stream, replica, partitionID, epoch); err != nil {
 		return errors.Wrap(err, "failed to shrink ISR")
 	}
 
-	s.logger.Warnf("fsm: Removed replica %s from ISR for partition [stream=%s, partition=%d]",
+	s.entryWarnf(recovered, "fsm: Removed replica %s from ISR for partition [stream=%s, partition=%d]",
 		replica, stream, partitionID)
 	return nil
+}
+
+// entryWarnf logs a warning about applying a Raft entry, at debug level if the
+// entry is replayed (it was likely logged when first applied, and replaying
+// the log would print its history as current events).
+func (s *Server) entryWarnf(recovered bool, format string, v ...interface{}) {
+	if recovered {
+		s.logger.Debugf(format, v...)
+		return
+	}
+	s.logger.Warnf(format, v...)
 }
 
 // applyExpandISR adds the given replica to the partition and updates the

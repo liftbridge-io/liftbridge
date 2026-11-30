@@ -117,6 +117,14 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   discarded and rebuilt from the log when it opens. Earlier versions can't
   read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
   each partition directory first. Mixed-version clusters aren't supported.
+- **Warnings and errors are no longer dropped while replaying the Raft log at
+  startup** ([#489](https://github.com/liftbridge-io/liftbridge/issues/489)):
+  unless `logging.recovery` was enabled, all log output was discarded during
+  replay, including warnings from recovering commit logs after an unclean
+  shutdown (a torn tail truncated, an index rebuilt, leader epochs rebuilt).
+  Now only debug and info output is suppressed. Replayed ISR changes and
+  skipped entries are logged at debug level, so a restart doesn't reprint the
+  ISR history as warnings.
 - **Log cleaning no longer loses or resurrects messages when a log is closed
   or truncated meanwhile**
   ([#488](https://github.com/liftbridge-io/liftbridge/issues/488)): compaction

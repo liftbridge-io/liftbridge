@@ -193,6 +193,7 @@ func (l *testLogger) Warn(v ...interface{})                  {}
 func (l *testLogger) Error(v ...interface{})                 {}
 func (l *testLogger) Fatal(v ...interface{})                 {}
 func (l *testLogger) Silent(bool)                            {}
+func (l *testLogger) Quiet(bool)                             {}
 func (l *testLogger) Prefix(string)                          {}
 
 // Ensure mockApplyFuture implements raft.ApplyFuture
