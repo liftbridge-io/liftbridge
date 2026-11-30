@@ -16,7 +16,6 @@
 # Ignore jetbrains goland/idea setting path
 .idea/
 
-# Ignore website node modules and build
 
 dev/data
 
