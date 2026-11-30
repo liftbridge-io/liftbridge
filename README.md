@@ -2,40 +2,69 @@
 ---
 [![Build][Build-Status-Image]][Build-Status-Url] [![License][License-Image]][License-Url] [![ReportCard][ReportCard-Image]][ReportCard-Url] [![Go Version](https://img.shields.io/badge/go-1.25.6-blue)](https://go.dev/)
 
-Liftbridge provides lightweight, fault-tolerant message streams by implementing
-a durable, replicated, and scalable message log. The vision for Liftbridge is
-to deliver a "Kafka-lite" solution designed with the Go community first in
-mind. Unlike Kafka, which is built on the JVM and whose canonical client
-library is Java (or the C-based librdkafka), Liftbridge and its canonical
-client, [go-liftbridge](https://github.com/liftbridge-io/go-liftbridge), are
-implemented in Go. The ultimate goal of Liftbridge is to provide a lightweight
-message-streaming solution with a focus on simplicity and usability. Use it as
-a simpler and lighter alternative to systems like Kafka and Pulsar or to add
-streaming semantics to an existing NATS deployment.
+Liftbridge is a streaming and pipeline engine for [Arc](https://github.com/basekick-labs/arc)
+and the lakehouse. It ingests events into durable, replicated streams and moves
+them to Arc, S3, Iceberg and other destinations through native pipelines and
+open source sinks. It's a single binary written in Go: no JVM, no ZooKeeper,
+nothing else to run.
 
-See the [introduction](https://bravenewgeek.com/introducing-liftbridge-lightweight-fault-tolerant-message-streams/)
-post on Liftbridge and [this post](https://bravenewgeek.com/building-a-distributed-log-from-scratch-part-5-sketching-a-new-system/)
-for more context and some of the inspiration behind it.
+**Status:** the streaming core (partitioned, replicated streams, consumer
+groups, retention and compaction) is what ships today. Native pipelines and
+the first sinks are in development; see [where it's going](#where-its-going).
 
-## Maintainers
+## Why Liftbridge
 
-This project is maintained by [Basekick Labs](https://github.com/basekick-labs), creators of [Arc](https://github.com/basekick-labs/arc).
+- **One binary, from ingest to the lakehouse.** Durable streams, processing
+  and delivery in the same process, instead of a broker plus a connector
+  cluster plus glue.
+- **Durable and replicated.** Kafka-style partitioned commit logs with
+  in-sync replica sets, leader epochs and acknowledgement policies up to "all
+  replicas". Logs are made durable on disk at every segment boundary and
+  flushed periodically, and recover cleanly after crashes and power loss.
+- **Open sinks.** Every sink is open source, and contributions of new ones are
+  welcome.
+- **Simple to operate.** No external coordination service: cluster metadata is
+  replicated with Raft, and messaging runs on an embedded NATS server.
+  Graceful shutdowns hand off partition leadership so clients don't wait for
+  timeouts.
 
-## Requirements
+## What ships today
 
-- Go 1.25.6+
-- NATS Server v2.10.0+
+- Partitioned, replicated streams with configurable replication factor and
+  minimum in-sync replicas
+- Acknowledgement policies (none, leader, all) and optimistic concurrency
+  control
+- [Consumer groups](https://liftbridge.io/docs/consumer-groups.html) with
+  balanced consumption, position tracking and failover
+- Retention by time, size and message count, and log compaction by key
+- mTLS authentication and Casbin-based authorization
+- Encryption at rest (AES-256-GCM)
+- A gRPC API with a [Go client](https://github.com/liftbridge-io/go-liftbridge)
 
-## Documentation
+## Where it's going
 
-- [Official documentation](https://liftbridge.io/docs/overview.html)
-- [Getting started](https://liftbridge.io/docs/quick-start.html)
+- **Native pipelines:** inputs, processors and outputs, defined and run inside
+  Liftbridge.
+- **Sinks:** Arc first, then S3 (Parquet), Iceberg and more, all open source.
+- **NATS as an internal detail:** embedded on every node, with nothing to run
+  or configure separately.
+- **Throughput:** leader-aware routing, batch-first produce and backpressure.
+
+The public [roadmap](https://liftbridge.io/docs/roadmap.html) has more detail.
+
+## Getting started
+
+- [Quick start](https://liftbridge.io/docs/quick-start.html)
+- [Documentation](https://liftbridge.io/docs/overview.html)
+- [Deployment and durability](./documentation/deployment.md)
 - [FAQ](https://liftbridge.io/docs/faq.html)
-- [Website](https://liftbridge.io)
+
+Requires Go 1.25.6+ to build. Run it standalone with an embedded NATS server
+(`--embedded-nats`), or point it at an existing NATS cluster.
 
 ## Performance
 
-Liftbridge delivers high-throughput message ingestion with durable storage. The following benchmarks were run on a single node with replication factor 1:
+Single node, replication factor 1:
 
 | Configuration | Throughput | Latency (P99) |
 |--------------|------------|---------------|
@@ -44,9 +73,7 @@ Liftbridge delivers high-throughput message ingestion with durable storage. The 
 | 4 publishers, pub-batch=100 | ~241K msgs/sec | 2.0ms |
 | 256 publishers, synchronous | ~200K msgs/sec | 1.4ms |
 
-For comparison, NATS JetStream achieves ~220K msgs/sec with similar settings (pubbatch=100, file storage, RF=1).
-
-### Running Benchmarks
+### Running benchmarks
 
 ```bash
 # Producer benchmark with async batching (recommended for high throughput)
@@ -66,10 +93,20 @@ go run ./bench/consumer \
   --expected 100000
 ```
 
+See [bench/README.md](./bench/README.md) for the full benchmark matrix.
+
+## Maintainers
+
+Liftbridge is maintained by [Basekick Labs](https://github.com/basekick-labs),
+creators of [Arc](https://github.com/basekick-labs/arc). It was created by
+Tyler Treat; see the [introduction](https://bravenewgeek.com/introducing-liftbridge-lightweight-fault-tolerant-message-streams/)
+for its origins.
+
 ## Community
 
 - [Discord](https://discord.gg/nxnWfUxsdm)
-
+- [Issues](https://github.com/liftbridge-io/liftbridge/issues): bugs, ideas and
+  sink proposals
 
 [License-Url]: https://www.apache.org/licenses/LICENSE-2.0
 [License-Image]: https://img.shields.io/badge/License-Apache2-blue.svg
