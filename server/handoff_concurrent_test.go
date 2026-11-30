@@ -75,8 +75,8 @@ func TestShutdownHandsOffPartitionsConcurrently(t *testing.T) {
 // to commit).
 func TestShutdownHandoffTimeoutKeepsISRConsistent(t *testing.T) {
 	// Slow handoffs: with a 1.1s timeout (a 0.55s start reserve) only the
-	// first batch starts.
-	handoffHook = func() { time.Sleep(400 * time.Millisecond) }
+	// first batch starts (its slots free up after 1s, past the reserve).
+	handoffHook = func() { time.Sleep(time.Second) }
 	defer func() { handoffHook = nil }()
 	servers, victim, led := startManyPartitionsCluster(t, 1100*time.Millisecond, 3)
 	stopped := victim.config.Clustering.ServerID
