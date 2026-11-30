@@ -110,6 +110,20 @@ To tear down your local environment, run:
 $ make kind-down
 ```
 
+## Durability
+
+Liftbridge, like Kafka, relies on replication for durability: with
+`AckPolicy_ALL`, a message is acknowledged once every in-sync replica has it,
+so it survives the loss of any of them (create streams with a replication
+factor of 3 or more, keep the replicas on separate failure domains, and set
+`clustering.min.insync.replicas` above 1). Each server also makes its logs durable locally: a segment is
+synced to disk before the next one is started, logs are synced when closed,
+and new messages are flushed every `streams.flush.interval` (by default with
+the high watermark checkpoint, every 5 seconds). After a power loss, a server
+may lose the messages written since its last flush; the other replicas still
+have the committed ones, so don't let several replicas of a partition lose
+power at once.
+
 ## Shutdown
 
 Liftbridge shuts down gracefully on `SIGTERM` (what `docker stop`, Kubernetes

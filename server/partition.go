@@ -237,6 +237,7 @@ func (s *Server) newPartition(protoPartition *proto.Partition, recovered bool, c
 			MaxLogMessages:       streamsConfig.RetentionMaxMessages,
 			MaxLogAge:            streamsConfig.RetentionMaxAge,
 			CleanerInterval:      streamsConfig.CleanerInterval,
+			FlushInterval:        s.config.Streams.FlushInterval,
 			Compact:              streamsConfig.Compact,
 			CompactMaxGoroutines: streamsConfig.CompactMaxGoroutines,
 			Logger:               s.logger,

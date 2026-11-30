@@ -290,6 +290,7 @@ func (l *leaderEpochCache) flush() error {
 			return err
 		}
 	}
+	fsOp("checkpoint", l.checkpointFile)
 	return atomic_file.WriteFile(l.checkpointFile, b)
 }
 

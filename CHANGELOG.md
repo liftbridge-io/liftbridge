@@ -50,6 +50,23 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 
 ### Bug Fixes
 
+- **Commit logs survive power loss**
+  ([#482](https://github.com/liftbridge-io/liftbridge/issues/482),
+  [#506](https://github.com/liftbridge-io/liftbridge/issues/506)): nothing
+  fsynced segment data, so after a power loss or OS crash (unlike a process
+  kill) a log could fail to open (a segment other than the last one
+  incomplete, or a cleanly closed index over lost data) or silently lose
+  committed messages (a compacted or truncated segment replaced by an
+  unsynced copy). Now data is made durable before what vouches for it: a
+  segment is synced before the next one is created, a log is synced before
+  its index on close, a compacted or truncated copy is synced before it
+  replaces the original (and the directory after), a truncation is durable
+  before the leader epoch checkpoint records it, and a lowered high
+  watermark checkpoint is synced. New messages are flushed periodically
+  (`streams.flush.interval`, by default every 5s with the high watermark
+  checkpoint, which is now only rewritten when it changed). A failed fsync of
+  a log on a flush, roll, truncation or segment replacement stops the server
+  instead of being retried (the data it was for may be lost).
 - **Stopping a server while it starts no longer panics**
   ([#480](https://github.com/liftbridge-io/liftbridge/issues/480)): a stop
   (e.g. a signal) racing startup could close an internal channel twice, or

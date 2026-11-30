@@ -224,11 +224,14 @@ func (idx *index) sync() error {
 	if idx.closed {
 		return ErrSegmentClosed
 	}
-	if err := idx.file.Sync(); err != nil {
-		return errors.Wrap(err, "file sync failed")
-	}
+	// The mapped pages first, then the file (on darwin the file sync is the
+	// one that flushes the drive's cache).
 	if err := idx.mmap.Sync(gommap.MS_SYNC); err != nil {
 		return errors.Wrap(err, "mmap sync failed")
+	}
+	fsOp("sync", idx.file.Name())
+	if err := idx.file.Sync(); err != nil {
+		return errors.Wrap(err, "file sync failed")
 	}
 	return nil
 }

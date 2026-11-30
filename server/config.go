@@ -100,6 +100,7 @@ const (
 	configStreamsRetentionMaxMessages          = "streams.retention.max.messages"
 	configStreamsRetentionMaxAge               = "streams.retention.max.age"
 	configStreamsCleanerInterval               = "streams.cleaner.interval"
+	configStreamsFlushInterval                 = "streams.flush.interval"
 	configStreamsSegmentMaxBytes               = "streams.segment.max.bytes"
 	configStreamsSegmentMaxAge                 = "streams.segment.max.age"
 	configStreamsCompactEnabled                = "streams.compact.enabled"
@@ -171,6 +172,7 @@ var configKeys = map[string]struct{}{
 	configStreamsRetentionMaxMessages:          {},
 	configStreamsRetentionMaxAge:               {},
 	configStreamsCleanerInterval:               {},
+	configStreamsFlushInterval:                 {},
 	configStreamsSegmentMaxBytes:               {},
 	configStreamsSegmentMaxAge:                 {},
 	configStreamsCompactEnabled:                {},
@@ -212,6 +214,7 @@ type StreamsConfig struct {
 	RetentionMaxMessages          int64
 	RetentionMaxAge               time.Duration
 	CleanerInterval               time.Duration
+	FlushInterval                 time.Duration // Server-level only: how often logs are fsynced (0: with the HW checkpoint, every 5s)
 	SegmentMaxBytes               int64
 	SegmentMaxAge                 time.Duration
 	Compact                       bool
@@ -740,6 +743,10 @@ func parseStreamsConfig(config *Config, v *viper.Viper) error {
 
 	if v.IsSet(configStreamsCleanerInterval) {
 		config.Streams.CleanerInterval = v.GetDuration(configStreamsCleanerInterval)
+	}
+
+	if v.IsSet(configStreamsFlushInterval) {
+		config.Streams.FlushInterval = v.GetDuration(configStreamsFlushInterval)
 	}
 
 	if v.IsSet(configStreamsSegmentMaxBytes) {
