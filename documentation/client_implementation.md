@@ -227,7 +227,7 @@ In the Go client example above, `DeleteStream` takes two arguments:
 func (c *client) PauseStream(ctx context.Context, name string, options ...PauseOption)
 ```
 
-`PauseStream` pauses some or all of a stream's partitions. In effect, thie
+`PauseStream` pauses some or all of a stream's partitions. In effect, this
 means closing NATS subscriptions, stopping replication, closing any associated
 file handles, and generally releasing any resources used in maintaining a
 partition. This can be done selectively on partitions or the entirety of a
@@ -1239,13 +1239,13 @@ message NullableBool {
 
 Note: if `CompactMaxGoroutines` is configured, you have to make sure manually
 that `CompactEnabled` is also set. The reason is that if this is not enabled
-explicitly, the servier will use the default configuration and that may be to
+explicitly, the server will use the default configuration and that may be to
 disable compaction on the service side, which renders `CompactMaxGoroutines` to
 be unused.
 
 Note: if `OptimisticConcurrencyControl` is configured, you should to make sure
 that at least one `AckPolicy` is set. A `PublishRequest` with `AckPolicy` is set to `AckPolicy_NONE`
-will be rejected explicity by the server.
+will be rejected explicitly by the server.
 
 Note: if `Encryption` is configured, you should make sure that an environment variable `LIFTBRIDGE_ENCRYPTION_KEY` is set. This is the master key that will be used to wrap data key. See [Encryption of Data-at-rest](concepts.md#Encryption-of-data-at-rest-on-server-side). The value should be a valid 128-bit or 256-bit AES key.
 

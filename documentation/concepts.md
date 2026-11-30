@@ -418,7 +418,7 @@ and other pieces of metadata.
 ## Concurrency Control
 Streams support control concurrency publishes. This is achieved by sending `ExpectedOffset`
 on every publish request. The server may check and only approve message that has correct
-`ExpectedOffset`. It faciliates the control when multiple clients publish to the same stream.
+`ExpectedOffset`. It facilitates the control when multiple clients publish to the same stream.
 
 This feature enables complex use cases such as:
 
@@ -436,7 +436,7 @@ Streams support the encryption of messages' values on the server side for extra 
 
 This behavior may be enabled by [*configuration*](./configuration.md).
 
-Upon initilization of a partition, a random AES key is generated and the message is encrypted using that key
+Upon initialization of a partition, a random AES key is generated and the message is encrypted using that key
 (called the `Data Key`).
 
 The generated key is then wrapped using advanced key wrapping algorithm proposed in [RFC5649](https://www.rfc-editor.org/rfc/rfc5649.txt).
