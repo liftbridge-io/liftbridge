@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine as build-base
+FROM golang:1.27-alpine as build-base
 WORKDIR /workspace
 
 # Copy the Go Modules manifests

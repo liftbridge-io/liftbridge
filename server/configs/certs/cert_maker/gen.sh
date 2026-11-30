@@ -23,3 +23,9 @@ openssl x509 -req -in client-req.pem -days 3650 -CA ca-cert.pem -CAkey ca-key.pe
 
 echo "Client's signed certificate"
 openssl x509 -in client-cert.pem -noout -text
+
+# 6. A second client (client2) for authorization tests that need two
+# identities. Written to ../client2/ when run from cert_maker after the files
+# above are moved into place.
+openssl req -newkey rsa:4096 -nodes -keyout client2-key.pem -out client2-req.pem -subj "/C=FR/ST=Alsace/L=Strasbourg/O=PC Client/OU=Computer/CN=client2/emailAddress=liftbridge@gmail.com"
+openssl x509 -req -in client2-req.pem -days 3650 -CA ca-cert.pem -CAkey ca-key.pem -CAcreateserial -out client2-cert.pem -extfile client-ext.cnf

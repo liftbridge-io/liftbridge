@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -143,6 +144,10 @@ func (s *Server) Start() (err error) {
 			s.Stop()
 		}
 	}()
+
+	if err := s.config.validateAuthz(); err != nil {
+		return errors.Wrap(err, "invalid authorization configuration")
+	}
 
 	// Create the data directory if it doesn't exist.
 	if err := os.MkdirAll(s.config.DataDir, os.ModePerm); err != nil {
@@ -611,7 +616,19 @@ func (s *Server) createNATSConn(name string) (*nats.Conn, error) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return nil, err
+	return nil, redactNATSConnectError(err)
+}
+
+// redactNATSConnectError keeps credentials out of a connect error: a URL that
+// fails to parse comes back as a *url.Error quoting the raw string.
+func redactNATSConnectError(err error) error {
+	var urlErr *url.Error
+	if stderrors.As(err, &urlErr) {
+		redacted := *urlErr
+		redacted.URL = redactNATSURLs([]string{urlErr.URL})
+		return &redacted
+	}
+	return err
 }
 
 // startRaftLeadershipLoop start a goroutine for automatically responding to
@@ -789,7 +806,7 @@ func (s *Server) natsDisconnectedHandler(nc *nats.Conn) {
 // reconnected.
 func (s *Server) natsReconnectedHandler(nc *nats.Conn) {
 	s.logger.Infof("Connection %q reconnected to NATS at %q",
-		nc.Opts.Name, nc.ConnectedUrl())
+		nc.Opts.Name, redactNATSURL(nc.ConnectedUrl()))
 }
 
 // natsClosedHandler fires when the given NATS connection has been closed, i.e.

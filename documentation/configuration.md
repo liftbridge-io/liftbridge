@@ -132,7 +132,7 @@ the setting in the configuration file and the CLI flag if it exists.
 | tls.cert | tls-cert | The server certificate file. This must be set in combination with `tls.key` to enable TLS. | string | |
 | tls.client.auth.enabled |  | Enforce client-side authentication via certificate. | bool | false |
 | tls.client.auth.ca |  | The CA certificate file to use when authenticating clients. | string | |
-| tls.client.authz.enabled |  | Enable ACL authorization on streams. | bool | false |
+| tls.client.authz.enabled |  | Enable ACL authorization on streams and consumer groups. Requires `tls.key`, `tls.cert`, `tls.client.auth.enabled`, `tls.client.authz.model` and `tls.client.authz.policy`; the server refuses to start without them. See [Authentication and Authorization](./authentication_authorization.md#authorization). | bool | false |
 | tls.client.authz.model | | ACL authorization configuration model. See [Casbin ACL example](https://github.com/casbin/casbin#examples) | string | |
 | tls.client.authz.policy | | ACL authorization policy defenition file. See [Casbin ACL example](https://github.com/casbin/casbin#examples) | string | |
 | logging.level | level, l | The logging level. | string | info | [debug, info, warn, error] |

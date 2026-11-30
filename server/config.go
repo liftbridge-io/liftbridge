@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -453,9 +454,76 @@ func NewDefaultConfig() *Config {
 }
 
 // NATSServersString returns a human-readable string representation of the
-// list of NATS servers.
+// list of NATS servers, with credentials redacted.
 func (c Config) NATSServersString() string {
-	return "[" + strings.Join(c.NATS.Servers, ", ") + "]"
+	return "[" + redactNATSURLs(c.NATS.Servers) + "]"
+}
+
+// redactNATSURLs redacts each NATS server URL and joins them. An entry may
+// itself hold several comma-separated URLs (config files and environment
+// values aren't split), so entries are split first.
+func redactNATSURLs(servers []string) string {
+	redacted := make([]string, 0, len(servers))
+	for _, entry := range servers {
+		for _, u := range strings.Split(entry, ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				redacted = append(redacted, redactNATSURL(u))
+			}
+		}
+	}
+	return strings.Join(redacted, ", ")
+}
+
+// redactNATSURL returns a NATS server URL safe to log: any userinfo
+// (user:password, or a bare token in the user position) becomes "redacted".
+// Like nats.go, a URL without a scheme is read as nats://, otherwise
+// "user:pass@host:4222" would parse with no userinfo. Anything that doesn't
+// parse, or still has an '@' outside the userinfo, is fully redacted.
+func redactNATSURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !strings.Contains(s, "://") {
+		s = "nats://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "<redacted>"
+	}
+	hadUser := u.User != nil
+	if hadUser {
+		u.User = url.User("redacted")
+	}
+	out := u.String()
+	ats := strings.Count(out, "@")
+	if (hadUser && ats != 1) || (!hadUser && ats != 0) {
+		return "<redacted>"
+	}
+	return out
+}
+
+// validateAuthz checks that client authorization has everything it needs:
+// TLS, client certificates (the client identity) and a policy. Without them
+// every call would be denied, or authorization would silently not apply.
+func (c *Config) validateAuthz() error {
+	if !c.TLSClientAuthz {
+		return nil
+	}
+	var missing []string
+	if c.TLSKey == "" || c.TLSCert == "" {
+		missing = append(missing, "tls.key and tls.cert")
+	}
+	if !c.TLSClientAuth {
+		missing = append(missing, "tls.client.auth.enabled")
+	}
+	if c.TLSClientAuthzModel == "" {
+		missing = append(missing, "tls.client.authz.model")
+	}
+	if c.TLSClientAuthzPolicy == "" {
+		missing = append(missing, "tls.client.authz.policy")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("tls.client.authz.enabled requires %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // GetListenAddress returns the address and port to listen to.
@@ -624,7 +692,7 @@ func NewConfig(configFile string) (*Config, error) { // nolint: gocyclo
 	}
 
 	if v.IsSet(configTLSClientAuthzEnabled) {
-		config.TLSClientAuthz = v.GetBool(configTLSClientAuthEnabled)
+		config.TLSClientAuthz = v.GetBool(configTLSClientAuthzEnabled)
 	}
 
 	if v.IsSet(configTLSClientAuthzModel) {
