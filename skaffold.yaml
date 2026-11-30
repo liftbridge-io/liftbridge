@@ -7,10 +7,6 @@ build:
       context: .
       docker:
         dockerfile: k8s/Dockerfile.k8s
-    - image: natsboard
-      context: docker/dev-cluster/
-      docker:
-        dockerfile: Dockerfile.natsboard
   tagPolicy:
     sha256: {}
   local:

@@ -747,8 +747,6 @@ func NewConfig(configFile string) (*Config, error) { // nolint: gocyclo
 	return config, nil
 }
 
-// parseNATSConfig parses the `nats` section of a config file and populates the
-// given nats.Options.
 // removedNATSSettings were removed when NATS became internal: every node runs
 // it embedded and nodes connect through clustering.listen and
 // clustering.seeds. Setting one fails startup rather than being ignored, since
@@ -765,6 +763,8 @@ func errRemovedNATSSetting(setting string) error {
 		setting, configClusteringListen, configClusteringSeeds, configClusteringSecret)
 }
 
+// parseNATSConfig rejects the removed NATS settings and records the deprecated
+// nats.embedded one.
 func parseNATSConfig(config *Config, v *viper.Viper) error {
 	for _, setting := range removedNATSSettings {
 		if v.IsSet(setting) {
@@ -977,22 +977,43 @@ func (c *Config) validateClustering() error {
 		return fmt.Errorf("%s port %d is the client API port", configClusteringListen, cl.Listen.Port)
 	}
 	for _, seed := range cl.Seeds {
-		host, port, err := net.SplitHostPort(seed)
-		if err != nil || host == "" {
-			return fmt.Errorf("invalid %s entry %q: expected host:port", configClusteringSeeds, seed)
-		}
-		if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
-			return fmt.Errorf("invalid %s entry %q: invalid port", configClusteringSeeds, seed)
+		if err := validateRouteAddress(seed); err != nil {
+			return fmt.Errorf("invalid %s entry %q: %v", configClusteringSeeds, seed, err)
 		}
 	}
-	if len(cl.Seeds) == 0 && !cl.RaftBootstrapSeed && len(cl.RaftBootstrapPeers) == 0 {
-		return fmt.Errorf("%s is required unless this node bootstraps the cluster "+
-			"(clustering.raft.bootstrap.seed or clustering.raft.bootstrap.peers)", configClusteringSeeds)
+	if cl.Advertise != "" {
+		if err := validateRouteAddress(cl.Advertise); err != nil {
+			return fmt.Errorf("invalid %s %q: %v", configClusteringAdvertise, cl.Advertise, err)
+		}
 	}
-	if !isLoopbackHost(cl.Listen.Host) && cl.Secret == "" {
+	// A node bootstrapping a cluster on its own needs no seeds; any other node
+	// (including one bootstrapping with other peers) must reach the others.
+	soloBootstrap := cl.RaftBootstrapSeed ||
+		(len(cl.RaftBootstrapPeers) == 1 && cl.RaftBootstrapPeers[0] == cl.ServerID)
+	if len(cl.Seeds) == 0 && !soloBootstrap {
+		return fmt.Errorf("%s is required unless this node bootstraps the cluster alone "+
+			"(clustering.raft.bootstrap.seed)", configClusteringSeeds)
+	}
+	// Without a secret, routes use a random per-process one, so the node
+	// accepts no routes: any node meant to connect to others needs one, even
+	// on loopback (other local processes could otherwise join).
+	if cl.Secret == "" && (len(cl.Seeds) > 0 || (len(cl.RaftBootstrapPeers) > 0 && !soloBootstrap)) {
+		return fmt.Errorf("%s is required for a node that connects to other nodes "+
+			"(%s or clustering.raft.bootstrap.peers set)", configClusteringSecret, configClusteringSeeds)
+	}
+	if cl.Secret == "" && !isLoopbackHost(cl.Listen.Host) {
 		return fmt.Errorf("%s is required when %s isn't on loopback (%q): without it any "+
-			"server that reaches the route port can join the cluster", configClusteringSecret,
+			"server that reaches the route port could join the cluster", configClusteringSecret,
 			configClusteringListen, cl.Listen.Host)
+	}
+	if strings.HasPrefix(cl.Secret, "$2") {
+		// nats-server would treat it as a bcrypt hash and never match it.
+		return fmt.Errorf("%s can't start with \"$2\"", configClusteringSecret)
+	}
+	const maxReplicationBytes = 64*1024*1024 - 64*1024
+	if cl.ReplicationMaxBytes > maxReplicationBytes {
+		return fmt.Errorf("clustering.replication.max.bytes %d is above the maximum, %d",
+			cl.ReplicationMaxBytes, maxReplicationBytes)
 	}
 	tlsSet := 0
 	for _, f := range []string{cl.TLSCert, cl.TLSKey, cl.TLSCA} {
@@ -1003,6 +1024,22 @@ func (c *Config) validateClustering() error {
 	if tlsSet != 0 && tlsSet != 3 {
 		return fmt.Errorf("%s, %s and %s must be set together", configClusteringTLSCert,
 			configClusteringTLSKey, configClusteringTLSCA)
+	}
+	return nil
+}
+
+// validateRouteAddress checks a route address is host:port, without user
+// info or a path (it's used in a route URL).
+func validateRouteAddress(addr string) error {
+	if strings.ContainsAny(addr, "@/") {
+		return errors.New("expected host:port")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return errors.New("expected host:port")
+	}
+	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+		return errors.New("invalid port")
 	}
 	return nil
 }

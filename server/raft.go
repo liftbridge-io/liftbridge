@@ -338,7 +338,13 @@ func (s *Server) setupMetadataRaft() (*raftNode, error) {
 			s.logger.Debug("Successfully joined metadata Raft group")
 		} else {
 			node.shutdown()
-			return nil, errors.New("failed to join metadata Raft group")
+			routes := 0
+			if s.embeddedNATS != nil {
+				routes = s.embeddedNATS.NumRoutes()
+			}
+			return nil, fmt.Errorf("failed to join metadata Raft group (routes to other nodes: %d): "+
+				"check that clustering.seeds lists reachable nodes and that clustering.secret "+
+				"and clustering.tls match theirs", routes)
 		}
 	}
 	if s.config.Clustering.RaftBootstrapSeed {

@@ -60,9 +60,9 @@ mkdir -p "$OUT"
 (cd "$ROOT" && go build -o "$WORK/producer" ./bench/producer && go build -o "$WORK/consumer" ./bench/consumer) || exit 1
 PRODUCER=$WORK/producer CONSUMER=$WORK/consumer
 
-for port in 4222 9292 9293 9294; do
+for port in 9292 9293 9294 9393 9394 9395; do
   if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "port $port is in use (a stray NATS or Liftbridge would capture the nodes)" >&2; exit 1
+    echo "port $port is in use (a stray Liftbridge would capture the nodes)" >&2; exit 1
   fi
 done
 
@@ -116,12 +116,12 @@ wait_ready() { # wait_ready RF BROKERS
 start_topology() { # single | cluster3
   TOPOLOGY=$1 SESSION=$1-r$REP PIDS=""
   # Every node runs NATS internally and meshes over loopback routes.
-  local seeds="127.0.0.1:9393,127.0.0.1:9394,127.0.0.1:9395"
-  start_node n1 9292 --raft-bootstrap-seed --clustering-listen 127.0.0.1:9393 --clustering-seeds "$seeds"
+  local seeds="127.0.0.1:9393,127.0.0.1:9394,127.0.0.1:9395" secret="bench-$$"
+  start_node n1 9292 --raft-bootstrap-seed --clustering-listen 127.0.0.1:9393 --clustering-seeds "$seeds" --clustering-secret "$secret"
   if [ "$1" = cluster3 ]; then
     sleep 2
-    start_node n2 9293 --clustering-listen 127.0.0.1:9394 --clustering-seeds "$seeds"
-    start_node n3 9294 --clustering-listen 127.0.0.1:9395 --clustering-seeds "$seeds"
+    start_node n2 9293 --clustering-listen 127.0.0.1:9394 --clustering-seeds "$seeds" --clustering-secret "$secret"
+    start_node n3 9294 --clustering-listen 127.0.0.1:9395 --clustering-seeds "$seeds" --clustering-secret "$secret"
     wait_ready 3 3
   else
     wait_ready 1 1

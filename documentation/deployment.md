@@ -76,8 +76,7 @@ To provision a local Kind cluster, run:
 $ make kind-up
 ```
 
-Then deploy the manifests including the NATS operator and the Liftbridge
-cluster with:
+Then deploy the Liftbridge cluster with:
 
 ```shell
 $ make kind-apply

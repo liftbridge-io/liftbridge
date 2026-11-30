@@ -52,19 +52,26 @@ INFO[2026-11-30 15:18:52] Starting Liftbridge server on 0.0.0.0:9292...
 INFO[2026-11-30 15:18:53] Server became metadata leader, performing leader promotion actions
 ```
 
-Other servers join by connecting to it. On the same machine, give the second
-server its own data directory, client port and route port, and point it at the
-first server's route address (`127.0.0.1:9393` by default):
+Servers that form a cluster share a secret and list each other as seeds. On
+the same machine, give each its own data directory, client port and route
+port. Start the first one with the seeds and secret too:
 
 ```shell
-$ liftbridge --data-dir /tmp/liftbridge/server-2 --port 9293 \
-    --clustering-listen 127.0.0.1:9394 --clustering-seeds 127.0.0.1:9393
+$ liftbridge --raft-bootstrap-seed --clustering-secret dev-secret \
+    --clustering-seeds 127.0.0.1:9393,127.0.0.1:9394
+```
+
+Then the second:
+
+```shell
+$ liftbridge --data-dir /tmp/liftbridge/server-2 --port 9293 --clustering-secret dev-secret \
+    --clustering-listen 127.0.0.1:9394 --clustering-seeds 127.0.0.1:9393,127.0.0.1:9394
 INFO[2026-11-30 15:18:55] Liftbridge Version:        dev
 INFO[2026-11-30 15:18:55] Server ID:                 dyF7mU1NjVqFuV2DfR3ZTm
 INFO[2026-11-30 15:18:55] Namespace:                 liftbridge-default
 INFO[2026-11-30 15:18:55] Default Retention Policy:  [Age: 1 week, Compact: false]
 INFO[2026-11-30 15:18:55] Default Partition Pausing: disabled
-INFO[2026-11-30 15:18:55] Cluster routes:            listening on 127.0.0.1:9394, seeds [127.0.0.1:9393], tls false
+INFO[2026-11-30 15:18:55] Cluster routes:            listening on 127.0.0.1:9394, seeds [127.0.0.1:9393 127.0.0.1:9394], tls false
 INFO[2026-11-30 15:18:55] Starting Liftbridge server on 0.0.0.0:9293...
 ```
 
@@ -76,7 +83,8 @@ To do this, we provide the IDs of the participating peers in the cluster using t
 `--raft-bootstrap-peers` flag. Raft will then handle electing a leader.
 
 ```shell
-$ liftbridge --raft-bootstrap-peers server-2,server-3
+$ liftbridge --id server-2 --raft-bootstrap-peers server-2,server-3 --clustering-secret dev-secret \
+    --clustering-seeds 127.0.0.1:9393,127.0.0.1:9394
 ```
 
 ## Docker Container

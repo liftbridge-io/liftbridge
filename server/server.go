@@ -1,16 +1,18 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	stderrors "errors"
 	"fmt"
-	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,7 +77,8 @@ type Server struct {
 	listener           net.Listener
 	port               int
 	embeddedNATS       *gnatsd.Server
-	natsToken          string // Authenticates this process's connections to embeddedNATS.
+	natsToken          string          // Authenticates this process's connections to embeddedNATS.
+	natsAccount        *gnatsd.Account // embeddedNATS's global account, for interest lookups.
 	nc                 *nats.Conn
 	ncRaft             *nats.Conn
 	ncRepl             *nats.Conn
@@ -435,7 +438,18 @@ func (s *Server) startEmbeddedNATS() error {
 		l.Close()
 	}
 
-	s.natsToken = nuid.Next() + nuid.Next()
+	if s.natsToken, err = randomSecret(); err != nil {
+		return err
+	}
+	// Without a configured secret, routes require a random per-process one:
+	// a node that isn't configured to join others accepts no routes, so no
+	// local process can join it through the loopback route port.
+	routeSecret := cl.Secret
+	if routeSecret == "" {
+		if routeSecret, err = randomSecret(); err != nil {
+			return err
+		}
+	}
 	opts := &gnatsd.Options{
 		ServerName: cl.ServerID,
 		// Client listener: loopback, random port, token. Needed because
@@ -445,6 +459,14 @@ func (s *Server) startEmbeddedNATS() error {
 		Authorization: s.natsToken,
 		// Liftbridge handles signals (see issue #373).
 		NoSigs: true,
+		// Replication responses carry up to replication.max.bytes of
+		// messages, and publishes carry whole messages; leave room for the
+		// envelope.
+		MaxPayload: natsMaxPayload(s.config.Clustering.ReplicationMaxBytes),
+		// Report repeated route connection failures (a peer that's down)
+		// once a minute or so rather than on every attempt.
+		ConnectErrorReports:   30,
+		ReconnectErrorReports: 30,
 		// The system account would expose server requests (connection lists,
 		// KICK, reload) across routes.
 		NoSystemAccount: true,
@@ -456,8 +478,10 @@ func (s *Server) startEmbeddedNATS() error {
 			// Never gossip the loopback client URL.
 			NoAdvertise: true,
 			// Re-dial routes learned through the mesh after they break,
-			// backing off; routes to seeds are retried forever.
-			ConnectRetries: math.MaxInt32,
+			// backing off (up to 30s between attempts) for about half an
+			// hour; routes to seeds are retried forever. A peer that comes
+			// back is learned again through the mesh.
+			ConnectRetries: 60,
 			ConnectBackoff: true,
 			PingInterval:   2 * time.Second,
 			TLSConfig:      routeTLS,
@@ -466,34 +490,74 @@ func (s *Server) startEmbeddedNATS() error {
 	if routeTLS != nil {
 		opts.Cluster.TLSTimeout = 5
 	}
-	if cl.Secret != "" {
-		opts.Cluster.Username = routeUser
-		opts.Cluster.Password = cl.Secret
-	}
+	opts.Cluster.Username = routeUser
+	opts.Cluster.Password = routeSecret
 	for _, seed := range cl.Seeds {
-		u := &url.URL{Scheme: "nats-route", Host: seed}
-		if cl.Secret != "" {
-			u.User = url.UserPassword(routeUser, cl.Secret)
-		}
-		opts.Routes = append(opts.Routes, u)
+		opts.Routes = append(opts.Routes, &url.URL{
+			Scheme: "nats-route",
+			Host:   seed,
+			User:   url.UserPassword(routeUser, routeSecret),
+		})
 	}
 
 	s.embeddedNATS, err = gnatsd.NewServer(opts)
 	if err != nil {
 		return err
 	}
-	s.embeddedNATS.SetLogger(logger.NewNATSLogger(s.logger, s.config.LogNATS), false, false)
+	s.embeddedNATS.SetLogger(routeTLSLogger{logger.NewNATSLogger(s.logger, s.config.LogNATS)}, false, false)
 	s.startGoroutine(s.embeddedNATS.Start)
 	if !s.embeddedNATS.ReadyForConnections(10 * time.Second) {
-		return errors.New("unable to start embedded NATS server")
+		return errors.New("unable to start embedded NATS server (see the nats: errors above)")
 	}
+	s.natsAccount = s.embeddedNATS.GlobalAccount()
 	routeAddr := "none"
 	if addr := s.embeddedNATS.ClusterAddr(); addr != nil {
 		routeAddr = addr.String()
 	}
 	s.logger.Infof("Cluster routes:            listening on %s, seeds %v, tls %v",
 		routeAddr, cl.Seeds, routeTLS != nil)
+	if cl.Secret != "" && routeTLS == nil && !isLoopbackHost(cl.Listen.Host) {
+		s.logger.Warnf("Cluster routes use clustering.secret without clustering.tls: route " +
+			"traffic, including the secret, is unencrypted, and a node sends the secret to " +
+			"whatever answers at a seed address. Use route TLS on networks you don't control.")
+	}
 	return nil
+}
+
+// natsMaxPayload returns the NATS maximum payload for the given
+// replication.max.bytes: at least NATS's 1MB default, plus room for the
+// replication or publish envelope.
+func natsMaxPayload(replicationMaxBytes int64) int32 {
+	const envelope = 64 * 1024
+	maxPayload := int64(gnatsd.MAX_PAYLOAD_SIZE)
+	if replicationMaxBytes+envelope > maxPayload {
+		maxPayload = replicationMaxBytes + envelope
+	}
+	return int32(maxPayload)
+}
+
+// randomSecret returns 32 random bytes from crypto/rand, hex-encoded.
+func randomSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", errors.Wrap(err, "failed to generate a random secret")
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// routeTLSLogger drops nats-server's warning that route TLS isn't verified:
+// Liftbridge sets InsecureSkipVerify only to skip the hostname check and
+// verifies the peer's certificate chain itself (see Config.routeTLSConfig).
+type routeTLSLogger struct {
+	gnatsd.Logger
+}
+
+func (l routeTLSLogger) Warnf(format string, v ...interface{}) {
+	if strings.Contains(format, "will not be verified") {
+		l.Logger.Debugf(format, v...)
+		return
+	}
+	l.Logger.Warnf(format, v...)
 }
 
 // routeUser is the user name routes authenticate with; the password is

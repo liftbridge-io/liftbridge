@@ -100,20 +100,17 @@ func (s *Server) meshState() (members, routed map[string]bool, ok bool) {
 	return members, routed, true
 }
 
-// reachesMetadataLeader reports whether this server can exchange messages with
-// the metadata leader: it is the leader, or it has a NATS route to it. (The
-// in-process NATS connection itself is always up while the server runs.)
-func (s *Server) reachesMetadataLeader() bool {
+// metadataLeaderUnreachable reports whether the metadata leader is known but
+// this server has no route to it, so nothing sent to it can arrive. An unknown
+// leader (an election in progress) isn't unreachable: callers keep trying.
+func (s *Server) metadataLeaderUnreachable() bool {
 	node := s.getRaft()
 	if node == nil || s.embeddedNATS == nil {
 		return false
 	}
 	leader := string(node.Leader())
-	if leader == "" {
+	if leader == "" || leader == s.config.Clustering.ServerID {
 		return false
-	}
-	if leader == s.config.Clustering.ServerID {
-		return true
 	}
 	routez, err := s.embeddedNATS.Routez(&gnatsd.RoutezOptions{})
 	if err != nil {
@@ -121,8 +118,8 @@ func (s *Server) reachesMetadataLeader() bool {
 	}
 	for _, route := range routez.Routes {
 		if route.RemoteName == leader {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }

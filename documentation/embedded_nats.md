@@ -18,8 +18,9 @@ ends up with a direct route.
 
 ## A single node
 
-Nothing to configure. The route listener defaults to `127.0.0.1:9393`, so a
-single node exposes nothing beyond its client port:
+Nothing to configure. The route listener defaults to `127.0.0.1:9393`, and
+without `clustering.secret` it requires a random secret generated at startup,
+so a node on its own accepts no routes, not even from other local processes:
 
 ```shell
 $ liftbridge --raft-bootstrap-seed
@@ -34,10 +35,9 @@ Every node needs:
   the same full list; a node's own address is ignored (it may log one route
   error at startup when it dials itself). A node that isn't bootstrapping the
   cluster won't start without seeds.
-- `clustering.secret`: a shared secret. It's required whenever
-  `clustering.listen` isn't loopback, because anything that reaches the route
-  port could otherwise join the cluster, read its traffic and take part in
-  its Raft group.
+- `clustering.secret`: a shared secret, required for any node that connects to
+  others (even on loopback): anything that could route in without it could
+  join the cluster, read its traffic and take part in its Raft group.
 - A unique `clustering.server.id`, and `clustering.raft.bootstrap.seed` on one
   node only (or `clustering.raft.bootstrap.peers` on all of them).
 
@@ -61,12 +61,19 @@ repository.
 
 ## Securing routes
 
-The secret authenticates nodes. To also encrypt route traffic, set
-`clustering.tls.cert`, `clustering.tls.key` and `clustering.tls.ca` on every
-node: both ends of a route present their certificate and check the other's
-against the CA. Hostnames aren't checked, since nodes learned through other
-nodes are dialed by IP, so use a CA dedicated to the cluster's nodes rather
-than one that also issues client certificates.
+The secret is checked by the node accepting a route. Without TLS it travels
+in clear, and a node sends it to whatever answers at a seed or peer address,
+so on its own it protects a cluster only on a network where nobody else can
+answer at those addresses or read the traffic. A node logs a warning when its
+routes leave loopback without TLS.
+
+On any other network, also set `clustering.tls.cert`, `clustering.tls.key`
+and `clustering.tls.ca` on every node: both ends of a route present their
+certificate and check the other's chain against the CA before anything else
+is sent, and the traffic is encrypted. Hostnames aren't checked, since nodes
+learned through other nodes are dialed by IP, and any key usage is accepted,
+so use a CA dedicated to the cluster's nodes rather than one that also issues
+client certificates.
 
 Keep the route port on a network only the cluster's nodes can reach.
 
@@ -75,9 +82,16 @@ Keep the route port on a network only the cluster's nodes can reach.
 - **Every pair of nodes needs a route.** Messages travel one hop: two nodes
   without a direct route can't exchange messages even if both reach a third.
   Nodes keep re-dialing broken routes, and a node logs a warning when a member
-  of the cluster has had no route to it for a while.
+  of the cluster has had no route to it for a while. Until it's back, the two
+  nodes may report each other as failed partition leaders; fix the route
+  rather than letting it run that way.
 - **Two clusters, one network.** Nodes only join a cluster with the same
-  `clustering.namespace` and the same secret.
+  `clustering.namespace` and the same secret. Give separate clusters
+  different secrets (or namespaces), and don't copy one cluster's seeds into
+  another's configuration.
+- **Message size.** NATS's maximum payload follows
+  `clustering.replication.max.bytes` (at least 1MB), so raising that setting
+  raises both; it must be the same on every node.
 - **Publishing right after a leader change.** A new partition leader's
   subscription reaches the other nodes a moment after it subscribes. A node
   receiving a publish in that window waits briefly for it; if there is no

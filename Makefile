@@ -23,7 +23,6 @@ kind-down:
 
 .PHONY: kind-apply
 kind-apply:
-	KUBECONFIG=$(KIND_KUBECONFIG) kubectl apply -R -f k8s/dev/nats-operator.yaml
 	KUBECONFIG=$(KIND_KUBECONFIG) skaffold dev -p dev
 
 .PHONY: kind-export

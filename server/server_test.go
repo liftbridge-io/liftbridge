@@ -55,6 +55,7 @@ func getTestConfig(id string, bootstrap bool, port int) *Config {
 	// on a port derived from their ID and seed the standard test nodes.
 	config.Clustering.Listen = HostPort{Host: "127.0.0.1", Port: testRoutePort(id)}
 	config.Clustering.Seeds = testRouteSeeds()
+	config.Clustering.Secret = "test-route-secret"
 	config.LogSilent = true
 	config.Port = port
 	config.Telemetry.Enabled = false
@@ -494,8 +495,6 @@ func TestBootstrapManualConfigMaxQuorum(t *testing.T) {
 
 	for i, id := range serverIDs {
 		config := getTestConfig(id, false, 0)
-		if id == "a" {
-		}
 		config.Clustering.RaftBootstrapPeers = []string{"a", "b", "c"}
 		config.Clustering.RaftMaxQuorumSize = 2
 		server := runServerWithConfig(t, config)
@@ -615,8 +614,6 @@ func TestBootstrapConcurrentWithActivityStream(t *testing.T) {
 	for _, id := range ids {
 		go func(id string) {
 			config := getTestConfig(id, false, 0)
-			if id == "s1" {
-			}
 			config.Clustering.ServerID = id
 			config.Clustering.RaftBootstrapPeers = ids
 			config.ActivityStream.Enabled = true

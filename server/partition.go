@@ -196,6 +196,12 @@ type partition struct {
 	encryptionHandler             encryption.Codec
 	consumersMu                   sync.Mutex
 	consumers                     map[string]*groupMember // Maps consumer groups to consumers
+	// leaderChangedAt (unix nanos) is when this server last learned of a new
+	// leader for the partition; interestWaitFailed is 1+ the leader epoch in
+	// which a publish waited for the leader's subscription in vain (see
+	// apiServer.waitForLeaderInterest).
+	leaderChangedAt    atomic.Int64
+	interestWaitFailed atomic.Uint64
 	*proto.Partition
 }
 
@@ -277,6 +283,7 @@ func (s *Server) newPartition(protoPartition *proto.Partition, recovered bool, c
 		autoPauseDisableIfSubscribers: streamsConfig.AutoPauseDisableIfSubscribers,
 		consumers:                     make(map[string]*groupMember),
 	}
+	st.leaderChangedAt.Store(time.Now().UnixNano())
 
 	if streamsConfig.Encryption {
 		// Init handler for Encryption-at-Rest
@@ -809,6 +816,7 @@ func (p *partition) SetLeader(leader string, epoch uint64) error {
 	}
 	p.Leader = leader
 	p.LeaderEpoch = epoch
+	p.leaderChangedAt.Store(time.Now().UnixNano())
 
 	if p.recovered || p.paused {
 		// If this partition is being recovered, we will start the

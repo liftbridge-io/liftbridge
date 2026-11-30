@@ -305,6 +305,15 @@ func TestValidateClustering(t *testing.T) {
 		"same port as api":           {func(c *Config) { c.Clustering.Listen.Port = c.Port }, "client API port"},
 		"bad seed":                   {func(c *Config) { c.Clustering.Seeds = []string{"nohost"} }, "expected host:port"},
 		"bad seed port":              {func(c *Config) { c.Clustering.Seeds = []string{"a:0"} }, "invalid port"},
+		"seed with userinfo":         {func(c *Config) { c.Clustering.Seeds = []string{"u@a:9393"}; c.Clustering.Secret = "s" }, "expected host:port"},
+		"seeds need a secret":        {func(c *Config) { c.Clustering.Seeds = []string{"127.0.0.1:9394"} }, "clustering.secret is required"},
+		"peers need seeds": {func(c *Config) {
+			c.Clustering.RaftBootstrapSeed = false
+			c.Clustering.RaftBootstrapPeers = []string{"a", "b"}
+		}, "clustering.seeds is required"},
+		"bad advertise":       {func(c *Config) { c.Clustering.Advertise = "host:abc" }, "invalid clustering.advertise"},
+		"bcrypt-like secret":  {func(c *Config) { c.Clustering.Secret = "$2a$10$abc" }, "can't start with"},
+		"replication too big": {func(c *Config) { c.Clustering.ReplicationMaxBytes = 128 * 1024 * 1024 }, "above the maximum"},
 	} {
 		c := valid()
 		tc.mutate(c)
@@ -313,10 +322,91 @@ func TestValidateClustering(t *testing.T) {
 		require.Contains(t, err.Error(), tc.want, name)
 	}
 
+	// Bootstrapping alone through bootstrap.peers needs no seeds.
 	c := valid()
+	c.Clustering.RaftBootstrapSeed = false
+	c.Clustering.ServerID = "a"
+	c.Clustering.RaftBootstrapPeers = []string{"a"}
+	require.NoError(t, c.validateClustering())
+
+	c = valid()
 	c.Clustering.RaftBootstrapSeed = false
 	c.Clustering.Seeds = []string{"10.0.0.2:9393", "node-c:9393"}
 	c.Clustering.Listen.Host = "0.0.0.0"
 	c.Clustering.Secret = "s"
 	require.NoError(t, c.validateClustering())
+}
+
+// Without a configured secret, a node's routes require a random per-process
+// secret: nothing (no local process either) can route into it.
+func TestDefaultRoutePortAcceptsNoRoutes(t *testing.T) {
+	defer cleanupStorage(t)
+	config := getTestConfig("a", true, 0)
+	config.Clustering.Seeds = nil
+	config.Clustering.Secret = ""
+	s := runServerWithConfig(t, config)
+	defer s.Stop()
+
+	for _, user := range []*url.Userinfo{nil, url.User(routeUser), url.UserPassword(routeUser, "")} {
+		rogue := rogueRouteServer(t, s.embeddedNATS.ClusterAddr().String(), user, nil)
+		time.Sleep(time.Second)
+		require.Equal(t, 0, rogue.NumRoutes())
+		require.Equal(t, 0, s.embeddedNATS.NumRoutes())
+		rogue.Shutdown()
+	}
+}
+
+// A publish waits for a partition leader's subscription only right after a
+// leader change, at most once per leader epoch, and within its deadline.
+func TestWaitForLeaderInterest(t *testing.T) {
+	defer cleanupStorage(t)
+	s := runServerWithConfig(t, getTestConfig("a", true, 5050))
+	defer s.Stop()
+	getMetadataLeader(t, 10*time.Second, s)
+	c, err := lift.Connect([]string{"localhost:5050"})
+	require.NoError(t, err)
+	require.NoError(t, c.CreateStream(context.Background(), "foo", "foo"))
+	c.Close()
+	waitForPartition(t, 10*time.Second, "foo", 0, s)
+	p := s.metadata.GetPartition("foo", 0)
+	require.NotNil(t, p)
+
+	timed := func(ctx context.Context, subject string) time.Duration {
+		start := time.Now()
+		s.api.waitForLeaderInterest(ctx, "foo", 0, subject)
+		return time.Since(start)
+	}
+	ctx := context.Background()
+
+	// The leader's own subscription is local: no wait.
+	require.Less(t, timed(ctx, "foo"), 20*time.Millisecond)
+
+	// A subject nobody subscribes to stands in for a leader whose
+	// subscription hasn't arrived. Right after a leader change: wait, once.
+	p.leaderChangedAt.Store(time.Now().UnixNano())
+	p.interestWaitFailed.Store(0)
+	require.GreaterOrEqual(t, timed(ctx, "foo.none"), 200*time.Millisecond)
+	require.Less(t, timed(ctx, "foo.none"), 20*time.Millisecond)
+
+	// Bounded by the context's deadline.
+	p.interestWaitFailed.Store(0)
+	dctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	require.Less(t, timed(dctx, "foo.none"), 150*time.Millisecond)
+
+	// Long after the leader change: no wait.
+	p.leaderChangedAt.Store(time.Now().Add(-time.Minute).UnixNano())
+	p.interestWaitFailed.Store(0)
+	require.Less(t, timed(ctx, "foo.none"), 20*time.Millisecond)
+
+	// Publishes outside any stream (PublishToSubject) never wait.
+	start := time.Now()
+	s.api.waitForLeaderInterest(ctx, "", 0, "nothing")
+	require.Less(t, time.Since(start), 20*time.Millisecond)
+}
+
+func TestNATSMaxPayload(t *testing.T) {
+	require.Equal(t, int32(gnatsd.MAX_PAYLOAD_SIZE), natsMaxPayload(1024*1024-64*1024))
+	require.Equal(t, int32(gnatsd.MAX_PAYLOAD_SIZE), natsMaxPayload(0))
+	require.Equal(t, int32(8*1024*1024+64*1024), natsMaxPayload(8*1024*1024))
 }

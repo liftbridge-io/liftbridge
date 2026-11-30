@@ -24,6 +24,12 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   loopback); `clustering.advertise` and `clustering.tls.*` are optional, with
   matching `--clustering-*` flags. See
   [Clustering](./documentation/embedded_nats.md).
+  - `clustering.secret` is required for any node that connects to others
+    (seeds or other bootstrap peers), even on loopback; without one, a node
+    accepts no routes. Without route TLS the secret travels in clear: use
+    `clustering.tls.*` on networks you don't control.
+  - NATS's maximum payload follows `clustering.replication.max.bytes` (at
+    least 1MB, up to 64MB), replacing the NATS server's own setting.
   - Removed: `nats.servers`, `nats.user`, `nats.password`, `nats.tls.*`,
     `nats.embedded.config`, `--nats-servers` and `--embedded-nats-config`;
     setting one fails startup. `nats.embedded` and `--embedded-nats` are

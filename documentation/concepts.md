@@ -37,8 +37,8 @@ Liftbridge also uses memory mapping for message indexing to allow for efficient
 lookups.
 
 By default, partition data is stored in the `/tmp/liftbridge/<namespace>`
-directory where `namespace` is the cluster namespace used to implement
-multi-tenancy for Liftbridge clusters sharing the same NATS cluster. The
+directory where `namespace` is the cluster namespace, which also names the
+cluster: nodes only connect to nodes with the same namespace. The
 default namespace is `liftbridge-default`. It can be changed with the
 [`clustering.namespace`](./configuration.md#clustering-configuration-settings)
 configuration. Additionally, the full data directory can be overridden with the
