@@ -176,6 +176,7 @@ type partition struct {
 	replicators                   map[string]*replicator
 	recvChan                      chan *nats.Msg            // Publishes received in the current leader term, waiting to be appended
 	pendingISR                    map[string]*pendingExpand // Replicas this leader asked to add to the ISR, not yet added here
+	fencingEpoch                  uint64                    // Leader epoch being fenced before this server leads (see mustFence)
 	commitQueue                   *queue.Queue
 	commitCheck                   chan struct{}
 	recovered                     bool
@@ -840,6 +841,18 @@ func (p *partition) StartRecovered() (bool, error) {
 // startLeadingOrFollowing starts the partition as a leader or follower, if
 // applicable.
 func (p *partition) startLeadingOrFollowing() error {
+	if p.Leader == p.srv.config.Clustering.ServerID && p.mustFence(p.LeaderEpoch) {
+		// This server may have led this epoch before it restarted, with state
+		// it no longer has (a log tail lost to the crash, ISR additions in
+		// flight). Don't lead it: hand it off to a longer log or move to a
+		// new epoch first (see fenceRestartedLeader).
+		if err := p.stopLeadingOrFollowing(); err != nil {
+			return err
+		}
+		p.fencingEpoch = p.LeaderEpoch
+		p.srv.startFence(fenceKey{stream: p.Stream, partition: p.Id, epoch: p.LeaderEpoch})
+		return nil
+	}
 	if p.Leader == p.srv.config.Clustering.ServerID {
 		p.srv.logger.Debugf("Server becoming leader for partition %s, epoch: %d", p, p.LeaderEpoch)
 		if err := p.becomeLeader(p.LeaderEpoch); err != nil {
@@ -905,10 +918,22 @@ func (p *partition) becomeLeader(epoch uint64) error {
 	// epoch offset request (the handler checks isLeading under the same lock).
 	// Otherwise an answer about an earlier epoch read while the first message
 	// of this epoch is being written could include that message, and a
-	// follower would keep its own entry at that offset. A recovered partition
-	// continuing its epoch already has it (unless it had no messages yet).
+	// follower would keep its own entry at that offset. (A server never
+	// continues an epoch it led before restarting: see mustFence.)
 	if err := p.log.NewLeaderEpoch(epoch); err != nil {
 		return errors.Wrap(err, "failed to update leader epoch on log")
+	}
+
+	// A HW past the log end (taken from the previous leader before fetching
+	// the messages, or kept across a crash that lost them) would make new
+	// messages at those offsets look committed before they are.
+	if newest := p.log.NewestOffset(); p.log.HighWatermark() > newest {
+		p.srv.logger.Warnf("Lowering HW of partition %s from %d to its log end %d on becoming leader",
+			p, p.log.HighWatermark(), newest)
+		p.log.OverrideHighWatermark(newest)
+		if err := p.log.CheckpointHW(); err != nil {
+			return errors.Wrap(err, "failed to checkpoint HW")
+		}
 	}
 
 	// Start the term with this replica's offset at its log end and every
@@ -2490,8 +2515,8 @@ type pendingExpand struct {
 // propose again) and isNew false. It returns ok false if the replica can't be
 // proposed.
 //
-// Residual: a leader restarted in the same leader epoch starts with nothing
-// pending while an addition it proposed before may still apply (#487).
+// A restarted leader never continues its epoch (see mustFence), so an
+// addition it proposed before restarting can't apply while it leads.
 func (p *partition) markPendingExpand(r *replicator, inSync bool) (epoch uint64, isNew, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2510,4 +2535,39 @@ func (p *partition) markPendingExpand(r *replicator, inSync bool) (epoch uint64,
 	}
 	p.pendingISR[r.replica] = &pendingExpand{expectedEpoch: p.Epoch, replicator: r}
 	return p.Epoch, true, true
+}
+
+// mustFence reports whether this server may have led the partition in the
+// given leader epoch before it started: leader epochs are the Raft indices of
+// the entries that assigned them, so any epoch up to the local Raft log's last
+// index at startup may have been. Leading it again would continue a term whose
+// state (the log tail, pending ISR additions) may be gone.
+//
+// A partition with no other replica has nobody to diverge from and an ISR that
+// can't grow: it isn't fenced (becoming leader lowers its HW to its log end).
+func (p *partition) mustFence(epoch uint64) bool {
+	if len(p.replicas) <= 1 {
+		return false
+	}
+	return epoch <= atomic.LoadUint64(&p.srv.startupRaftIndex)
+}
+
+// isFencing reports whether this server is fencing the epoch it leads the
+// partition in (see mustFence).
+func (p *partition) isFencing() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.Leader == p.srv.config.Clustering.ServerID && p.fencingEpoch == p.LeaderEpoch && !p.isLeading
+}
+
+// epochEnd returns the largest leader epoch in the partition's log at most the
+// given one and its last offset, or false if the partition has no log here.
+func (p *partition) epochEnd(epoch uint64) (uint64, int64, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.log == nil {
+		return 0, 0, false
+	}
+	e, end := p.log.LastOffsetForLeaderEpoch(epoch)
+	return e, end, true
 }

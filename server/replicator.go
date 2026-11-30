@@ -93,6 +93,12 @@ func (r *replicator) start(stop <-chan struct{}) {
 		case req = <-r.requests:
 		}
 
+		// A follower can't have more than this leader's log: an offset past
+		// its end means the follower hasn't reconciled with this leader (its
+		// log diverges). Don't count it.
+		if req.Offset > r.partition.log.NewestOffset() {
+			req.Offset = -1
+		}
 		r.mu.Lock()
 		r.lastSeen = req.received
 		r.fetched = true

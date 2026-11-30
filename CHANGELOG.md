@@ -117,6 +117,26 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   discarded and rebuilt from the log when it opens. Earlier versions can't
   read version 1 files: to roll back, delete `leader-epoch-checkpoint` from
   each partition directory first. Mixed-version clusters aren't supported.
+- **A restarted partition leader no longer continues its leader epoch**
+  ([#487](https://github.com/liftbridge-io/liftbridge/issues/487)): a server
+  that led a partition and restarted (a crash or power loss, or a stop whose
+  leadership handoff was disabled or failed) led it again in the same epoch,
+  with state it no longer had. Writes aren't fsynced, so its log may have lost
+  a tail its followers still held; followers didn't reconcile (same epoch),
+  kept their old messages and diverged while the leader wrote different ones
+  at the same offsets, and ISR additions it requested before restarting could
+  still apply. Now a server never leads an epoch it may have led before it
+  started: it asks the other ISR members how far their logs go and hands the
+  partition off to the one with the longest log (then leaves the ISR until it
+  has caught up), or, if its own log is the longest, leads in a new epoch,
+  which its followers reconcile with. It waits for every ISR member to answer,
+  for at most `replica.max.lag.time`, before deciding (a member silent longer
+  would have been dropped from the ISR by a leader anyway); partitions without
+  other replicas aren't affected. A server becoming leader also lowers a high
+  watermark past its log end to the log end, and a leader no longer counts an
+  offset a follower reports past its own log end. Upgrading: stop every
+  server first (a leader change to the same leader is now allowed), as for
+  the fixes below.
 - **Adding a replica back to the ISR can no longer lose committed messages**
   ([#492](https://github.com/liftbridge-io/liftbridge/issues/492)): the
   partition leader kept committing without the replica until its own server

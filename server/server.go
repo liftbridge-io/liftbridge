@@ -63,8 +63,12 @@ type authzEnforcer struct {
 // Server is the main Liftbridge object. Create it by calling New or
 // RunServerWithConfig.
 type Server struct {
-	started            int32     // Atomic: Start completed
-	handoffOnce        sync.Once // Hands off partition leadership on the first Stop
+	started            int32  // Atomic: Start completed
+	startupRaftIndex   uint64 // Atomic: last index of the local Raft log when the server started
+	fencesMu           sync.Mutex
+	fences             map[fenceKey]struct{} // Leader epochs being fenced (see fenceRestartedLeader)
+	fenceSlots         chan struct{}         // Limits concurrent fence attempts
+	handoffOnce        sync.Once             // Hands off partition leadership on the first Stop
 	config             *Config
 	listener           net.Listener
 	port               int
@@ -849,6 +853,11 @@ func (s *Server) handlePartitionStatusRequest(m *nats.Msg) {
 	resp := &proto.PartitionStatusResponse{Exists: partition != nil}
 	if partition != nil {
 		resp.IsLeader = partition.IsLeader()
+		if req.LeaderEpoch != 0 {
+			if epoch, end, ok := partition.epochEnd(req.LeaderEpoch); ok {
+				resp.HasEpochEnd, resp.Epoch, resp.EpochEnd = true, epoch, end
+			}
+		}
 	}
 
 	data, err := proto.MarshalPartitionStatusResponse(resp)

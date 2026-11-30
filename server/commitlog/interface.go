@@ -46,8 +46,8 @@ type CommitLog interface {
 	SetHighWatermark(hw int64)
 
 	// OverrideHighWatermark sets the high watermark on the log using the given
-	// value, even if the value is less than the current HW. This is used for
-	// unit testing purposes.
+	// value, even if the value is less than the current HW (e.g. to lower it
+	// to the log end when a server becomes leader).
 	OverrideHighWatermark(hw int64)
 
 	// HighWatermark returns the high watermark for the log.

@@ -486,6 +486,21 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		return nil, false, err
 	}
 
+	// Leader epochs are Raft indices: any epoch up to here may have been led
+	// by this server before it started (see partition.mustFence).
+	// The log store may end below an installed snapshot's index (log
+	// compaction keeps its own last index), so take the larger.
+	lastIndex, err := logStore.LastIndex()
+	if err != nil {
+		tr.Close()
+		logStore.Close()
+		return nil, false, err
+	}
+	if metas, err := snapshots.List(); err == nil && len(metas) > 0 && metas[0].Index > lastIndex {
+		lastIndex = metas[0].Index
+	}
+	atomic.StoreUint64(&s.startupRaftIndex, lastIndex)
+
 	// Instantiate the Raft node.
 	node, err := raft.NewRaft(config, s, cacheStore, logStore, snapshots, tr)
 	if err != nil {
