@@ -39,6 +39,18 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   adds a replica back to the ISR after it fetched since leaving it, reporting
   every committed message.
 
+- **Graceful shutdown hands off partition leadership several partitions at a
+  time** ([#494](https://github.com/liftbridge-io/liftbridge/issues/494)):
+  partitions were handed off one at a time (~300ms each), so the default
+  `clustering.shutdown.handoff.timeout` covered only ~15–45 led partitions.
+  Up to four handoffs now run at once, which roughly doubles that (the
+  metadata leader still applies their Raft operations one at a time; see
+  #512). A handoff whose leader change timed out is watched until it would
+  have expired, so a change applied after the request gave up no longer
+  leaves the stopped server in the new leader's ISR (where the new leader
+  waited for it to commit until `replica.max.lag.time`), and a handoff that
+  started finishes even past the timeout.
+
 ### Bug Fixes
 - **Crash recovery for segments** ([#479](https://github.com/liftbridge-io/liftbridge/issues/479)):
   if the process died between writing a message to a segment's log file and

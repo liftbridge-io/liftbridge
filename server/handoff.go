@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -126,85 +128,187 @@ func (s *Server) shrinkSelf(ctx context.Context, p *partition, leader string, ep
 	})
 }
 
-// handOffLedPartitions hands off each partition this server leads. It returns
-// false if it gave up (no point in another pass).
+const (
+	// handoffConcurrency is how many partitions are handed off at once. The
+	// metadata leader applies their Raft operations one at a time, so this
+	// mostly overlaps the drains with them (see #512 for batching).
+	handoffConcurrency = 4
+
+	// handoffStartReserve is the least time left for a partition's handoff
+	// to start: one in flight finishes even past the handoff timeout.
+	handoffStartReserve = time.Second
+
+	// handoffStepTimeout bounds each request of a partition's handoff.
+	handoffStepTimeout = 2 * time.Second
+)
+
+// handOffLedPartitions hands off the partitions this server leads, a few at a
+// time. It returns false if it gave up (no point in another pass): the
+// metadata leader is gone, or the handoff timeout passed.
 func (s *Server) handOffLedPartitions(ctx context.Context) bool {
 	self := s.config.Clustering.ServerID
+	var (
+		wg       sync.WaitGroup
+		slots    = make(chan struct{}, handoffConcurrency)
+		gaveUp   int32
+		deadline time.Time
+	)
+	if d, ok := ctx.Deadline(); ok {
+		deadline = d
+	}
 	for _, p := range s.localPartitions() {
-		if ctx.Err() != nil {
-			return false
-		}
 		if leader, _ := p.GetLeader(); leader != self || p.IsPaused() || p.ISRSize() <= 1 || p.isFencing() {
 			continue
 		}
-		candidate, epoch := p.handoffCandidate()
-		if candidate == "" {
-			s.logger.Warnf("Not handing off leadership of partition %s: no live, caught-up ISR member", p)
-			continue
+		slots <- struct{}{}
+		// Giving up stops new handoffs only: those in flight finish (a
+		// request given up on may still apply on the metadata leader).
+		if atomic.LoadInt32(&gaveUp) == 1 || ctx.Err() != nil ||
+			(!deadline.IsZero() && time.Until(deadline) < handoffStartReserve) {
+			<-slots
+			atomic.StoreInt32(&gaveUp, 1)
+			break
 		}
-
-		// Take no more publishes and let received ones commit (bounded),
-		// then pick the candidate again: offsets advanced meanwhile.
-		drainCtx, cancel := context.WithTimeout(ctx, time.Second)
-		ok := p.drainForHandoff(drainCtx, epoch)
-		cancel()
-		if !ok {
-			continue
-		}
-		if c, e := p.handoffCandidate(); c != "" && e == epoch {
-			candidate = c
-		}
-
-		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		st := s.metadata.HandOffPartitionLeader(reqCtx, &proto.ChangeLeaderOp{
-			Stream:              p.Stream,
-			Partition:           p.Id,
-			Leader:              candidate,
-			ExpectedLeader:      self,
-			ExpectedLeaderEpoch: epoch,
+		wg.Add(1)
+		s.startGoroutine(func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if handoffHook != nil {
+				handoffHook()
+			}
+			if s.handOffPartition(ctx, p) {
+				atomic.StoreInt32(&gaveUp, 1)
+			}
 		})
+	}
+	wg.Wait()
+	return atomic.LoadInt32(&gaveUp) == 0
+}
+
+// handoffHook, if set, is called when a partition's handoff starts (tests).
+var handoffHook func()
+
+// handOffPartition hands off the leadership of a partition this server leads
+// to a live, caught-up ISR member, then leaves its ISR (while it keeps MinISR
+// members). It returns true to give up on the other partitions (no metadata
+// leader to ask).
+//
+// Once publishes are drained, every path ends in a leader change or resumes
+// them. A leader change whose outcome is unknown (the request timed out or
+// failed: it may still apply on the metadata leader) is watched for until it
+// would have expired there, so this server isn't left in the new leader's ISR
+// (the new leader couldn't commit without it until ReplicaMaxLagTime).
+func (s *Server) handOffPartition(ctx context.Context, p *partition) bool {
+	self := s.config.Clustering.ServerID
+	candidate, epoch := p.handoffCandidate()
+	if candidate == "" {
+		s.logger.Warnf("Not handing off leadership of partition %s: no live, caught-up ISR member", p)
+		return false
+	}
+
+	// Take no more publishes and let received ones commit (bounded), then
+	// pick the candidate again: offsets advanced meanwhile.
+	start := time.Now()
+	drainCtx, cancel := context.WithTimeout(ctx, time.Second)
+	ok := p.drainForHandoff(drainCtx, epoch)
+	cancel()
+	if !ok {
+		return false // Not leading in this epoch anymore: nothing drained
+	}
+	if c, e := p.handoffCandidate(); c != "" && e == epoch {
+		candidate = c
+	}
+	drained := time.Now()
+
+	// Not bounded by the handoff timeout: a request given up on may still
+	// apply.
+	requested := time.Now()
+	reqCtx, cancel := context.WithTimeout(context.Background(), handoffStepTimeout)
+	st := s.metadata.HandOffPartitionLeader(reqCtx, &proto.ChangeLeaderOp{
+		Stream:              p.Stream,
+		Partition:           p.Id,
+		Leader:              candidate,
+		ExpectedLeader:      self,
+		ExpectedLeaderEpoch: epoch,
+	})
+	cancel()
+	changed := time.Now()
+	if st != nil && st.Code() == codes.FailedPrecondition {
+		// Refused (e.g. the candidate left the ISR): nothing will apply.
+		s.logger.Warnf("Failed to hand off leadership of partition %s to %s: %s", p, candidate, st.Message())
+		p.resumePublishes(epoch)
+		return false
+	}
+
+	// Wait for the change to apply here; if the request failed, until it
+	// would have expired on the metadata leader (its deadline started about
+	// when the request was sent), or no metadata leader is known (nothing
+	// can commit then, e.g. this is the last server of the cluster stopping).
+	waitCtx, cancel := context.WithTimeout(context.Background(), handoffStepTimeout)
+	unknown := func() bool { return false }
+	if st != nil {
 		cancel()
+		waitCtx, cancel = context.WithDeadline(context.Background(), requested.Add(defaultRaftApplyTimeout))
+		unknown = s.noMetadataLeader
+	}
+	newLeader, newEpoch, applied := waitForLeaderChangeUnless(waitCtx, p, self, epoch, unknown)
+	cancel()
+	if !applied {
 		if st != nil {
 			s.logger.Warnf("Failed to hand off leadership of partition %s to %s: %s", p, candidate, st.Message())
 			p.resumePublishes(epoch)
-			if st.Code() != codes.FailedPrecondition {
-				// The metadata leader is unreachable or failing (e.g. this
-				// is the last server of the cluster stopping): don't spend
-				// the rest of the time on the other partitions.
-				return false
-			}
-			continue
+			return s.noMetadataLeader()
 		}
-
-		// Wait for the change to apply here, then leave the new leader's ISR
-		// so it doesn't wait for this server to commit.
-		newLeader, newEpoch, applied := waitForLeaderChange(ctx, p, self, epoch)
-		if !applied {
-			continue
-		}
-		s.logger.Infof("Handed off leadership of partition %s to %s", p, newLeader)
-		if p.ISRSize() <= p.minISR {
-			// Leaving would stop commits until this server is back and
-			// rejoins; staying, the new leader resumes committing as soon as
-			// this server fetches again after restarting.
-			continue
-		}
-		st = s.shrinkSelf(ctx, p, newLeader, newEpoch)
-		if st != nil {
-			s.logger.Warnf("Failed to leave ISR of partition %s after handing it off: %s", p, st.Message())
-			continue
-		}
-		p.stopFollowingForShutdown()
+		return false // The epoch moved (e.g. a failover): nothing to resume
 	}
-	return true
+	appliedAt := time.Now()
+	s.logger.Infof("Handed off leadership of partition %s to %s", p, newLeader)
+
+	// Leave the new leader's ISR so it doesn't wait for this server to
+	// commit.
+	if p.ISRSize() <= p.minISR {
+		// Leaving would stop commits until this server is back and rejoins;
+		// staying, the new leader resumes committing as soon as this server
+		// fetches again after restarting.
+		return false
+	}
+	shrinkCtx, cancel := context.WithTimeout(context.Background(), handoffStepTimeout)
+	st = s.shrinkSelf(shrinkCtx, p, newLeader, newEpoch)
+	cancel()
+	if st != nil {
+		s.logger.Warnf("Failed to leave ISR of partition %s after handing it off: %s", p, st.Message())
+		return false
+	}
+	p.stopFollowingForShutdown()
+	s.logger.Debugf("Handoff of partition %s took %s: drain %s, leader change %s, apply %s, leave ISR %s",
+		p, time.Since(start), drained.Sub(start), changed.Sub(drained), appliedAt.Sub(changed),
+		time.Since(appliedAt))
+	return false
+}
+
+// noMetadataLeader reports whether no metadata leader is known.
+func (s *Server) noMetadataLeader() bool {
+	raft := s.getRaft()
+	return raft == nil || raft.Leader() == ""
 }
 
 // waitForLeaderChange waits until the partition's leader is no longer self in
 // the given epoch, and returns the new leader and epoch.
 func waitForLeaderChange(ctx context.Context, p *partition, self string, epoch uint64) (string, uint64, bool) {
+	return waitForLeaderChangeUnless(ctx, p, self, epoch, func() bool { return false })
+}
+
+// waitForLeaderChangeUnless is waitForLeaderChange, also giving up once stop
+// returns true.
+func waitForLeaderChangeUnless(ctx context.Context, p *partition, self string, epoch uint64,
+	stop func() bool) (string, uint64, bool) {
+
 	for {
 		if leader, e := p.GetLeader(); leader != self || e != epoch {
 			return leader, e, leader != self
+		}
+		if stop() {
+			return "", 0, false
 		}
 		select {
 		case <-ctx.Done():
