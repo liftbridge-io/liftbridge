@@ -886,7 +886,7 @@ func (s *Server) handlePartitionStatusRequest(m *nats.Msg) {
 // added commit latency when new messages are published to the log since the
 // follower is idle. As a result, the leader will note when a follower is
 // caught up and send a notification in order to wake an idle follower back up
-// when new data is written to the log.
+// when new data is written to the log or the HW advances.
 func (s *Server) handlePartitionNotification(m *nats.Msg) {
 	req, err := proto.UnmarshalPartitionNotification(m.Data)
 	if err != nil {

@@ -49,7 +49,7 @@ type replicator struct {
 	proposeNow   chan struct{}                           // Re-propose a pending ISR addition without waiting for the next tick
 	expand       func(*proto.ExpandISROp) *status.Status // Proposes an ISR addition (replaced in tests)
 	writer       replicationProtocolWriter
-	waiter       <-chan struct{} // Set while the replica is caught up and idle (woken on new data)
+	waiter       <-chan struct{} // Registered at a caught-up request, cleared once new data is written
 	sentHW       int64           // HW in the last response sent to the replica
 }
 
@@ -69,7 +69,7 @@ func newReplicator(epoch uint64, replica string, p *partition) *replicator {
 	}
 }
 
-// hwAdvanced is called by the commit loop after the HW advanced to hw. It
+// hwAdvanced is called by the commit loop on each round with the HW. It
 // reports whether the replica must be woken to learn it: it's idle (caught up
 // at its last request, so it would otherwise only fetch after its idle wait)
 // and its last response had a lower HW. Caught-up requests are answered right
@@ -81,12 +81,20 @@ func newReplicator(epoch uint64, replica string, p *partition) *replicator {
 // the HW, and the commit loop sets the HW before calling this, so either this
 // sees the waiter and a lower sentHW, or the response carries the new HW.
 func (r *replicator) hwAdvanced(hw int64) bool {
+	r.mu.RLock()
+	idleBehind := r.waiter != nil && r.sentHW < hw
+	r.mu.RUnlock()
+	if !idleBehind {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.waiter == nil || r.sentHW >= hw {
 		return false
 	}
-	r.sentHW = hw // At most one wake-up per advance (best effort, as for new data)
+	// Don't wake it again for this HW (best effort, as for new data: a
+	// dropped notification falls back to the idle wait).
+	r.sentHW = hw
 	return true
 }
 
@@ -456,12 +464,12 @@ func (w *protocolWriter) Flush(write func([]byte) error) error {
 	// Replace the HW, and record exactly the value sent (see hwAdvanced).
 	hw := w.log.HighWatermark()
 	proto.Encoding.PutUint64(data[w.dataPos+8:], uint64(hw))
-	w.replicator.setSentHW(hw)
 
 	if err := write(data); err != nil {
 		w.Reset()
 		return err
 	}
+	w.replicator.setSentHW(hw)
 
 	w.Reset()
 	return nil

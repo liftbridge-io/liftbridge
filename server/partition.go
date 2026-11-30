@@ -2303,7 +2303,7 @@ func (p *partition) sendPartitionNotification(replica string) {
 		panic(err)
 	}
 	if err := p.srv.ncRepl.Publish(p.srv.getPartitionNotificationInbox(replica), req); err != nil {
-		p.srv.logger.Errorf("Error sending new data notification to replica %s for partition %s: %v",
+		p.srv.logger.Errorf("Error sending notification to replica %s for partition %s: %v",
 			replica, p, err)
 	}
 }

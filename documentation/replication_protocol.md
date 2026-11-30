@@ -57,7 +57,10 @@ requests. After sleeping, they will make subsequent replication requests. Even
 if data is not available, this will ensure timely health checks occur to avoid
 spurious ISR shrinking. If new messages are written while a follower is idle,
 the data waiter is signalled which causes the leader to send a notification to
-the follower to preempt the sleep and begin replicating again.
+the follower to preempt the sleep and begin replicating again. The leader also
+notifies an idle follower when the high watermark advances past the one in its
+last replication response (it is usually answered before the leader commits
+the offset it reported), so followers learn the high watermark promptly.
 
 ## Failure Modes
 
@@ -151,8 +154,8 @@ containing the `LeaderEpoch` and offset, respectively. Like replication,
 responses are sent to a random reply subject included on the NATS request
 message.
 
-Notifications of new data are sent on the NATS subject
-`<namespace>.notify.<serverID>`. This is also a protobuf containing the stream
-name and ID of the partition with new data available. Upon receiving this
+Notifications of new data or of a high watermark advance are sent on the NATS
+subject `<namespace>.notify.<serverID>`. This is also a protobuf containing the
+stream name and ID of the partition. Upon receiving this
 notification, the follower preempts the replication loop for the respective
 partition, if idle, to begin replicating.
