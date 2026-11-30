@@ -82,8 +82,24 @@ The public [roadmap](./documentation/roadmap.md) has more detail.
 - [Deployment and durability](./documentation/deployment.md)
 - [FAQ](./documentation/faq.md)
 
-Requires Go 1.25.6+ to build. Run it standalone with an embedded NATS server
-(`--embedded-nats`), or point it at an existing NATS cluster.
+Run a single node with Docker (from the next release; 26.01.1's image can't
+write its data directory):
+
+```bash
+docker run -d --name liftbridge -p 9292:9292 \
+  -v liftbridge-data:/tmp/liftbridge/liftbridge-default \
+  ghcr.io/liftbridge-io/liftbridge:latest \
+  --embedded-nats --raft-bootstrap-seed
+```
+
+Or build it (Go 1.25.6+) and run it the same way:
+
+```bash
+go build -o liftbridge . && ./liftbridge --embedded-nats --raft-bootstrap-seed
+```
+
+`--embedded-nats` runs NATS inside the process; drop it to use an existing NATS
+cluster instead.
 
 ## Performance
 
@@ -99,21 +115,12 @@ Single node, replication factor 1:
 ### Running benchmarks
 
 ```bash
-# Producer benchmark with async batching (recommended for high throughput)
-go run ./bench/producer \
-  --servers localhost:9292 \
-  --messages 100000 \
-  --message-size 256 \
-  --concurrent 4 \
-  --pub-batch 100 \
-  --ack-policy leader \
-  --create-stream
-
-# Consumer benchmark
-go run ./bench/consumer \
-  --servers localhost:9292 \
-  --stream bench-stream \
-  --expected 100000
+# Create a stream, publish 100,000 256-byte messages from 4 publishers, then
+# read them back.
+STREAM=$(go run ./bench/producer --servers localhost:9292 --create-only)
+go run ./bench/producer --servers localhost:9292 --use-stream "$STREAM" \
+  --messages 100000 --message-size 256 --concurrent 4 --ack-policy leader
+go run ./bench/consumer --servers localhost:9292 --stream "$STREAM" --messages 100000
 ```
 
 See [bench/README.md](./bench/README.md) for the full benchmark matrix.
