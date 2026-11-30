@@ -14,8 +14,11 @@ import (
 // recoverLatestCommittedFSMLog returns the last committed Raft FSM log entry.
 // It returns nil if there are no entries in the Raft log.
 func (s *Server) recoverLatestCommittedFSMLog(applyIndex uint64) (*raft.Log, error) {
+	raftNode := s.getRaft()
+	if raftNode == nil {
+		return nil, nil // Stopped before Raft was published
+	}
 	var (
-		raftNode        = s.getRaft()
 		commitIndex     = raftNode.getCommitIndex()
 		firstIndex, err = raftNode.store.FirstIndex()
 	)

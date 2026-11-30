@@ -50,6 +50,11 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 
 ### Bug Fixes
 
+- **Stopping a server while it starts no longer panics**
+  ([#480](https://github.com/liftbridge-io/liftbridge/issues/480)): a stop
+  (e.g. a signal) racing startup could close an internal channel twice, or
+  leak the Raft join subscription; the join request handler also waited on
+  Raft without a deadline.
 - **A segment roll no longer races an append**
   ([#484](https://github.com/liftbridge-io/liftbridge/issues/484)): an
   age-based segment roll (`streams.segment.max.age`) from the log cleaner

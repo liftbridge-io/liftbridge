@@ -105,8 +105,25 @@ type raftNode struct {
 	store     *raftboltdb.BoltStore
 	transport *raft.NetworkTransport
 	logInput  io.WriteCloser
-	joinSub   *nats.Subscription
 	notifyCh  <-chan bool
+
+	joinMu   sync.Mutex
+	joinSub  *nats.Subscription // Guarded by joinMu
+	shutDown bool               // Guarded by joinMu: no join subscription is kept after
+}
+
+// setJoinSub keeps the join request subscription, unless the node already
+// shut down (Stop ran meanwhile): it's unsubscribed then, and this returns
+// false.
+func (r *raftNode) setJoinSub(sub *nats.Subscription) bool {
+	r.joinMu.Lock()
+	defer r.joinMu.Unlock()
+	if r.shutDown {
+		sub.Unsubscribe() // nolint: errcheck
+		return false
+	}
+	r.joinSub = sub
+	return true
 }
 
 // isLeader indicates if the Raft node is currently the leader.
@@ -215,8 +232,12 @@ func (r *raftNode) doShutdown() error {
 			errs = append(errs, err)
 		}
 	}
-	if r.joinSub != nil {
-		if err := r.joinSub.Unsubscribe(); err != nil {
+	r.joinMu.Lock()
+	r.shutDown = true
+	joinSub := r.joinSub
+	r.joinMu.Unlock()
+	if joinSub != nil {
+		if err := joinSub.Unsubscribe(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -436,6 +457,10 @@ func (s *Server) detectBootstrapMisconfig() {
 	}
 }
 
+// testBeforeSetRaft, if set, is called right before the Raft node is
+// published (tests).
+var testBeforeSetRaft func(*Server)
+
 // testRaftTrailingLogs, if set, is the number of Raft log entries kept after
 // a snapshot (tests use it to make lagging servers install snapshots).
 var testRaftTrailingLogs uint64
@@ -551,7 +576,14 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		logInput:  logWriter,
 		notifyCh:  raftNotifyCh,
 	}
-	s.setRaft(raftNode)
+	if testBeforeSetRaft != nil {
+		testBeforeSetRaft(s)
+	}
+	if !s.setRaft(raftNode) {
+		// The server stopped while Raft was starting.
+		raftNode.shutdown()
+		return nil, false, errors.New("server is stopping")
+	}
 
 	// Finish replaying the metadata the server started with if no applied
 	// entry does (see recoveryState.caughtUp).
@@ -568,7 +600,9 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		raftNode.shutdown()
 		return nil, false, err
 	}
-	raftNode.joinSub = sub
+	if !raftNode.setJoinSub(sub) {
+		return nil, false, errors.New("server is stopping")
+	}
 
 	return raftNode, existingState, nil
 }
@@ -620,7 +654,9 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 					raft.ServerID(req.NodeID),
 					raft.ServerAddress(req.NodeAddr), 0, 0)
 			}
-			if err := future.Error(); err != nil {
+			// Raft may never answer a future it accepted before shutting
+			// down: don't wait forever.
+			if err := newTimeoutFuture(time.Now().Add(defaultRaftApplyTimeout), future).Error(); err != nil {
 				resp.Error = err.Error()
 			}
 		}
