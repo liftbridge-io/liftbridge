@@ -336,7 +336,7 @@ jobs:
           # Create default config
           cat > ${PKG_DIR}/etc/liftbridge/liftbridge.yaml << 'CONFIG'
           # Liftbridge Configuration
-          # See: https://liftbridge.io/docs/configuration.html
+          # See: https://github.com/liftbridge-io/liftbridge/blob/master/documentation/configuration.md
 
           # Server listen address
           host: "0.0.0.0"
@@ -368,7 +368,7 @@ jobs:
           cat > ${PKG_DIR}/lib/systemd/system/liftbridge.service << 'SERVICE'
           [Unit]
           Description=Liftbridge Message Streaming Server
-          Documentation=https://liftbridge.io
+          Documentation=https://github.com/liftbridge-io/liftbridge/tree/master/documentation
           After=network.target nats.service
 
           [Service]
@@ -398,7 +398,7 @@ jobs:
            Liftbridge provides lightweight, fault-tolerant message streams by
            implementing a durable, replicated, and scalable message log.
            It is designed as a Kafka-lite solution for the Go community.
-          Homepage: https://liftbridge.io
+          Homepage: https://github.com/liftbridge-io/liftbridge
           EOF
 
           # Create postinst script
@@ -501,7 +501,7 @@ jobs:
           # Create default config
           cat > liftbridge-${VERSION}/liftbridge.yaml << 'CONFIG'
           # Liftbridge Configuration
-          # See: https://liftbridge.io/docs/configuration.html
+          # See: https://github.com/liftbridge-io/liftbridge/blob/master/documentation/configuration.md
 
           host: "0.0.0.0"
           port: 9292
@@ -526,7 +526,7 @@ jobs:
           cat > ~/rpmbuild/SOURCES/liftbridge.service << 'SERVICE'
           [Unit]
           Description=Liftbridge Message Streaming Server
-          Documentation=https://liftbridge.io
+          Documentation=https://github.com/liftbridge-io/liftbridge/tree/master/documentation
           After=network.target nats.service
 
           [Service]
@@ -550,7 +550,7 @@ jobs:
           Release:        1%{?dist}
           Summary:        Lightweight, fault-tolerant message streams
           License:        Apache-2.0
-          URL:            https://liftbridge.io
+          URL:            https://github.com/liftbridge-io/liftbridge
           Source0:        liftbridge-${VERSION}.tar.gz
           Source1:        liftbridge.service
 

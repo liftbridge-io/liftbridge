@@ -55,7 +55,7 @@ the first connectors are in development; see [where it's going](#where-its-going
   minimum in-sync replicas
 - Acknowledgement policies (none, leader, all) and optimistic concurrency
   control
-- [Consumer groups](https://liftbridge.io/docs/consumer-groups.html) with
+- [Consumer groups](./documentation/consumer_groups.md) with
   balanced consumption, position tracking and failover
 - Retention by time, size and message count, and log compaction by key
 - mTLS authentication and Casbin-based authorization
@@ -73,14 +73,14 @@ the first connectors are in development; see [where it's going](#where-its-going
   or configure separately.
 - **Throughput:** leader-aware routing, batch-first produce and backpressure.
 
-The public [roadmap](https://liftbridge.io/docs/roadmap.html) has more detail.
+The public [roadmap](./documentation/roadmap.md) has more detail.
 
 ## Getting started
 
-- [Quick start](https://liftbridge.io/docs/quick-start.html)
-- [Documentation](https://liftbridge.io/docs/overview.html)
+- [Quick start](./documentation/quick_start.md)
+- [Documentation](./documentation/overview.md)
 - [Deployment and durability](./documentation/deployment.md)
-- [FAQ](https://liftbridge.io/docs/faq.html)
+- [FAQ](./documentation/faq.md)
 
 Requires Go 1.25.6+ to build. Run it standalone with an embedded NATS server
 (`--embedded-nats`), or point it at an existing NATS cluster.
