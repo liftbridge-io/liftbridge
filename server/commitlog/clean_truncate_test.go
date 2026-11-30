@@ -371,3 +371,45 @@ func TestCompactSkipsUnchangedSegments(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, matches)
 }
+
+// Ensure an age-based roll from the cleaner doesn't happen while an append is
+// writing to the active segment: the new segment would take its base offset
+// from the old one's end while the append adds those offsets to the old one
+// (duplicate offsets across segments).
+func TestRollWaitsForAppend(t *testing.T) {
+	path := tempDir(t)
+	defer remove(t, path)
+	const age = 200 * time.Millisecond
+	var l *commitLog
+	rolled := make(chan error, 1)
+	armed := false
+	opts := Options{Path: path, MaxSegmentBytes: 1 << 20, MaxSegmentAge: age, CleanerInterval: time.Hour}
+	opts.appendHook = func() {
+		if !armed {
+			return
+		}
+		armed = false
+		time.Sleep(age + 50*time.Millisecond)                  // The active segment is now due to roll
+		go func() { _, err := l.rollIfDue(); rolled <- err }() // As cleanerLoop does
+		time.Sleep(100 * time.Millisecond)                     // Let it roll if it can
+	}
+	cl, err := New(opts)
+	require.NoError(t, err)
+	l = cl.(*commitLog)
+	defer l.Close()
+	msg := func() []*Message {
+		return []*Message{{Key: []byte("k"), Value: []byte("v"), Timestamp: time.Now().UnixNano()}}
+	}
+	_, err = l.Append(msg()) // The segment's first write: it's due after age
+	require.NoError(t, err)
+	armed = true
+	_, err = l.Append(msg())
+	require.NoError(t, err)
+	require.NoError(t, <-rolled)
+
+	segments := l.Segments()
+	require.Len(t, segments, 2, "rolled")
+	require.Equal(t, segments[0].NextOffset(), segments[1].BaseOffset,
+		"the new segment starts at %d, the old one ends at %d", segments[1].BaseOffset,
+		segments[0].NextOffset()-1)
+}

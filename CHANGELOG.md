@@ -50,6 +50,13 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 
 ### Bug Fixes
 
+- **A segment roll no longer races an append**
+  ([#484](https://github.com/liftbridge-io/liftbridge/issues/484)): an
+  age-based segment roll (`streams.segment.max.age`) from the log cleaner
+  could happen while an append was writing to the active segment, so the new
+  segment's base offset overlapped the messages the append added to the old
+  one (duplicate offsets; after a crash during that write, a log that refused
+  to open). Rolls and appends are now serialized.
 - **PublishAsync stops handling a request once authorization refused it**:
   the refusal was returned to the client, but the request was then processed
   like any other.

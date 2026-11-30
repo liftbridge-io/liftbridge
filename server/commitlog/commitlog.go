@@ -52,6 +52,7 @@ type commitLog struct {
 	leaderEpochCache *leaderEpochCache
 	deleted          bool
 	cleanMu          sync.Mutex // Serializes Clean
+	appendMu         sync.Mutex // Serializes appends with segment rolls
 	truncatedBelow   int64      // Lowest offset truncated since the current compaction run started (guarded by mu)
 	Options
 }
@@ -73,6 +74,7 @@ type Options struct {
 	Logger               logger.Logger
 
 	compactHook func() // Tests: called before each compacted segment is installed
+	appendHook  func() // Tests: called between picking the active segment and writing to it
 }
 
 // New creates a new CommitLog and starts a background goroutine which
@@ -281,6 +283,11 @@ func (l *commitLog) Append(msgs []*Message) ([]int64, error) {
 	if l.IsReadonly() {
 		return nil, ErrCommitLogReadonly
 	}
+	// A roll between picking the active segment and writing to it would
+	// take the new segment's base offset from the old one's end while the
+	// write adds those offsets to the old one.
+	l.appendMu.Lock()
+	defer l.appendMu.Unlock()
 	if _, err := l.checkAndPerformSplit(); err != nil {
 		return nil, err
 	}
@@ -293,6 +300,9 @@ func (l *commitLog) Append(msgs []*Message) ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
+	if l.appendHook != nil {
+		l.appendHook()
+	}
 	return l.append(segment, ms, entries)
 }
 
@@ -301,6 +311,8 @@ func (l *commitLog) Append(msgs []*Message) ([]int64, error) {
 // in readonly mode to allow for reconciliation, e.g. when replicating from
 // another log.
 func (l *commitLog) AppendMessageSet(ms []byte) ([]int64, error) {
+	l.appendMu.Lock() // See Append
+	defer l.appendMu.Unlock()
 	if _, err := l.checkAndPerformSplit(); err != nil {
 		return nil, err
 	}
@@ -824,6 +836,14 @@ func (l *commitLog) split(oldActiveSegment *segment) error {
 	return nil
 }
 
+// rollIfDue rolls a new segment if the active one is due (by age), not while
+// an append is writing to it (see Append). It reports whether it rolled.
+func (l *commitLog) rollIfDue() (bool, error) {
+	l.appendMu.Lock()
+	defer l.appendMu.Unlock()
+	return l.checkAndPerformSplit()
+}
+
 func (l *commitLog) cleanerLoop() {
 	ticker := time.NewTicker(l.CleanerInterval)
 	defer ticker.Stop()
@@ -835,7 +855,7 @@ func (l *commitLog) cleanerLoop() {
 		}
 
 		// Check to see if the active segment should be split.
-		split, err := l.checkAndPerformSplit()
+		split, err := l.rollIfDue()
 		if err != nil {
 			if !l.IsClosed() {
 				l.Logger.Errorf("Failed to split log %s: %v", l.Path, err)
