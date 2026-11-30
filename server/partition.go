@@ -1151,7 +1151,8 @@ func (p *partition) stopFollowing() error {
 	// waiting since the loop acquires it. The loop's blocking calls are bounded
 	// by the stop channel (requests use a context cancelled on stop) or short
 	// (a log truncation waits at most for a compaction to install one
-	// segment, see commitLog.Clean), and it reports the leader
+	// segment: renames and reopening its index, see commitLog.Clean), and it
+	// reports the leader
 	// asynchronously, because this may run on the Raft FSM
 	// goroutine with the metadata mutex held (e.g. DeleteStream). Callers that
 	// resume after this returns must re-check p.closing (see close).

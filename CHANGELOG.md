@@ -127,12 +127,14 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   concurrent truncation (a follower reconciling with a new leader), bringing
   back truncated segments and leaving the active segment out of the list. Now
   compaction installs each rewritten segment under the log lock, only if the
-  log is still open and the segment still part of it, and stops if a
-  truncation reached the high watermark it compacts up to; retention changes
-  the segment list under the lock; read errors abort instead of truncating
-  the copy; rolling a new segment is atomic with truncation; and readers in a
-  segment retention deletes move on instead of failing. A truncation waits at
-  most for one segment to be installed.
+  log is still open and the segment is still part of it, unchanged since it
+  was rewritten, and stops if a truncation reached the high watermark it
+  compacts up to; retention changes the segment list under the lock; read
+  errors abort instead of truncating the copy; rolling a new segment is atomic
+  with truncation; and readers in a segment retention deletes move on instead
+  of failing. A truncation waits at most for one segment to be installed (its
+  renames and reopening its index). Compaction also no longer rewrites
+  segments it has nothing to remove from on every run.
 - **Partitions start after a restart covered by a snapshot, or after a
   snapshot installed at runtime**
   ([#498](https://github.com/liftbridge-io/liftbridge/issues/498)): restored

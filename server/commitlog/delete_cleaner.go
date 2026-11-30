@@ -129,8 +129,9 @@ func (c *deleteCleaner) applyAgeLimit(segments []*segment, toDelete *[]*segment)
 	return segments[idx:]
 }
 
-// markDeleted removes the segments from the read path: a reader holding one
-// gets ErrSegmentReplaced once it's closed and looks the segments up again.
+// markDeleted marks segments being removed from the log so that a reader
+// holding one gets ErrSegmentReplaced once it's closed, and looks the log's
+// segments up again (they must be out of the list by then).
 func markDeleted(segments []*segment) {
 	for _, seg := range segments {
 		seg.MarkDeleted()
@@ -140,9 +141,10 @@ func markDeleted(segments []*segment) {
 	}
 }
 
-// deleteSegments marks the given segments deleted and deletes their files.
-// It keeps going past failures (the files are deleted on a later run or at
-// restart, as head segments) and returns the first.
+// deleteSegments marks segments removed from the log deleted (see
+// markDeleted) and deletes their files. It keeps going past failures and
+// returns the first; files it couldn't delete come back as head segments on
+// restart, and retention deletes them again.
 func (c *deleteCleaner) deleteSegments(segments []*segment) error {
 	markDeleted(segments)
 	var firstErr error

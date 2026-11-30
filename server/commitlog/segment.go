@@ -33,7 +33,8 @@ var (
 	ErrSegmentExists = errors.New("segment already exists")
 
 	// ErrSegmentReplaced is returned when attempting to read from a segment
-	// that has been replaced due to log compaction. When this error is
+	// that has been replaced or removed (compaction, retention, truncation).
+	// When this error is
 	// encountered, operations should be retried in order to run against the
 	// new segment.
 	ErrSegmentReplaced = errors.New("segment was replaced")
@@ -521,9 +522,8 @@ func (s *segment) Delete() error {
 	return nil
 }
 
-// MarkDeleted marks the segment as deleted, removing it from the read path.
-// This should be called before actually deleting files to ensure readers
-// don't see the segment while deletion is in progress.
+// MarkDeleted marks the segment as deleted (see markDeleted, which also makes
+// readers holding it look the log's segments up again).
 func (s *segment) MarkDeleted() {
 	s.Lock()
 	defer s.Unlock()

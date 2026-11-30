@@ -37,12 +37,13 @@ func newCompactCleaner(opts compactCleanerOptions) *compactCleaner {
 }
 
 // compactCommit installs a cleaned segment in place of the original one
-// (empty: the original is removed). It returns the resulting segment, nil if
-// removed. An error stops the compaction.
-type compactCommit func(old, cleaned *segment) (*segment, error)
+// (empty: the original is removed), given the original's position when it was
+// scanned. It returns the resulting segment, nil if removed. An error stops
+// the compaction.
+type compactCommit func(old, cleaned *segment, scanned int64) (*segment, error)
 
 // replaceSegment is a compactCommit that only replaces the files.
-func replaceSegment(old, cleaned *segment) (*segment, error) {
+func replaceSegment(old, cleaned *segment, _ int64) (*segment, error) {
 	if cleaned.IsEmpty() {
 		return nil, cleanupEmptySegment(cleaned, old)
 	}
@@ -61,7 +62,9 @@ func (c *compactCleaner) Compact(hw int64, segments []*segment) ([]*segment, err
 }
 
 // compactWith compacts the segments, installing each cleaned segment with
-// commit. Segments live reports aren't live (if set) are left as they are.
+// commit. If live is set, segments it reports as no longer part of the log
+// (e.g. truncated away meanwhile) are left alone, and a failure to read one
+// isn't an error.
 func (c *compactCleaner) compactWith(hw int64, segments []*segment, live func(*segment) bool,
 	commit compactCommit) ([]*segment, error) {
 	if len(segments) <= 1 {
@@ -111,7 +114,7 @@ func (c *compactCleaner) compact(hw int64, segments []*segment, live func(*segme
 		compacted = make([]*segment, 0, len(segments))
 		removed   = 0
 	)
-	keyOffsets, err := c.scanKeys(hw, segments)
+	keyOffsets, err := c.scanKeys(hw, segments, live)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -123,7 +126,7 @@ func (c *compactCleaner) compact(hw int64, segments []*segment, live func(*segme
 			compacted = append(compacted, seg)
 			continue
 		}
-		cleaned, msgsRemoved, err := c.cleanSegment(seg, keyOffsets, hw, commit)
+		cleaned, msgsRemoved, err := c.cleanSegment(seg, keyOffsets, hw, live, commit)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -139,7 +142,7 @@ func (c *compactCleaner) compact(hw int64, segments []*segment, live func(*segme
 	return compacted, removed, nil
 }
 
-func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int64,
+func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int64, live func(*segment) bool,
 	commit compactCommit) (*segment, int, error) {
 
 	// A cleaned segment left by an interrupted run would be appended to.
@@ -151,6 +154,7 @@ func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int
 		return nil, 0, err
 	}
 	var (
+		scanned = seg.Position()
 		ss      = newSegmentScanner(seg)
 		removed = 0
 	)
@@ -163,6 +167,9 @@ func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int
 			// Not the end of the segment (e.g. it was closed): never
 			// install a partial copy.
 			cleaned.Delete() // nolint: errcheck
+			if live != nil && !live(seg) {
+				return seg, 0, nil // Truncated away meanwhile
+			}
 			return nil, removed, err
 		}
 		var (
@@ -188,14 +195,24 @@ func (c *compactCleaner) cleanSegment(seg *segment, keyOffsets *sync.Map, hw int
 		}
 	}
 
-	installed, err := commit(seg, cleaned)
+	if removed == 0 && !cleaned.IsEmpty() {
+		// Nothing to compact: keep the segment.
+		return seg, 0, cleaned.Delete()
+	}
+	// Flush the copy before installing it (installing may hold the log
+	// lock).
+	if err := cleaned.Close(); err != nil {
+		cleaned.Delete() // nolint: errcheck
+		return nil, removed, err
+	}
+	installed, err := commit(seg, cleaned, scanned)
 	if err != nil {
 		return nil, removed, err
 	}
 	return installed, removed, nil
 }
 
-func (c *compactCleaner) scanKeys(hw int64, segments []*segment) (*sync.Map, error) {
+func (c *compactCleaner) scanKeys(hw int64, segments []*segment, live func(*segment) bool) (*sync.Map, error) {
 	var (
 		wg            sync.WaitGroup
 		keyOffsets    = new(sync.Map)
@@ -207,7 +224,14 @@ func (c *compactCleaner) scanKeys(hw int64, segments []*segment) (*sync.Map, err
 	if len(segments) < numGoroutines {
 		numGoroutines = len(segments)
 	}
-	setErr := func(err error) {
+	setErr := func(seg *segment, err error) {
+		if live != nil && !live(seg) {
+			// Truncated away meanwhile: what it held at or below the
+			// HW is still in the segment that replaced it, which was
+			// scanned or is newer (a missed key only means less
+			// compaction).
+			return
+		}
 		errMu.Lock()
 		if firstErr == nil {
 			firstErr = err
@@ -231,24 +255,24 @@ func (c *compactCleaner) scanKeys(hw int64, segments []*segment) (*sync.Map, err
 }
 
 func (c *compactCleaner) scanSegments(hw int64, ch <-chan *segment, wg *sync.WaitGroup, keyOffsets *sync.Map,
-	setErr func(error)) {
+	setErr func(*segment, error)) {
 
 	defer wg.Done()
+SEGMENTS:
 	for seg := range ch {
 		ss := newSegmentScanner(seg)
-	SCAN:
 		for {
 			ms, _, err := ss.Scan()
 			if err == io.EOF {
 				break
 			}
 			if err != nil {
-				setErr(err)
-				return
+				setErr(seg, err)
+				continue SEGMENTS
 			}
 			offset := ms.Offset()
 			if offset > hw {
-				break SCAN
+				continue SEGMENTS
 			}
 			curr, loaded := keyOffsets.LoadOrStore(
 				string(ms.Message().Key()), &keyOffset{offset: offset})

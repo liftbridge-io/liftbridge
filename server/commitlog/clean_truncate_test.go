@@ -266,8 +266,8 @@ func TestCompactClosedSegmentKeepsData(t *testing.T) {
 	}
 }
 
-// Ensure a segment truncated away after it was rewritten, just before its
-// compacted copy is installed, is skipped (the copy is discarded).
+// Ensure a segment a truncation above the HW makes the last one, just before
+// its compacted copy is installed, is skipped (the copy is discarded).
 func TestCleanTruncateSegmentBeingInstalled(t *testing.T) {
 	path := tempDir(t)
 	defer remove(t, path)
@@ -276,7 +276,7 @@ func TestCleanTruncateSegmentBeingInstalled(t *testing.T) {
 	opts := cleanTestOptions(path)
 	opts.compactHook = func() {
 		calls++
-		if calls == 3 { // Installing the segment at offset 4
+		if calls == 2 { // Installing the segment at offset 2
 			require.NoError(t, l.Truncate(4))
 		}
 	}
@@ -286,11 +286,88 @@ func TestCleanTruncateSegmentBeingInstalled(t *testing.T) {
 	defer l.Close()
 	appendToLog(t, l, cleanTestEntries, false)
 	l.SetHighWatermark(3)
+	before := readAll(t, l)
 
 	require.NoError(t, l.Clean())
-	require.Equal(t, 3, calls)
+	require.Equal(t, 2, calls)
 	requireConsistent(t, l, 3)
+	after := readAll(t, l)
+	require.NotContains(t, after, int64(0), "first segment not compacted")
+	require.Equal(t, before[2], after[2], "last segment compacted")
 	matches, err := filepath.Glob(filepath.Join(path, "*"+cleanedSuffix))
 	require.NoError(t, err)
 	require.Empty(t, matches, "compacted copy left")
+}
+
+// Ensure a segment a truncation makes active again, and that takes appends and
+// rolls before its compacted copy is installed, keeps those appends: the copy
+// predates them and is discarded.
+func TestCleanSkipsSegmentChangedSinceScan(t *testing.T) {
+	path := tempDir(t)
+	defer remove(t, path)
+	var (
+		l        *commitLog
+		armed    bool
+		appended []int64
+	)
+	opts := cleanTestOptions(path)
+	opts.MaxSegmentBytes = 150 // Four messages
+	opts.compactHook = func() {
+		if !armed {
+			return
+		}
+		armed = false
+		require.NoError(t, l.Truncate(l.Segments()[1].BaseOffset)) // The first segment is active again
+		for len(l.Segments()) < 2 {                                // Append until it rolls
+			offsets, err := l.Append([]*Message{{Key: []byte("n"), Value: []byte("v")}})
+			require.NoError(t, err)
+			appended = append(appended, offsets...)
+		}
+	}
+	cl, err := New(opts)
+	require.NoError(t, err)
+	l = cl.(*commitLog)
+	defer l.Close()
+	appendToLog(t, l, []keyValue{
+		{[]byte("x"), []byte("1")}, {[]byte("y"), []byte("1")}, {[]byte("x"), []byte("2")}, {[]byte("y"), []byte("2")},
+		{[]byte("z"), []byte("1")}, {[]byte("w"), []byte("1")}, {[]byte("u"), []byte("1")}, {[]byte("v"), []byte("1")},
+	}, false)
+	require.Equal(t, int64(4), l.Segments()[1].BaseOffset)
+	l.SetHighWatermark(2)
+	require.NoError(t, l.Clean()) // Drops x=1: the first segment has room again
+
+	l.SetHighWatermark(3) // Supersedes y=1; the second segment is uncommitted
+	armed = true
+	require.NoError(t, l.Clean())
+	require.NotEmpty(t, appended)
+	msgs := readAll(t, l)
+	for _, offset := range appended {
+		require.Equal(t, "n=v", msgs[offset], "appended offset %d lost", offset)
+	}
+}
+
+// Ensure compaction leaves a segment it has nothing to remove from as it is
+// (no rewrite).
+func TestCompactSkipsUnchangedSegments(t *testing.T) {
+	path := tempDir(t)
+	defer remove(t, path)
+	cl, err := New(cleanTestOptions(path))
+	require.NoError(t, err)
+	l := cl.(*commitLog)
+	defer l.Close()
+	entries := make([]keyValue, 0, 10)
+	for i := 0; i < 10; i++ {
+		entries = append(entries, keyValue{[]byte{byte('a' + i)}, []byte("v")}) // Unique keys
+	}
+	appendToLog(t, l, entries, true)
+	before := l.Segments()
+	require.NoError(t, l.Clean())
+	after := l.Segments()
+	require.Equal(t, len(before), len(after))
+	for i := range before {
+		require.Same(t, before[i], after[i])
+	}
+	matches, err := filepath.Glob(filepath.Join(path, "*"+cleanedSuffix))
+	require.NoError(t, err)
+	require.Empty(t, matches)
 }
