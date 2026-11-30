@@ -111,13 +111,12 @@ class Index extends React.Component {
       <Block layout="threeColumn" align="center">
         {[
           {
-            content: 'Extend <a href="https://nats.io/">NATS</a> with a Kafka-like durable pub/sub log API. ' +
-                     'Use Liftbridge as a simpler and lighter alternative to ' +
-                     'systems like Kafka and Pulsar or to add streaming semantics ' +
-                     'to an existing NATS deployment.<br><br>',
+            content: 'Ingest into durable streams and deliver them to Arc, S3, ' +
+                     'Iceberg and other destinations with native pipelines and ' +
+                     'open source sinks, in the same binary (in development).<br><br>',
             image: `${baseUrl}img/nats.png`,
             imageAlign: 'top',
-            title: 'Pub/Sub Log API for NATS',
+            title: 'Pipelines and Sinks',
           },
           {
             content: 'Stream replication provides high availability and durability ' +
@@ -129,7 +128,7 @@ class Index extends React.Component {
           },
           {
             content: 'No heavy or unwieldy dependencies like ZooKeeper or the JVM. ' +
-                     'Liftbridge is a single static binary roughly 16MB in size. ' +
+                     'Liftbridge is a single static binary with NATS embedded. ' +
                      'It has a simple gRPC-based API which makes it quick to implement ' +
                      'client libraries.<br><br>',
             image: `${baseUrl}img/zen.png`,
@@ -137,12 +136,12 @@ class Index extends React.Component {
             title: 'Supremely Simple',
           },
           {
-            content: 'Create streams that match wildcard topics, such as ' +
-                     'stock.nyse.* or stock.nasdaq.* in addition to topic literals ' +
-                     'like stock.nasdaq.msft.<br><br>',
+            content: 'Consumer groups balance a stream\'s partitions across ' +
+                     'consumers, track their positions, and fail over ' +
+                     'automatically.<br><br>',
             image: `${baseUrl}img/asterisk.png`,
             imageAlign: 'top',
-            title: 'Wildcard Subscriptions',
+            title: 'Consumer Groups',
           },
           {
             content: 'Messages can have a key set on them for key-value semantics ' +

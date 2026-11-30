@@ -5,20 +5,20 @@ title: Frequently Asked Questions
 
 ## What is Liftbridge?
 
-Liftbridge is a server that implements a durable, replicated, and scalable
-message log. Clients create streams which are partitioned for horizontal
-scalability and replicated for high availability. Streams record messages to a
-durable write-ahead log.
+Liftbridge is a streaming and pipeline engine for [Arc](https://github.com/basekick-labs/arc)
+and the lakehouse. Clients publish to streams, which are partitioned for
+horizontal scalability, replicated for high availability, and recorded to a
+durable write-ahead log. Native pipelines and open source sinks that move
+streams to Arc, S3, Iceberg and other destinations are in development (see the
+[roadmap](./roadmap.md)).
 
-Liftbridge is implemented on top of [NATS](https://nats.io), a lightweight,
-high-performance pub/sub messaging system. This means it can be added to an
-existing NATS deployment to provide message durability with no code changes. If
-you are not already using NATS or not familiar with it, Liftbridge can be
-deployed with NATS as an implementation detail.
+Internally, Liftbridge uses [NATS](https://nats.io) for cluster communication,
+and can run it embedded in the process, so a deployment has nothing else to
+run.
 
 ## Why was it created?
 
-The vision for Liftbridge is to provide a "Kafka-lite" solution
+Liftbridge was created by Tyler Treat to provide a "Kafka-lite" solution
 designed with the [Go](https://go.dev) community first in mind. Unlike Kafka,
 which is built on the JVM and whose canonical client library is Java (or the
 C-based librdkafka), Liftbridge and its canonical client,
