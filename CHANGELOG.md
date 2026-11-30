@@ -122,9 +122,10 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   unless `logging.recovery` was enabled, all log output was discarded during
   replay, including warnings from recovering commit logs after an unclean
   shutdown (a torn tail truncated, an index rebuilt, leader epochs rebuilt).
-  Now only debug and info output is suppressed. Replayed ISR changes and
-  skipped entries are logged at debug level, so a restart doesn't reprint the
-  ISR history as warnings.
+  Now only debug and info output is suppressed. Replayed ISR shrinks
+  (including falling below the minimum ISR) and skipped entries are logged at
+  debug level, so a restart doesn't reprint the ISR history as warnings and
+  errors.
 - **Log cleaning no longer loses or resurrects messages when a log is closed
   or truncated meanwhile**
   ([#488](https://github.com/liftbridge-io/liftbridge/issues/488)): compaction

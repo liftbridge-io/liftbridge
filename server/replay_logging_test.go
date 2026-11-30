@@ -80,16 +80,29 @@ func TestReplayedEntryWarningsAreDebug(t *testing.T) {
 	out := &syncBuffer{}
 	s.logger.(interface{ SetOutput(io.Writer) }).SetOutput(out)
 
+	p := s.metadata.GetPartition("foo", 0)
+	p.mu.Lock()
+	p.minISR = 3 // The replayed shrink takes it below the minimum
+	p.recovered = true
+	p.mu.Unlock()
 	_, err := s.apply(shrinkOp("c", "a", 5, true), 10, true)
 	require.NoError(t, err)
 	_, err = s.apply(shrinkOp("x", "z", 1, true), 11, true) // Skipped: not the leader
 	require.NoError(t, err)
+	_, err = s.apply(changeLeaderOp("b", "z", 1), 12, true) // Skipped: stale
+	require.NoError(t, err)
 	logged := out.String()
 	require.Contains(t, logged, "Removed replica c")
 	require.Contains(t, logged, "Skipping ISR change")
+	require.Contains(t, logged, "Skipping leader change")
+	require.Contains(t, logged, "shrunk below minimum size")
 	require.NotContains(t, logged, "level=warning")
+	require.NotContains(t, logged, "level=error")
+	p.mu.Lock()
+	p.recovered = false
+	p.mu.Unlock()
 
-	_, err = s.apply(shrinkOp("b", "a", 5, true), 12, false)
+	_, err = s.apply(shrinkOp("b", "a", 5, true), 13, false)
 	require.NoError(t, err)
 	require.Contains(t, out.String(), "level=warning")
 }

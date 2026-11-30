@@ -551,10 +551,10 @@ func (s *Server) applyShrinkISR(stream, replica string, partitionID int32, epoch
 }
 
 // entryWarnf logs a warning about applying a Raft entry, at debug level if the
-// entry is replayed (it was likely logged when first applied, and replaying
-// the log would print its history as current events).
+// entry is replayed and recovery logging is off (replaying the log would
+// otherwise print its history as current events).
 func (s *Server) entryWarnf(recovered bool, format string, v ...interface{}) {
-	if recovered {
+	if recovered && !s.config.LogRecovery {
 		s.logger.Debugf(format, v...)
 		return
 	}
