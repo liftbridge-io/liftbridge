@@ -1150,6 +1150,22 @@ func (m *metadataAPI) AddStream(protoStream *proto.Stream, recovered bool, epoch
 		m.removeStream(existing, epoch)
 	}
 
+	// A new stream's data directory may hold data of another incarnation of
+	// it (left by a failure): remove it. Data of this incarnation (e.g. a
+	// server whose metadata was lost) or of unknown incarnation is kept.
+	dataDir := m.streamDataDir(protoStream.Name)
+	_, statErr := os.Stat(dataDir)
+	newDir := os.IsNotExist(statErr)
+	if !recovered {
+		if marker, ok, err := readStreamMarker(dataDir); err == nil && ok && marker != protoStream.CreationTimestamp {
+			m.logger.Infof("Removing data of another incarnation of stream %s", protoStream.Name)
+			if err := os.RemoveAll(dataDir); err != nil {
+				return nil, errors.Wrap(err, "failed to remove stale stream data")
+			}
+			newDir = true
+		}
+	}
+
 	config := protoStream.GetConfig()
 	creationTime := time.Unix(0, protoStream.CreationTimestamp)
 	stream := newStream(protoStream.Name, protoStream.Subject, config, creationTime, m.config)
@@ -1159,6 +1175,12 @@ func (m *metadataAPI) AddStream(protoStream *proto.Stream, recovered bool, epoch
 		if err := m.addPartition(stream, partition, recovered, config); err != nil {
 			m.removeStream(stream, epoch)
 			return nil, err
+		}
+	}
+
+	if newDir {
+		if err := writeStreamMarker(dataDir, protoStream.CreationTimestamp); err != nil {
+			m.logger.Warnf("Failed to record the incarnation of stream %s's data: %v", protoStream.Name, err)
 		}
 	}
 
@@ -1173,6 +1195,38 @@ func (m *metadataAPI) AddStream(protoStream *proto.Stream, recovered bool, epoch
 	m.stats.Unlock()
 
 	return stream, nil
+}
+
+// resetStreamData replaces the data of the stream's partitions with empty logs
+// (it's of another incarnation of the stream). The partitions must not be
+// started yet; the new ones are recovered (started when recovery finishes).
+func (m *metadataAPI) resetStreamData(stream *stream) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	partitions := stream.GetPartitions()
+	protos := make([]*proto.Partition, 0, len(partitions))
+	for _, p := range partitions {
+		protos = append(protos, p.snapshotProto())
+	}
+	if err := stream.Close(); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(m.streamDataDir(stream.GetName())); err != nil {
+		return err
+	}
+	for _, protoPartition := range protos {
+		p, err := m.newPartition(protoPartition, true, stream.GetConfig())
+		if err != nil {
+			return err
+		}
+		stream.SetPartition(protoPartition.Id, p)
+		if protoPartition.Paused {
+			if err := p.Pause(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *metadataAPI) addPartition(stream *stream, protoPartition *proto.Partition, recovered bool, config *proto.StreamConfig) error {

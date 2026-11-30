@@ -134,8 +134,11 @@ func TestRuntimeSnapshotInstallStartsPartitions(t *testing.T) {
 	require.NotNil(t, getPartitionLeader(t, 10*time.Second, "bar", 0, s1, s2))
 	_, err = client.Publish(ctx, "bar", []byte("recreated"), lift.AckPolicyLeader())
 	require.NoError(t, err)
-	leader := getMetadataLeader(t, 10*time.Second, s1, s2)
-	require.NoError(t, leader.getRaft().Snapshot().Error())
+	// Compact both logs: whichever leads when s3 returns must send a
+	// snapshot.
+	waitForPartition(t, 10*time.Second, "new", 0, s1, s2)
+	require.NoError(t, s1.getRaft().Snapshot().Error())
+	require.NoError(t, s2.getRaft().Snapshot().Error())
 
 	s3 = runServerWithConfig(t, s3Config)
 	defer s3.Stop()
@@ -252,10 +255,12 @@ func TestSnapshotInstallDuringReplayKeepsRecreatedStream(t *testing.T) {
 	marker := filepath.Join(s3Config.DataDir, "streams", "bar", "marker")
 	require.NoError(t, os.WriteFile(marker, nil, 0o600))
 
-	// Compact the leader's log past what s3 has.
+	// Compact both logs past what s3 has: whichever leads when s3 returns
+	// must send a snapshot.
 	require.NoError(t, client.CreateStream(ctx, "other", "other"))
-	leader := getMetadataLeader(t, 10*time.Second, s1, s2)
-	require.NoError(t, leader.getRaft().Snapshot().Error())
+	waitForPartition(t, 10*time.Second, "other", 0, s1, s2)
+	require.NoError(t, s1.getRaft().Snapshot().Error())
+	require.NoError(t, s2.getRaft().Snapshot().Error())
 
 	s3 = runServerWithConfig(t, s3Config)
 	defer s3.Stop()
@@ -263,4 +268,129 @@ func TestSnapshotInstallDuringReplayKeepsRecreatedStream(t *testing.T) {
 	require.NotEqual(t, "0", s3.getRaft().Stats()["last_snapshot_index"])
 	_, err = os.Stat(marker)
 	require.NoError(t, err, "data of the recreated stream removed")
+}
+
+// createStreamLog returns a Raft command entry creating a stream this server
+// ("z") doesn't replicate.
+func createStreamLog(t *testing.T, name string, index, term uint64) *raft.Log {
+	data, err := (&proto.RaftLog{Op: proto.Op_CREATE_STREAM, CreateStreamOp: &proto.CreateStreamOp{
+		Stream: &proto.Stream{Name: name, Subject: name, CreationTimestamp: 1, Partitions: []*proto.Partition{{
+			Stream: name, Subject: name, Replicas: []string{"a"}, Isr: []string{"a"}, Leader: "a"}}},
+	}}).Marshal()
+	require.NoError(t, err)
+	return &raft.Log{Index: index, Term: term, Type: raft.LogCommand, Data: data}
+}
+
+// Ensure entries recorded at startup are replayed as recovered and the last
+// one finishes replay, while an entry that isn't recorded (it replaced the
+// recorded tail) finishes replay before it's applied, as a new entry.
+func TestApplyReplaysOnlyRecordedEntries(t *testing.T) {
+	s, _ := newCommitSafetyServer(t)
+	s.recovery = recoveryState{active: true, recorded: true, until: 12,
+		entries: []recoveryEntry{{10, 1}, {11, 1}, {12, 1}}}
+
+	s.Apply(createStreamLog(t, "r1", 10, 1))
+	require.True(t, s.recovery.active)
+	require.True(t, s.metadata.GetPartition("r1", 0).recovered)
+
+	// Index 11 was overwritten in term 2: everything from it on is new.
+	s.Apply(createStreamLog(t, "n1", 11, 2))
+	require.False(t, s.recovery.active)
+	require.False(t, s.metadata.GetPartition("n1", 0).recovered)
+	require.False(t, s.metadata.GetPartition("r1", 0).recovered, "recovered partition not started")
+
+	// The last recorded entry finishes replay once applied.
+	s.recovery = recoveryState{active: true, recorded: true, until: 21,
+		entries: []recoveryEntry{{20, 1}, {21, 1}}}
+	s.Apply(createStreamLog(t, "r2", 20, 1))
+	require.True(t, s.recovery.active)
+	s.Apply(createStreamLog(t, "r3", 21, 1))
+	require.False(t, s.recovery.active)
+	require.False(t, s.metadata.GetPartition("r2", 0).recovered)
+	require.False(t, s.metadata.GetPartition("r3", 0).recovered)
+}
+
+// Ensure no snapshot is taken mid-replay (deletions are pending).
+func TestSnapshotRefusedDuringReplay(t *testing.T) {
+	s, _ := newCommitSafetyServer(t)
+	s.recovery.active = true
+	_, err := s.Snapshot()
+	require.Error(t, err)
+	s.recovery.active = false
+	_, err = s.Snapshot()
+	require.NoError(t, err)
+}
+
+// Ensure installing a snapshot again after a failed attempt (metadata lost or
+// partial) keeps the data of the snapshot's streams.
+func TestSnapshotInstallRetryKeepsData(t *testing.T) {
+	defer cleanupStorage(t)
+	config := getTestConfig("a", true, 5050)
+	s1 := runServerWithConfig(t, config)
+	defer s1.Stop()
+	getMetadataLeader(t, 10*time.Second, s1)
+	client, err := lift.Connect([]string{"localhost:5050"})
+	require.NoError(t, err)
+	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	_, err = client.Publish(context.Background(), "foo", []byte("m"), lift.AckPolicyAll())
+	require.NoError(t, err)
+	client.Close()
+
+	snap, err := s1.Snapshot()
+	require.NoError(t, err)
+	s1.fsmMu.Lock()
+	require.NoError(t, s1.metadata.Reset()) // As a failed attempt leaves it
+	require.NoError(t, s1.installSnapshot(snap.(*fsmSnapshot).MetadataSnapshot))
+	s1.fsmMu.Unlock()
+	require.Equal(t, int64(0), s1.metadata.GetPartition("foo", 0).log.NewestOffset())
+}
+
+// Ensure a restart removes stream data that doesn't belong to the metadata:
+// data of another incarnation of a stream is reset, and directories of
+// streams that don't exist are removed. A new stream doesn't reuse data of
+// another incarnation either.
+func TestRestartReconcilesStreamData(t *testing.T) {
+	defer cleanupStorage(t)
+	config := getTestConfig("a", true, 5050)
+	s1 := runServerWithConfig(t, config)
+	getMetadataLeader(t, 10*time.Second, s1)
+	client, err := lift.Connect([]string{"localhost:5050"})
+	require.NoError(t, err)
+	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "keep", "keep"))
+	for _, name := range []string{"foo", "keep"} {
+		_, err = client.Publish(context.Background(), name, []byte("m"), lift.AckPolicyAll())
+		require.NoError(t, err)
+	}
+	client.Close()
+	require.NoError(t, s1.Stop())
+
+	streams := filepath.Join(config.DataDir, "streams")
+	require.NoError(t, writeStreamMarker(filepath.Join(streams, "foo"), 42)) // Another incarnation
+	require.NoError(t, os.MkdirAll(filepath.Join(streams, "orphan", "0"), 0o755))
+	require.NoError(t, writeStreamMarker(filepath.Join(streams, "bar"), 42))
+	require.NoError(t, os.WriteFile(filepath.Join(streams, "bar", "junk"), nil, 0o600))
+
+	s1 = runServerWithConfig(t, config)
+	defer s1.Stop()
+	waitForStarted(t, s1, "foo", 0)
+	require.Equal(t, int64(-1), s1.metadata.GetPartition("foo", 0).log.NewestOffset())
+	require.Equal(t, int64(0), waitForStarted(t, s1, "keep", 0).log.NewestOffset())
+	_, err = os.Stat(filepath.Join(streams, "orphan"))
+	require.True(t, os.IsNotExist(err), "orphan kept")
+	ts, ok, err := readStreamMarker(filepath.Join(streams, "foo"))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, creationTimestamp(s1.metadata.GetStream("foo")), ts)
+
+	// bar's directory is gone after the restart (not a stream); recreate it
+	// as left by a failure, then create the stream.
+	require.NoError(t, writeStreamMarker(filepath.Join(streams, "bar"), 42))
+	require.NoError(t, os.WriteFile(filepath.Join(streams, "bar", "junk"), nil, 0o600))
+	client, err = lift.Connect([]string{"localhost:5050"})
+	require.NoError(t, err)
+	defer client.Close()
+	require.NoError(t, client.CreateStream(context.Background(), "bar", "bar"))
+	_, err = os.Stat(filepath.Join(streams, "bar", "junk"))
+	require.True(t, os.IsNotExist(err), "new stream reused another incarnation's data")
 }

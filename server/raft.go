@@ -431,13 +431,13 @@ func (s *Server) detectBootstrapMisconfig() {
 	}
 }
 
-// createRaftNode creates and starts an embedded Raft node for replicating
-// cluster metadata. It returns a bool indicating if the Raft node had existing
-// state that was loaded.
 // testRaftTrailingLogs, if set, is the number of Raft log entries kept after
 // a snapshot (tests use it to make lagging servers install snapshots).
 var testRaftTrailingLogs uint64
 
+// createRaftNode creates and starts an embedded Raft node for replicating
+// cluster metadata. It returns a bool indicating if the Raft node had existing
+// state that was loaded.
 func (s *Server) createRaftNode() (*raftNode, bool, error) {
 	path := filepath.Join(s.config.DataDir, "raft")
 
@@ -551,11 +551,10 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 	// Finish replaying the metadata the server started with if no applied
 	// entry does (see recoveryState.caughtUp).
 	s.fsmMu.Lock()
-	replaying := s.recovery.active
-	s.fsmMu.Unlock()
-	if replaying {
-		s.startGoroutine(func() { s.watchRecovery(raftNode) })
+	if s.recovery.active && s.recovery.recorded {
+		s.watchRecovery()
 	}
+	s.fsmMu.Unlock()
 
 	// Handle requests to join the cluster.
 	subj := fmt.Sprintf("%s.join", s.baseMetadataRaftSubject())

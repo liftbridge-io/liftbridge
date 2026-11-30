@@ -78,6 +78,13 @@ func (s *Server) Apply(l *raft.Log) interface{} {
 			r.until = lastCommittedLog.Index
 		}
 	}
+	if r.active && r.recorded && !r.isRecorded(l.Index, l.Term) {
+		// Not an entry the server started with (they're done, or were
+		// overwritten): it's new, so replay is over.
+		if err := s.finishRecovery(r.applied); err != nil {
+			s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
+		}
+	}
 	recovered := r.active
 	if recovered && !r.logging {
 		s.logger.Debug("fsm: Replaying Raft log...")
@@ -88,7 +95,7 @@ func (s *Server) Apply(l *raft.Log) interface{} {
 		// streams and consumer groups and delete tombstoned streams.
 		defer func() {
 			if err := s.finishRecovery(l.Index); err != nil {
-				panic(fmt.Sprintf("failed to recover from Raft log: %v", err))
+				s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
 			}
 		}()
 	}
@@ -271,11 +278,7 @@ func (s *Server) startedRecovery() {
 	}
 }
 
-// finishedRecovery should be called when the FSM has finished replaying any
-// unapplied log entries. This will start any stream partitions and consumer
-// groups recovered during the replay and delete any tombstoned streams. It
-// returns the number of streams which had partitions that were recovered and
-// the number of consumer groups that were recovered.
+// stoppedRecoveryLogging undoes startedRecovery's logging changes.
 func (s *Server) stoppedRecoveryLogging() {
 	s.recovery.logging = false
 	if s.config.LogRecovery {
@@ -288,18 +291,27 @@ func (s *Server) stoppedRecoveryLogging() {
 	}
 }
 
-// finishedRecovery starts recovered partitions and consumer groups and deletes
-// tombstoned streams. A partition that fails to start doesn't stop the others;
-// the first error is returned (calling it again retries the partitions still
-// recovered).
-func (s *Server) finishedRecovery(epoch uint64) (int, int, error) {
+// finishedRecovery deletes tombstoned streams, makes stream data on disk match
+// the metadata if reconcile is set (see reconcileStreamData), and starts
+// recovered partitions and consumer groups. A failure doesn't stop the rest;
+// the first error is returned (calling it again retries what's left).
+func (s *Server) finishedRecovery(epoch uint64, reconcile bool) (int, int, error) {
 	var firstErr error
+	for _, stream := range s.metadata.GetStreams() {
+		if stream.IsTombstoned() {
+			if err := s.metadata.RemoveTombstonedStream(stream, epoch); err != nil && firstErr == nil {
+				firstErr = errors.Wrap(err, "failed to delete tombstoned stream")
+			}
+		}
+	}
+	if reconcile && firstErr == nil {
+		if err := s.reconcileStreamData(); err != nil {
+			firstErr = err
+		}
+	}
 	recoveredStreams := make(map[string]struct{})
 	for _, stream := range s.metadata.GetStreams() {
 		if stream.IsTombstoned() {
-			if err := s.metadata.RemoveTombstonedStream(stream, epoch); err != nil {
-				return 0, 0, errors.Wrap(err, "failed to delete tombstoned stream")
-			}
 			continue
 		}
 		for _, partition := range stream.GetPartitions() {
@@ -373,6 +385,12 @@ func (f *fsmSnapshot) Release() {}
 func (s *Server) Snapshot() (raft.FSMSnapshot, error) {
 	s.fsmMu.Lock()
 	defer s.fsmMu.Unlock()
+	if s.recovery.active {
+		// Mid-replay metadata isn't settled (deletions are pending, so
+		// their effects, e.g. on consumer groups, are missing): Raft
+		// retries later.
+		return nil, errors.New("metadata recovery in progress")
+	}
 	var (
 		streams      = s.metadata.GetStreams()
 		groups       = s.metadata.GetConsumerGroups()

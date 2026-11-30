@@ -129,12 +129,20 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   commit index a new metadata leader reports, which can be stale, so a
   replayed stream deletion could remove the data of the stream recreated after
   it), and starts the partitions once those entries are applied or were
-  overwritten. A snapshot installed at runtime removes the data of streams it
-  doesn't have (or that were recreated meanwhile) and starts its partitions;
-  this server's partitions in it are fenced as after a restart (#487).
-  Snapshots no longer include streams deleted during a replay. If the latest
-  snapshot can't be read, the server now fails to start instead of falling
-  back to an older one (which would skip the entries in between).
+  overwritten (an entry that replaced them is applied as new). A snapshot
+  installed at runtime starts its partitions too; this server's partitions in
+  it are fenced as after a restart (#487), and a failure to start them is
+  retried instead of making Raft send the snapshot again.
+  Each stream's data directory now records which incarnation of the stream it
+  holds (`.stream`, the stream's creation time). When replay finishes or a
+  snapshot is installed, data of another incarnation (a stream deleted and
+  recreated while this server was down, or before it applied the change) is
+  reset and directories of streams that no longer exist are removed; a new
+  stream doesn't reuse another incarnation's data either. Directories written
+  by earlier versions have no record and are kept as before. No snapshot is
+  taken mid-replay. If the latest snapshot can't be opened or decoded, the
+  server now fails to start instead of falling back to an older one (which
+  would skip the entries in between).
 - **A restarted partition leader no longer continues its leader epoch**
   ([#487](https://github.com/liftbridge-io/liftbridge/issues/487)): a server
   that led a partition and restarted (a crash or power loss, or a stop whose

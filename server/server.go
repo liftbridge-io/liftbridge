@@ -64,7 +64,7 @@ type authzEnforcer struct {
 // RunServerWithConfig.
 type Server struct {
 	started            int32  // Atomic: Start completed
-	startupRaftIndex   uint64 // Atomic: last index of the local Raft log when the server started
+	startupRaftIndex   uint64 // Atomic: leader epochs this server may have led with state it no longer has (Raft log end at startup, raised by snapshot installs)
 	fencesMu           sync.Mutex
 	fences             map[fenceKey]struct{} // Leader epochs being fenced (see fenceRestartedLeader)
 	fenceSlots         chan struct{}         // Limits concurrent fence attempts
