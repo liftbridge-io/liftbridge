@@ -2,27 +2,28 @@
 ---
 [![Build][Build-Status-Image]][Build-Status-Url] [![License][License-Image]][License-Url] [![ReportCard][ReportCard-Image]][ReportCard-Url] [![Go Version](https://img.shields.io/badge/go-1.25.6-blue)](https://go.dev/)
 
-Liftbridge is a streaming and pipeline engine for [Arc](https://github.com/basekick-labs/arc)
-and the lakehouse. It ingests events into durable, replicated streams and moves
-them to Arc, S3, Iceberg and other destinations through native pipelines and
-open source sinks. It's a single binary written in Go: no JVM, no ZooKeeper,
-nothing else to run.
+Liftbridge is an open source streaming and pipeline engine. It ingests events
+into durable, replicated streams and moves them where they need to go through
+native pipelines and connectors: lakehouses, object storage, databases and
+analytics engines. Every connector is open source and free: no enterprise
+tier, no license keys for the integrations other platforms sell. It's a single
+binary written in Go: no JVM, no ZooKeeper, nothing else to run.
 
 **Status:** the streaming core (partitioned, replicated streams, consumer
 groups, retention and compaction) is what ships today. Native pipelines and
-the first sinks are in development; see [where it's going](#where-its-going).
+the first connectors are in development; see [where it's going](#where-its-going).
 
 ## Why Liftbridge
 
-- **One binary, from ingest to the lakehouse.** Durable streams, processing
-  and delivery in the same process, instead of a broker plus a connector
-  cluster plus glue.
+- **One binary, from ingest to destination.** Durable streams, processing
+  and delivery in the same process, instead of a broker plus a separate
+  connector cluster plus glue.
 - **Durable and replicated.** Kafka-style partitioned commit logs with
   in-sync replica sets, leader epochs and acknowledgement policies up to "all
   replicas". Logs are made durable on disk at every segment boundary and
   flushed periodically, and recover cleanly after crashes and power loss.
-- **Open sinks.** Every sink is open source, and contributions of new ones are
-  welcome.
+- **Connectors for free.** Every connector is open source, with no paid tier
+  behind it, and contributions of new ones are welcome.
 - **Simple to operate.** No external coordination service: cluster metadata is
   replicated with Raft, and messaging runs on an embedded NATS server.
   Graceful shutdowns hand off partition leadership so clients don't wait for
@@ -45,7 +46,9 @@ the first sinks are in development; see [where it's going](#where-its-going).
 
 - **Native pipelines:** inputs, processors and outputs, defined and run inside
   Liftbridge.
-- **Sinks:** Arc first, then S3 (Parquet), Iceberg and more, all open source.
+- **Connectors:** sinks and sources, all open source. The first sinks are
+  [Arc](https://github.com/basekick-labs/arc), S3 (Parquet) and Iceberg, with
+  more to follow from us and the community.
 - **NATS as an internal detail:** embedded on every node, with nothing to run
   or configure separately.
 - **Throughput:** leader-aware routing, batch-first produce and backpressure.
@@ -106,7 +109,7 @@ for its origins.
 
 - [Discord](https://discord.gg/nxnWfUxsdm)
 - [Issues](https://github.com/liftbridge-io/liftbridge/issues): bugs, ideas and
-  sink proposals
+  connector proposals
 
 [License-Url]: https://www.apache.org/licenses/LICENSE-2.0
 [License-Image]: https://img.shields.io/badge/License-Apache2-blue.svg

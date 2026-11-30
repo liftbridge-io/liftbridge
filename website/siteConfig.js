@@ -15,7 +15,7 @@ const users = [
 
 const siteConfig = {
   title: 'LIFTBRIDGE', // Title for your website.
-  tagline: 'Streaming and pipeline engine for Arc and the lakehouse',
+  tagline: 'Open source streaming and pipeline engine',
   url: 'https://liftbridge-io.github.io', // Your website URL
   baseUrl: '/', // Base URL for your project */
   // For github.io type URLs, you would set the url and baseUrl like:

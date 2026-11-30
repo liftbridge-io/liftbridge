@@ -111,12 +111,12 @@ class Index extends React.Component {
       <Block layout="threeColumn" align="center">
         {[
           {
-            content: 'Ingest into durable streams and deliver them to Arc, S3, ' +
-                     'Iceberg and other destinations with native pipelines and ' +
-                     'open source sinks, in the same binary (in development).<br><br>',
+            content: 'Ingest into durable streams and deliver them anywhere with ' +
+                     'native pipelines and connectors, in the same binary. Every ' +
+                     'connector is open source and free (in development).<br><br>',
             image: `${baseUrl}img/nats.png`,
             imageAlign: 'top',
-            title: 'Pipelines and Sinks',
+            title: 'Pipelines and Connectors',
           },
           {
             content: 'Stream replication provides high availability and durability ' +
