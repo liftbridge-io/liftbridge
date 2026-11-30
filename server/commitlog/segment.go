@@ -98,6 +98,7 @@ func newSegment(path string, baseOffset, maxBytes int64, isNew bool, suffix stri
 	if isNew && exists(s.logPath()) {
 		return nil, ErrSegmentExists
 	}
+	fsOp("create", s.logPath())
 	log, err := os.OpenFile(s.logPath(), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644)
 	if err != nil {
 		return nil, errors.Wrap(err, "open file failed")
@@ -396,6 +397,11 @@ func (s *segment) close() error {
 	if s.closed {
 		return nil
 	}
+	// The log before the index: a cleanly closed index vouches for the log
+	// (see recover), so it must not reach the disk first.
+	if err := syncFile(s.log); err != nil {
+		return err
+	}
 	if err := s.log.Close(); err != nil {
 		return err
 	}
@@ -405,6 +411,32 @@ func (s *segment) close() error {
 	s.closed = true
 	s.seal()
 	return nil
+}
+
+// Sync makes the segment's data durable: its log, then its index (the index
+// vouches for the log, see recover). It returns ErrSegmentClosed if the
+// segment was closed (closing syncs it).
+func (s *segment) Sync() error {
+	s.RLock()
+	defer s.RUnlock()
+	if s.closed {
+		return ErrSegmentClosed
+	}
+	if err := syncFile(s.log); err != nil {
+		return err
+	}
+	return s.Index.Sync()
+}
+
+// SyncLog makes the segment's log durable. It returns ErrSegmentClosed if the
+// segment was closed (closing syncs it).
+func (s *segment) SyncLog() error {
+	s.RLock()
+	defer s.RUnlock()
+	if s.closed {
+		return ErrSegmentClosed
+	}
+	return syncFile(s.log)
 }
 
 // Cleaned creates a cleaned segment for this segment.
@@ -429,10 +461,16 @@ func (s *segment) Replace(old *segment) error {
 	if err := s.close(); err != nil {
 		return err
 	}
+	fsOp("rename", s.logPath())
 	if err := os.Rename(s.logPath(), old.logPath()); err != nil {
 		return err
 	}
+	fsOp("rename", s.indexPath())
 	if err := os.Rename(s.indexPath(), old.indexPath()); err != nil {
+		return err
+	}
+	// Make the renames durable: until then the old files may come back.
+	if err := syncDir(s.path); err != nil {
 		return err
 	}
 	s.suffix = ""
@@ -510,6 +548,7 @@ func (s *segment) Delete() error {
 	s.Lock()
 	defer s.Unlock()
 	if exists(s.log.Name()) {
+		fsOp("unlink", s.log.Name())
 		if err := os.Remove(s.log.Name()); err != nil {
 			return err
 		}

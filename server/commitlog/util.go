@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/pkg/errors"
 )
 
 // findSegment returns the first segment whose next assignable offset is
@@ -92,4 +94,41 @@ func removeSegmentFiles(path string, baseOffset int64, suffix string) error {
 		}
 	}
 	return nil
+}
+
+// syncFile makes the file's data durable. A failure is reported as fatal by
+// callers: after a failed fsync the kernel may have dropped the dirty pages,
+// so retrying could report success for lost data.
+func syncFile(f *os.File) error {
+	fsOp("sync", f.Name())
+	if err := f.Sync(); err != nil {
+		return errors.Wrapf(err, "fsync of %s failed", f.Name())
+	}
+	return nil
+}
+
+// syncDir makes the directory's entries (created, renamed and removed files)
+// durable.
+func syncDir(path string) error {
+	fsOp("dirsync", path)
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return errors.Wrapf(err, "fsync of directory %s failed", path)
+	}
+	return nil
+}
+
+// fsOpHook, if set, is called before each file operation that matters for
+// durability: "create", "sync", "dirsync", "rename", "unlink", "checkpoint"
+// (tests check their order).
+var fsOpHook func(op, path string)
+
+func fsOp(op, path string) {
+	if fsOpHook != nil {
+		fsOpHook(op, path)
+	}
 }

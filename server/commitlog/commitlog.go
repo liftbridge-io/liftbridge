@@ -4,6 +4,7 @@ package commitlog
 import (
 	"io"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -53,6 +54,10 @@ type commitLog struct {
 	deleted          bool
 	cleanMu          sync.Mutex // Serializes Clean
 	appendMu         sync.Mutex // Serializes appends with segment rolls
+	checkpointMu     sync.Mutex // Serializes flushes and HW checkpoints (taken before mu)
+	writeGen         uint64     // Atomic: bumped by every write to the log
+	syncedGen        uint64     // writeGen at the last flush (guarded by checkpointMu)
+	checkpointedHW   int64      // HW in the checkpoint file (guarded by checkpointMu)
 	truncatedBelow   int64      // Lowest offset truncated since the current compaction run started (guarded by mu)
 	Options
 }
@@ -69,7 +74,8 @@ type Options struct {
 	Compact              bool          // Run compaction on log clean
 	CompactMaxGoroutines int           // Max number of goroutines to use in a log compaction
 	CleanerInterval      time.Duration // Frequency to enforce retention policy
-	HWCheckpointInterval time.Duration // Frequency to checkpoint HW to disk
+	HWCheckpointInterval time.Duration // Frequency to checkpoint HW to disk (and flush the log)
+	FlushInterval        time.Duration // Frequency to flush (fsync) the log, if shorter than HWCheckpointInterval
 	ConcurrencyControl   bool          // Optimistic Concurrency Control
 	Logger               logger.Logger
 
@@ -162,7 +168,7 @@ func New(opts Options) (CommitLog, error) {
 		return nil, err
 	}
 
-	go l.checkpointHWLoop()
+	go l.flushLoop()
 	go l.cleanerLoop()
 
 	return l, nil
@@ -225,6 +231,7 @@ func (l *commitLog) open() error {
 				return errors.Wrap(err, "parse high watermark file failed")
 			}
 			l.hw = hw
+			l.checkpointedHW = hw
 		}
 	}
 	// Make each segment's log and index agree after an unclean shutdown.
@@ -258,7 +265,7 @@ func (l *commitLog) open() error {
 		l.hw = newest
 		// Persist it now: if the process died before the next checkpoint,
 		// the next open wouldn't truncate anything and would keep the old HW.
-		if err := l.checkpointHW(); err != nil {
+		if err := l.writeHWCheckpoint(l.hw); err != nil {
 			return errors.Wrap(err, "failed to checkpoint high watermark")
 		}
 	}
@@ -348,6 +355,7 @@ func (l *commitLog) append(segment *segment, ms []byte, entries []*entry) ([]int
 		prevOffset = entry.Offset
 		offsets[i] = entry.Offset
 	}
+	atomic.AddUint64(&l.writeGen, 1)
 	return offsets, nil
 }
 
@@ -579,21 +587,24 @@ func (l *commitLog) close() error {
 		return nil
 	default:
 	}
-	if err := l.checkpointHW(); err != nil {
-		return err
-	}
 	close(l.closed)
+	// Segments sync their data as they close: then the HW checkpoint.
 	for _, segment := range l.segments {
 		if err := segment.Close(); err != nil {
 			return err
 		}
 	}
-	return nil
+	if l.deleted {
+		return nil
+	}
+	return l.writeHWCheckpoint(l.hw)
 }
 
 // Close closes each log segment file and stops the background goroutine
 // checkpointing the high watermark to disk.
 func (l *commitLog) Close() error {
+	l.checkpointMu.Lock()
+	defer l.checkpointMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -603,6 +614,8 @@ func (l *commitLog) Close() error {
 // Delete closes the log and removes all data associated with it from the
 // filesystem.
 func (l *commitLog) Delete() error {
+	l.checkpointMu.Lock()
+	defer l.checkpointMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -735,6 +748,13 @@ func (l *commitLog) Truncate(offset int64) error {
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&l.vActiveSegment)),
 		unsafe.Pointer(activeSegment))
 	l.segments = segments
+	atomic.AddUint64(&l.writeGen, 1)
+	// The removed and replaced files must be durable before the leader epoch
+	// checkpoint says the log ends here: if they came back after a power
+	// loss, their (divergent) messages would be taken for the new epoch's.
+	if err := syncDir(l.Path); err != nil {
+		panic(errors.Wrap(err, "failed to make log truncation durable"))
+	}
 	return l.leaderEpochCache.ClearLatest(offset)
 }
 
@@ -797,6 +817,16 @@ func (l *commitLog) checkAndPerformSplit() (bool, error) {
 		if !activeSegment.CheckSplit(l.MaxSegmentAge) {
 			return false, nil
 		}
+		// The old segment's data must be durable before a newer segment
+		// exists: after a power loss, only the last segment may be
+		// incomplete (see segment.recover). Callers hold appendMu, so it gets
+		// no writes meanwhile; a truncation may close or replace it.
+		if err := activeSegment.Sync(); err != nil {
+			if errors.Cause(err) == ErrSegmentClosed {
+				continue
+			}
+			panic(errors.Wrap(err, "failed to sync segment before rolling"))
+		}
 		if err := l.split(activeSegment); err != nil {
 			// ErrSegmentExists indicates another thread has already performed
 			// the segment split, so reload the new active segment and check
@@ -807,6 +837,11 @@ func (l *commitLog) checkAndPerformSplit() (bool, error) {
 			return false, err
 		}
 		activeSegment.Seal()
+		// Make the new segment's file durable (a later segment must not
+		// survive a power loss without it).
+		if err := syncDir(l.Path); err != nil {
+			panic(errors.Wrap(err, "failed to sync log directory after rolling"))
+		}
 		return true, nil
 	}
 }
@@ -1020,44 +1055,94 @@ func (l *commitLog) clearEarliestEpochs() error {
 	return l.leaderEpochCache.ClearEarliest(l.segments[0].BaseOffset)
 }
 
-func (l *commitLog) checkpointHWLoop() {
-	ticker := time.NewTicker(l.HWCheckpointInterval)
+// flushLoop periodically makes the log durable (see flush), every
+// FlushInterval if set and shorter than HWCheckpointInterval.
+func (l *commitLog) flushLoop() {
+	interval := l.HWCheckpointInterval
+	if l.FlushInterval > 0 && l.FlushInterval < interval {
+		interval = l.FlushInterval
+	}
+	// Logs opened together (e.g. at startup) don't flush in phase.
+	select {
+	case <-time.After(time.Duration(rand.Int63n(int64(interval)))):
+	case <-l.closed:
+		return
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		if err := l.flush(); err != nil {
+			panic(errors.Wrap(err, "failed to flush log"))
+		}
 		select {
 		case <-ticker.C:
 		case <-l.closed:
 			return
 		}
-		l.mu.RLock()
-		if l.deleted {
-			l.mu.RUnlock()
-			return
-		}
-		if err := l.checkpointHW(); err != nil {
-			panic(errors.Wrap(err, "failed to checkpoint high watermark"))
-		}
-		l.mu.RUnlock()
 	}
+}
+
+// flush syncs the active segment's log if it was written since the last
+// flush, then checkpoints the HW if it changed since the last checkpoint. The
+// sync runs outside the log lock (appends and HW updates go on meanwhile).
+func (l *commitLog) flush() error {
+	l.checkpointMu.Lock()
+	defer l.checkpointMu.Unlock()
+	l.mu.RLock()
+	if l.IsClosed() {
+		l.mu.RUnlock()
+		return nil
+	}
+	var (
+		hw      = l.hw
+		segment = l.activeSegment()
+		gen     = atomic.LoadUint64(&l.writeGen)
+	)
+	l.mu.RUnlock()
+	if gen != l.syncedGen {
+		if err := segment.SyncLog(); err != nil {
+			if errors.Cause(err) == ErrSegmentClosed {
+				return nil // Rolled (synced) or replaced meanwhile: next time
+			}
+			return err
+		}
+		l.syncedGen = gen
+	}
+	if hw != l.checkpointedHW {
+		return l.writeHWCheckpoint(hw)
+	}
+	return nil
+}
+
+// writeHWCheckpoint writes the given HW to the checkpoint file. A lower one is
+// made durable right away (directory sync): an older, higher one surviving a
+// power loss could count messages as committed that aren't. Must hold
+// checkpointMu.
+func (l *commitLog) writeHWCheckpoint(hw int64) error {
+	file := filepath.Join(l.Path, hwFileName)
+	fsOp("checkpoint", file)
+	if err := atomic_file.WriteFile(file, strings.NewReader(strconv.FormatInt(hw, 10))); err != nil {
+		return err
+	}
+	if hw < l.checkpointedHW {
+		if err := syncDir(l.Path); err != nil {
+			return err
+		}
+	}
+	l.checkpointedHW = hw
+	return nil
 }
 
 // CheckpointHW writes the current high watermark to disk now, rather than
 // waiting for the periodic checkpoint. It returns ErrCommitLogClosed if the log
 // is closed.
 func (l *commitLog) CheckpointHW() error {
+	l.checkpointMu.Lock()
+	defer l.checkpointMu.Unlock()
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if l.IsClosed() {
 		return ErrCommitLogClosed
 	}
-	return l.checkpointHW()
-}
-
-func (l *commitLog) checkpointHW() error {
-	var (
-		hw   = l.hw
-		r    = strings.NewReader(strconv.FormatInt(hw, 10))
-		file = filepath.Join(l.Path, hwFileName)
-	)
-	return atomic_file.WriteFile(file, r)
+	return l.writeHWCheckpoint(l.hw)
 }
