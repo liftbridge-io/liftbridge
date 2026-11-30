@@ -5,7 +5,6 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/hako/durafmt"
 	client "github.com/liftbridge-io/liftbridge-api/v2/go"
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -31,6 +29,10 @@ const (
 
 	// DefaultPort is the port to bind to if one is not specified.
 	DefaultPort = 9292
+
+	// DefaultClusterPort is the port the route listener (connections between
+	// Liftbridge nodes) binds to if one is not specified.
+	DefaultClusterPort = 9393
 )
 
 // Config setting defaults.
@@ -127,6 +129,13 @@ const (
 	configClusteringReplicaFetchTimeout     = "clustering.replica.fetch.timeout"
 	configClusteringMinInsyncReplicas       = "clustering.min.insync.replicas"
 	configClusteringReplicationMaxBytes     = "clustering.replication.max.bytes"
+	configClusteringListen                  = "clustering.listen"
+	configClusteringAdvertise               = "clustering.advertise"
+	configClusteringSeeds                   = "clustering.seeds"
+	configClusteringSecret                  = "clustering.secret"
+	configClusteringTLSCert                 = "clustering.tls.cert"
+	configClusteringTLSKey                  = "clustering.tls.key"
+	configClusteringTLSCA                   = "clustering.tls.ca"
 
 	configActivityStreamEnabled          = "activity.stream.enabled"
 	configActivityStreamPublishTimeout   = "activity.stream.publish.timeout"
@@ -198,6 +207,13 @@ var configKeys = map[string]struct{}{
 	configClusteringReplicaFetchTimeout:        {},
 	configClusteringMinInsyncReplicas:          {},
 	configClusteringReplicationMaxBytes:        {},
+	configClusteringListen:                     {},
+	configClusteringAdvertise:                  {},
+	configClusteringSeeds:                      {},
+	configClusteringSecret:                     {},
+	configClusteringTLSCert:                    {},
+	configClusteringTLSKey:                     {},
+	configClusteringTLSCA:                      {},
 	configActivityStreamEnabled:                {},
 	configActivityStreamPublishTimeout:         {},
 	configActivityStreamPublishAckPolicy:       {},
@@ -346,6 +362,25 @@ type ClusteringConfig struct {
 	ReplicaMaxIdleWait     time.Duration
 	MinISR                 int
 	ReplicationMaxBytes    int64
+
+	// Listen is the route listener: the address other Liftbridge nodes
+	// connect to. Every node runs NATS internally and the nodes mesh through
+	// these routes. Port 0 picks a free port.
+	Listen HostPort
+	// Advertise is the route address peers should dial, if it differs from
+	// Listen (NAT, containers).
+	Advertise string
+	// Seeds are route addresses (host:port) of other nodes. Every node should
+	// get the full list; a node's own address is ignored.
+	Seeds []string
+	// Secret authenticates routes between nodes. Required when Listen isn't
+	// on loopback.
+	Secret string
+	// TLSCert, TLSKey and TLSCA enable TLS on routes: encryption and a
+	// certificate chain check against TLSCA on both sides.
+	TLSCert string
+	TLSKey  string
+	TLSCA   string
 }
 
 // ActivityStreamConfig contains settings for controlling activity stream
@@ -397,15 +432,15 @@ type Config struct {
 	TLSClientAuthz       bool
 	TLSClientAuthzModel  string
 	TLSClientAuthzPolicy string
-	NATS                 nats.Options
-	EmbeddedNATS         bool
-	EmbeddedNATSConfig   string
-	Streams              StreamsConfig
-	Clustering           ClusteringConfig
-	ActivityStream       ActivityStreamConfig
-	CursorsStream        CursorsStreamConfig
-	Groups               GroupsConfig
-	Telemetry            TelemetryConfig
+	// deprecatedEmbeddedNATS records that the removed nats.embedded setting
+	// was given; NATS always runs embedded, so it only causes a warning.
+	deprecatedEmbeddedNATS bool
+	Streams                StreamsConfig
+	Clustering             ClusteringConfig
+	ActivityStream         ActivityStreamConfig
+	CursorsStream          CursorsStreamConfig
+	Groups                 GroupsConfig
+	Telemetry              TelemetryConfig
 
 	// DisableSignalHandling stops the server from installing its process-wide
 	// signal handlers (SIGINT/SIGTERM: graceful shutdown then exit, SIGHUP:
@@ -418,14 +453,13 @@ type Config struct {
 // NewDefaultConfig creates a new Config with default settings.
 func NewDefaultConfig() *Config {
 	config := &Config{
-		NATS: nats.GetDefaultOptions(),
 		Port: DefaultPort,
 	}
 	config.LogLevel = uint32(log.InfoLevel)
 	config.BatchMaxMessages = defaultBatchMaxMessages
 	// BatchMaxTime defaults to 0 (no wait)
 	config.MetadataCacheMaxAge = defaultMetadataCacheMaxAge
-	config.NATS.Servers = []string{nats.DefaultURL}
+	config.Clustering.Listen = HostPort{Host: "127.0.0.1", Port: DefaultClusterPort}
 	config.Clustering.ServerID = nuid.Next()
 	config.Clustering.Namespace = DefaultNamespace
 	config.Clustering.ReplicaMaxLagTime = defaultReplicaMaxLagTime
@@ -452,61 +486,6 @@ func NewDefaultConfig() *Config {
 	config.Telemetry.Enabled = defaultTelemetryEnabled
 	config.Telemetry.IntervalSeconds = defaultTelemetryIntervalSeconds
 	return config
-}
-
-// NATSServersString returns a human-readable string representation of the
-// list of NATS servers, with credentials redacted.
-func (c Config) NATSServersString() string {
-	return "[" + redactNATSURLs(c.NATS.Servers) + "]"
-}
-
-// redactNATSURLs redacts each NATS server URL and joins them. An entry can hold
-// a comma (nats.go doesn't split entries), which is ambiguous: several URLs,
-// or a comma inside a password or token. So an entry with a comma and any
-// userinfo is redacted whole.
-func redactNATSURLs(servers []string) string {
-	redacted := make([]string, 0, len(servers))
-	for _, entry := range servers {
-		if strings.Contains(entry, ",") && strings.Contains(entry, "@") {
-			redacted = append(redacted, "<redacted>")
-			continue
-		}
-		for _, u := range strings.Split(entry, ",") {
-			if u = strings.TrimSpace(u); u != "" {
-				redacted = append(redacted, redactNATSURL(u))
-			}
-		}
-	}
-	return strings.Join(redacted, ", ")
-}
-
-// redactNATSURL returns a NATS server URL safe to log: any userinfo
-// (user:password, or a bare token in the user position) becomes "redacted",
-// and the query and fragment are dropped.
-// Like nats.go, a URL without a scheme is read as nats://, otherwise
-// "user:pass@host:4222" would parse with no userinfo. Anything that doesn't
-// parse, or still has an '@' outside the userinfo, is fully redacted.
-func redactNATSURL(raw string) string {
-	s := strings.TrimSpace(raw)
-	if !strings.Contains(s, "://") {
-		s = "nats://" + s
-	}
-	u, err := url.Parse(s)
-	if err != nil {
-		return "<redacted>"
-	}
-	hadUser := u.User != nil
-	if hadUser {
-		u.User = url.User("redacted")
-	}
-	// NATS doesn't use these; drop them in case they carry anything.
-	u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = "", "", "", false
-	out := u.String()
-	ats := strings.Count(out, "@")
-	if (hadUser && ats != 1) || (!hadUser && ats != 0) {
-		return "<redacted>"
-	}
-	return out
 }
 
 // validateAuthz checks that client authorization has everything it needs:
@@ -770,65 +749,31 @@ func NewConfig(configFile string) (*Config, error) { // nolint: gocyclo
 
 // parseNATSConfig parses the `nats` section of a config file and populates the
 // given nats.Options.
+// removedNATSSettings were removed when NATS became internal: every node runs
+// it embedded and nodes connect through clustering.listen and
+// clustering.seeds. Setting one fails startup rather than being ignored, since
+// it would otherwise change silently what a node connects to.
+var removedNATSSettings = []string{
+	configNATSServers, configNATSUser, configNATSPassword,
+	configNATSCert, configNATSKey, configNATSCA, configNATSEmbeddedConfig,
+}
+
+// errRemovedNATSSetting explains a removed NATS setting.
+func errRemovedNATSSetting(setting string) error {
+	return fmt.Errorf("%s was removed: Liftbridge runs NATS internally on every node. "+
+		"Connect nodes with %s and %s (and %s off loopback)",
+		setting, configClusteringListen, configClusteringSeeds, configClusteringSecret)
+}
+
 func parseNATSConfig(config *Config, v *viper.Viper) error {
-	if v.IsSet(configNATSEmbeddedConfig) {
-		config.EmbeddedNATS = true
-		config.EmbeddedNATSConfig = v.GetString(configNATSEmbeddedConfig)
+	for _, setting := range removedNATSSettings {
+		if v.IsSet(setting) {
+			return errRemovedNATSSetting(setting)
+		}
 	}
-
 	if v.IsSet(configNATSEmbedded) {
-		config.EmbeddedNATS = true
+		config.deprecatedEmbeddedNATS = true
 	}
-
-	if v.IsSet(configNATSServers) {
-		servers := v.GetStringSlice(configNATSServers)
-		config.NATS.Servers = servers
-	}
-
-	if v.IsSet(configNATSUser) {
-		config.NATS.User = v.GetString(configNATSUser)
-	}
-
-	if v.IsSet(configNATSPassword) {
-		config.NATS.Password = v.GetString(configNATSPassword)
-	}
-
-	// NATS TLS config
-	// Both Cert and Key must be presented
-
-	if v.IsSet(configNATSCert) && v.IsSet(configNATSKey) {
-
-		// Load cert and key file
-		certFile := v.GetString(configNATSCert)
-		keyFile := v.GetString(configNATSKey)
-
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-		if err != nil {
-			return err
-		}
-
-		tlsConfig := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
-		}
-
-		// Load CACert if available
-		if v.IsSet(configNATSCA) {
-			caFile := v.GetString(configNATSCA)
-			// Load CA cert
-			caCert, err := os.ReadFile(caFile)
-
-			if err != nil {
-				return err
-			}
-			caCertPool := x509.NewCertPool()
-			caCertPool.AppendCertsFromPEM(caCert)
-
-			tlsConfig.RootCAs = caCertPool
-		}
-		config.NATS.TLSConfig = tlsConfig
-	}
-
 	return nil
 }
 
@@ -949,7 +894,167 @@ func parseClusteringConfig(config *Config, v *viper.Viper) error { // nolint: go
 		config.Clustering.ReplicationMaxBytes = v.GetInt64(configClusteringReplicationMaxBytes)
 	}
 
+	if v.IsSet(configClusteringListen) {
+		hp, err := ParseHostPort(v.Get(configClusteringListen), config.Clustering.Listen.Host)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %v", configClusteringListen, err)
+		}
+		config.Clustering.Listen = *hp
+	}
+
+	if v.IsSet(configClusteringAdvertise) {
+		config.Clustering.Advertise = v.GetString(configClusteringAdvertise)
+	}
+
+	if v.IsSet(configClusteringSeeds) {
+		config.Clustering.Seeds = v.GetStringSlice(configClusteringSeeds)
+	}
+
+	if v.IsSet(configClusteringSecret) {
+		config.Clustering.Secret = v.GetString(configClusteringSecret)
+	}
+
+	if v.IsSet(configClusteringTLSCert) {
+		config.Clustering.TLSCert = v.GetString(configClusteringTLSCert)
+	}
+
+	if v.IsSet(configClusteringTLSKey) {
+		config.Clustering.TLSKey = v.GetString(configClusteringTLSKey)
+	}
+
+	if v.IsSet(configClusteringTLSCA) {
+		config.Clustering.TLSCA = v.GetString(configClusteringTLSCA)
+	}
+
 	return nil
+}
+
+// ParseHostPort parses a "host:port" string, or a bare port (number or
+// string), using defaultHost when no host is given.
+func ParseHostPort(value interface{}, defaultHost string) (*HostPort, error) {
+	var str string
+	switch value := value.(type) {
+	case int:
+		str = strconv.Itoa(value)
+	case int64:
+		str = strconv.FormatInt(value, 10)
+	case string:
+		str = value
+	default:
+		return nil, fmt.Errorf("expected host:port, got %v", value)
+	}
+	host, portStr := defaultHost, str
+	if strings.Contains(str, ":") {
+		var err error
+		if host, portStr, err = net.SplitHostPort(str); err != nil {
+			return nil, fmt.Errorf("could not parse address %q", str)
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid port %q", portStr)
+	}
+	return &HostPort{Host: host, Port: port}, nil
+}
+
+// isLoopbackHost reports whether a listen host only accepts local
+// connections. An empty host listens on all interfaces.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validateClustering checks the route (inter-node) settings.
+func (c *Config) validateClustering() error {
+	cl := c.Clustering
+	if cl.Listen.Port < 0 || cl.Listen.Port > 65535 {
+		return fmt.Errorf("invalid %s port %d", configClusteringListen, cl.Listen.Port)
+	}
+	if cl.Listen.Port != 0 && cl.Listen.Port == c.GetListenAddress().Port {
+		return fmt.Errorf("%s port %d is the client API port", configClusteringListen, cl.Listen.Port)
+	}
+	for _, seed := range cl.Seeds {
+		host, port, err := net.SplitHostPort(seed)
+		if err != nil || host == "" {
+			return fmt.Errorf("invalid %s entry %q: expected host:port", configClusteringSeeds, seed)
+		}
+		if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid %s entry %q: invalid port", configClusteringSeeds, seed)
+		}
+	}
+	if len(cl.Seeds) == 0 && !cl.RaftBootstrapSeed && len(cl.RaftBootstrapPeers) == 0 {
+		return fmt.Errorf("%s is required unless this node bootstraps the cluster "+
+			"(clustering.raft.bootstrap.seed or clustering.raft.bootstrap.peers)", configClusteringSeeds)
+	}
+	if !isLoopbackHost(cl.Listen.Host) && cl.Secret == "" {
+		return fmt.Errorf("%s is required when %s isn't on loopback (%q): without it any "+
+			"server that reaches the route port can join the cluster", configClusteringSecret,
+			configClusteringListen, cl.Listen.Host)
+	}
+	tlsSet := 0
+	for _, f := range []string{cl.TLSCert, cl.TLSKey, cl.TLSCA} {
+		if f != "" {
+			tlsSet++
+		}
+	}
+	if tlsSet != 0 && tlsSet != 3 {
+		return fmt.Errorf("%s, %s and %s must be set together", configClusteringTLSCert,
+			configClusteringTLSKey, configClusteringTLSCA)
+	}
+	return nil
+}
+
+// routeTLSConfig returns the TLS configuration for routes, or nil if route
+// TLS is off. Both sides present their certificate and check the peer's chain
+// against the CA. Hostnames aren't checked: peers learned through the mesh are
+// dialed by IP, and a node's identity comes from the cluster secret.
+func (c *Config) routeTLSConfig() (*tls.Config, error) {
+	cl := c.Clustering
+	if cl.TLSCert == "" {
+		return nil, nil
+	}
+	cert, err := tls.LoadX509KeyPair(cl.TLSCert, cl.TLSKey)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to load clustering TLS key pair")
+	}
+	caPEM, err := os.ReadFile(cl.TLSCA)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to read clustering TLS CA")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("failed to load clustering TLS CA: no certificates found")
+	}
+	verifyPeer := func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("route peer presented no certificate")
+		}
+		opts := x509.VerifyOptions{
+			Roots:         pool,
+			Intermediates: x509.NewCertPool(),
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		}
+		for _, ic := range cs.PeerCertificates[1:] {
+			opts.Intermediates.AddCert(ic)
+		}
+		_, err := cs.PeerCertificates[0].Verify(opts)
+		return err
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+		// Both sides verify the peer's chain in verifyPeer, with any key
+		// usage (node certificates often carry serverAuth only): the accepting
+		// side requires a certificate, the dialing side skips the hostname
+		// check.
+		ClientAuth:         tls.RequireAnyClientCert,
+		RootCAs:            pool,
+		InsecureSkipVerify: true, // nolint: gosec
+		VerifyConnection:   verifyPeer,
+	}, nil
 }
 
 // parseActivityStreamConfig parses the `activitystream` section of a config

@@ -115,11 +115,13 @@ wait_ready() { # wait_ready RF BROKERS
 
 start_topology() { # single | cluster3
   TOPOLOGY=$1 SESSION=$1-r$REP PIDS=""
-  start_node n1 9292 --embedded-nats --raft-bootstrap-seed
+  # Every node runs NATS internally and meshes over loopback routes.
+  local seeds="127.0.0.1:9393,127.0.0.1:9394,127.0.0.1:9395"
+  start_node n1 9292 --raft-bootstrap-seed --clustering-listen 127.0.0.1:9393 --clustering-seeds "$seeds"
   if [ "$1" = cluster3 ]; then
     sleep 2
-    start_node n2 9293 --nats-servers nats://127.0.0.1:4222
-    start_node n3 9294 --nats-servers nats://127.0.0.1:4222
+    start_node n2 9293 --clustering-listen 127.0.0.1:9394 --clustering-seeds "$seeds"
+    start_node n3 9294 --clustering-listen 127.0.0.1:9395 --clustering-seeds "$seeds"
     wait_ready 3 3
   else
     wait_ready 1 1

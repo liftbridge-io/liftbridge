@@ -73,9 +73,11 @@ identity, so certificates must come from your CA, not any publicly trusted
 one), `tls.client.authz.model` and `tls.client.authz.policy`. A server with
 `tls.client.authz.enabled` and any of these missing refuses to start.
 
-Clients must not be able to reach the NATS port Liftbridge uses internally:
-NATS traffic isn't subject to these permissions. Keep it on a private network
-or protect it with NATS authentication.
+Traffic between Liftbridge nodes (routes) isn't subject to these permissions.
+Protect it with `clustering.secret` (required off loopback) and optionally
+route TLS, and keep the route port on a network only the cluster's nodes can
+reach (see [Clustering](./embedded_nats.md)). NATS itself isn't exposed to
+clients.
 
 An example of configuration on server side for authorization
 

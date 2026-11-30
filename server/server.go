@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	stderrors "errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -74,6 +75,7 @@ type Server struct {
 	listener           net.Listener
 	port               int
 	embeddedNATS       *gnatsd.Server
+	natsToken          string // Authenticates this process's connections to embeddedNATS.
 	nc                 *nats.Conn
 	ncRaft             *nats.Conn
 	ncRepl             *nats.Conn
@@ -148,6 +150,9 @@ func (s *Server) Start() (err error) {
 	if err := s.config.validateAuthz(); err != nil {
 		return errors.Wrap(err, "invalid authorization configuration")
 	}
+	if err := s.config.validateClustering(); err != nil {
+		return errors.Wrap(err, "invalid clustering configuration")
+	}
 
 	// Create the data directory if it doesn't exist.
 	if err := os.MkdirAll(s.config.DataDir, os.ModePerm); err != nil {
@@ -176,15 +181,16 @@ func (s *Server) Start() (err error) {
 	s.logger.Infof("Liftbridge Version:        %s", Version)
 	s.logger.Infof("Server ID:                 %s", s.config.Clustering.ServerID)
 	s.logger.Infof("Namespace:                 %s", s.config.Clustering.Namespace)
-	s.logger.Infof("NATS Servers:              %s", s.config.NATSServersString())
 	s.logger.Infof("Default Retention Policy:  %s", s.config.Streams.RetentionString())
 	s.logger.Infof("Default Partition Pausing: %s", s.config.Streams.AutoPauseString())
+	if s.config.deprecatedEmbeddedNATS {
+		s.logger.Warn("nats.embedded / --embedded-nats is deprecated and has no effect: " +
+			"NATS always runs inside Liftbridge. Remove it; it will be rejected in a future release.")
+	}
 
-	// Start embedded NATS server if configured.
-	if s.config.EmbeddedNATS {
-		if err := s.startEmbeddedNATS(); err != nil {
-			return errors.Wrap(err, "failed to start embedded NATS server")
-		}
+	// Every node runs NATS internally; nodes mesh through its routes.
+	if err := s.startEmbeddedNATS(); err != nil {
+		return errors.Wrap(err, "failed to start embedded NATS server")
 	}
 
 	if err := s.createNATSConns(); err != nil {
@@ -240,6 +246,7 @@ func (s *Server) Start() (err error) {
 	}
 
 	s.startRaftLeadershipLoop(raftNode)
+	s.startMeshCheck()
 
 	// Start telemetry collector.
 	if s.telemetry != nil {
@@ -403,33 +410,95 @@ func (s *Server) recoverAndPersistState() error {
 	return os.WriteFile(file, data, 0600)
 }
 
-// startEmbeddedNATS starts a NATS server embedded in this process. It returns
-// once the server is ready to accept connections.
+// startEmbeddedNATS starts the NATS server embedded in this process, which is
+// the cluster's internal network. Its client listener is on loopback with a
+// random port and a per-process token, so only this process's connections use
+// it. Nodes mesh through NATS routes (clustering.listen, clustering.seeds),
+// authenticated by clustering.secret and optionally TLS. It returns once the
+// server is ready.
 func (s *Server) startEmbeddedNATS() error {
-	opts, err := gnatsd.ProcessConfigFile(s.config.EmbeddedNATSConfig)
+	cl := s.config.Clustering
+	routeTLS, err := s.config.routeTLSConfig()
 	if err != nil {
 		return err
 	}
-	// Disable NATS signal handling to prevent race with Liftbridge's signal
-	// handler. Without this, both servers register handlers for SIGINT/SIGTERM
-	// and whichever runs first wins - if NATS wins, it calls os.Exit()
-	// immediately, preventing Liftbridge from performing graceful shutdown.
-	// See: https://github.com/liftbridge-io/liftbridge/issues/373
-	opts.NoSigs = true
+	routePort := cl.Listen.Port
+	if routePort == 0 {
+		routePort = gnatsd.RANDOM_PORT
+	} else {
+		// nats-server reports a route listener that can't bind only through
+		// its logger; check first so the error is returned.
+		l, err := net.Listen("tcp", net.JoinHostPort(cl.Listen.Host, strconv.Itoa(routePort)))
+		if err != nil {
+			return errors.Wrap(err, "failed to listen for routes")
+		}
+		l.Close()
+	}
+
+	s.natsToken = nuid.Next() + nuid.Next()
+	opts := &gnatsd.Options{
+		ServerName: cl.ServerID,
+		// Client listener: loopback, random port, token. Needed because
+		// nats-server only starts routing after its client accept loop.
+		Host:          "127.0.0.1",
+		Port:          gnatsd.RANDOM_PORT,
+		Authorization: s.natsToken,
+		// Liftbridge handles signals (see issue #373).
+		NoSigs: true,
+		// The system account would expose server requests (connection lists,
+		// KICK, reload) across routes.
+		NoSystemAccount: true,
+		Cluster: gnatsd.ClusterOpts{
+			Name:      cl.Namespace,
+			Host:      cl.Listen.Host,
+			Port:      routePort,
+			Advertise: cl.Advertise,
+			// Never gossip the loopback client URL.
+			NoAdvertise: true,
+			// Re-dial routes learned through the mesh after they break,
+			// backing off; routes to seeds are retried forever.
+			ConnectRetries: math.MaxInt32,
+			ConnectBackoff: true,
+			PingInterval:   2 * time.Second,
+			TLSConfig:      routeTLS,
+		},
+	}
+	if routeTLS != nil {
+		opts.Cluster.TLSTimeout = 5
+	}
+	if cl.Secret != "" {
+		opts.Cluster.Username = routeUser
+		opts.Cluster.Password = cl.Secret
+	}
+	for _, seed := range cl.Seeds {
+		u := &url.URL{Scheme: "nats-route", Host: seed}
+		if cl.Secret != "" {
+			u.User = url.UserPassword(routeUser, cl.Secret)
+		}
+		opts.Routes = append(opts.Routes, u)
+	}
+
 	s.embeddedNATS, err = gnatsd.NewServer(opts)
 	if err != nil {
 		return err
 	}
-	s.embeddedNATS.SetLogger(logger.NewNATSLogger(s.logger, s.config.LogNATS),
-		opts.Debug, opts.Trace)
-	s.logger.Infof("Starting embedded NATS server on %s",
-		net.JoinHostPort(opts.Host, strconv.Itoa(opts.Port)))
+	s.embeddedNATS.SetLogger(logger.NewNATSLogger(s.logger, s.config.LogNATS), false, false)
 	s.startGoroutine(s.embeddedNATS.Start)
 	if !s.embeddedNATS.ReadyForConnections(10 * time.Second) {
 		return errors.New("unable to start embedded NATS server")
 	}
+	routeAddr := "none"
+	if addr := s.embeddedNATS.ClusterAddr(); addr != nil {
+		routeAddr = addr.String()
+	}
+	s.logger.Infof("Cluster routes:            listening on %s, seeds %v, tls %v",
+		routeAddr, cl.Seeds, routeTLS != nil)
 	return nil
 }
+
+// routeUser is the user name routes authenticate with; the password is
+// clustering.secret.
+const routeUser = "liftbridge"
 
 // createNATSConns creates various NATS connections used by the server,
 // including connections for stream data, Raft, replication, acks, and
@@ -580,8 +649,11 @@ func (s *Server) startAPIServer() error {
 // createNATSConn creates a new NATS connection with the given name.
 func (s *Server) createNATSConn(name string) (*nats.Conn, error) {
 	var err error
-	opts := s.config.NATS
+	opts := nats.GetDefaultOptions()
 	opts.Name = fmt.Sprintf("LIFT.%s.%s.%s", s.config.Clustering.Namespace, s.config.Clustering.ServerID, name)
+	// In-process connection to this node's embedded NATS server.
+	opts.InProcessServer = s.embeddedNATS
+	opts.Token = s.natsToken
 
 	// Shorten the time we wait to reconnect. Don't make it too short because
 	// it may exhaust the number of available FDs.
@@ -616,22 +688,7 @@ func (s *Server) createNATSConn(name string) (*nats.Conn, error) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return nil, redactNATSConnectError(err)
-}
-
-// redactNATSConnectError keeps credentials out of a connect error: a URL that
-// fails to parse comes back as a *url.Error quoting the raw string, and the
-// parse error itself can quote parts of it (e.g. a password read as a port).
-func redactNATSConnectError(err error) error {
-	var urlErr *url.Error
-	if stderrors.As(err, &urlErr) {
-		return &url.Error{
-			Op:  urlErr.Op,
-			URL: redactNATSURLs([]string{urlErr.URL}),
-			Err: stderrors.New("invalid NATS server URL"),
-		}
-	}
-	return err
+	return nil, err
 }
 
 // startRaftLeadershipLoop start a goroutine for automatically responding to
@@ -809,7 +866,7 @@ func (s *Server) natsDisconnectedHandler(nc *nats.Conn) {
 // reconnected.
 func (s *Server) natsReconnectedHandler(nc *nats.Conn) {
 	s.logger.Infof("Connection %q reconnected to NATS at %q",
-		nc.Opts.Name, redactNATSURL(nc.ConnectedUrl()))
+		nc.Opts.Name, nc.ConnectedUrl())
 }
 
 // natsClosedHandler fires when the given NATS connection has been closed, i.e.

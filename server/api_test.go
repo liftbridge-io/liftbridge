@@ -13,8 +13,6 @@ import (
 
 	lift "github.com/liftbridge-io/go-liftbridge/v2"
 	proto "github.com/liftbridge-io/liftbridge-api/v2/go"
-	natsdTest "github.com/nats-io/nats-server/v2/test"
-	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -97,13 +95,8 @@ func TestCreateStreamPropagate(t *testing.T) {
 func TestCreateStreamNoMetadataLeader(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 0)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -757,7 +750,7 @@ func TestPublishToSubject(t *testing.T) {
 	defer client.Close()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(s1)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1334,12 +1327,9 @@ func TestPublishAsync(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1379,12 +1369,9 @@ func TestPublishAsyncWithConcurrencyNoAckPolicy(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1430,12 +1417,9 @@ func TestPublishAsyncWithConcurrencyErrorWrongOffset(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1481,12 +1465,9 @@ func TestPublishAsyncWithConcurrencyIgnoreOffset(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1530,12 +1511,9 @@ func TestPublishAsyncWithConcurrencyCorrectOffset(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1598,12 +1576,9 @@ func TestMultiplePublishAsyncWithConcurrency(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1696,12 +1671,9 @@ func TestMultiplePublishAsyncWithConcurrencyRetryWithFetchMetadata(t *testing.T)
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 

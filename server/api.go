@@ -31,6 +31,48 @@ var hasher = crc32.ChecksumIEEE
 type apiServer struct {
 	client.UnimplementedAPIServer
 	*Server
+
+	// noInterestUntil maps a subject to the time until which publishes to it
+	// skip waiting for interest (see waitForLocalInterest).
+	noInterestUntil sync.Map
+}
+
+const (
+	// localInterestWait bounds how long a publish waits for this node's NATS
+	// server to learn a subscriber for the subject.
+	localInterestWait = 250 * time.Millisecond
+	// noInterestBackoff is how long a subject that had no interest after a
+	// wait is published to without waiting again.
+	noInterestBackoff = time.Second
+)
+
+// waitForLocalInterest waits briefly until this node's NATS server knows a
+// subscriber for subject. NATS delivers only to known interest, and over
+// routes a new partition leader's subscription reaches the other nodes a
+// moment after it subscribes: a publish in that window would be dropped.
+// If there's still no interest (no leader, or one this node can't reach),
+// the publish goes ahead as it did before, and the subject isn't waited for
+// again for noInterestBackoff, so a missing leader doesn't slow every publish.
+func (a *apiServer) waitForLocalInterest(subject string) {
+	if a.embeddedNATS == nil {
+		return
+	}
+	acc := a.embeddedNATS.GlobalAccount()
+	if acc == nil || acc.SubscriptionInterest(subject) {
+		return
+	}
+	if until, ok := a.noInterestUntil.Load(subject); ok && time.Now().Before(until.(time.Time)) {
+		return
+	}
+	deadline := time.Now().Add(localInterestWait)
+	for wait := time.Millisecond; time.Now().Before(deadline); wait *= 2 {
+		time.Sleep(wait)
+		if acc.SubscriptionInterest(subject) {
+			a.noInterestUntil.Delete(subject)
+			return
+		}
+	}
+	a.noInterestUntil.Store(subject, time.Now().Add(noInterestBackoff))
 }
 
 // enforce authorization policy per action/subject/object
@@ -1067,6 +1109,7 @@ func (a *apiServer) publish(ctx context.Context, subject, ackInbox string,
 	// forget.
 	_, hasDeadline := ctx.Deadline()
 	if ackPolicy == client.AckPolicy_NONE || !hasDeadline {
+		a.waitForLocalInterest(subject)
 		if err := a.ncPublishes.Publish(subject, buf); err != nil {
 			return nil, errors.Wrap(err, "failed to publish to NATS")
 		}
@@ -1088,6 +1131,7 @@ func (a *apiServer) publishSync(ctx context.Context, subject,
 		return nil, errors.Wrap(err, "failed to auto unsubscribe from ack inbox")
 	}
 
+	a.waitForLocalInterest(subject)
 	if err := a.ncPublishes.Publish(subject, msg); err != nil {
 		return nil, errors.Wrap(err, "failed to publish to NATS")
 	}
@@ -1358,6 +1402,7 @@ func (p *publishAsyncSession) publishLoop() error {
 			})
 			continue
 		}
+		p.waitForLocalInterest(subject)
 		if err := p.ncPublishes.Publish(subject, msg); err != nil {
 			err = errors.Wrap(err, "failed to publish to NATS")
 			p.logger.Errorf("api: Failed to publish async message: %v", err)

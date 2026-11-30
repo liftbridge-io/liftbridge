@@ -6,4 +6,3 @@ tls:
   client.auth.ca: ./configs/certs/ca-cert.pem
 logging.level: error
 clustering.raft.bootstrap.seed: true
-nats.embedded: true

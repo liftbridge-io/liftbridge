@@ -4,8 +4,16 @@ data:
     listen: 0.0.0.0:9292
     logging.level: debug
 
-    nats.servers:
-      - "nats://nats.liftbridge.svc:4222"
+    # Every node runs NATS internally; nodes mesh over these routes, found
+    # through the headless service's per-pod DNS names.
+    clustering.listen: 0.0.0.0:9393
+    clustering.seeds:
+      - liftbridge-0.liftbridge-headless:9393
+      - liftbridge-1.liftbridge-headless:9393
+      - liftbridge-2.liftbridge-headless:9393
+    # Required off loopback. Development value: in production put it in a
+    # Kubernetes Secret and mount the config from there.
+    clustering.secret: dev-cluster-secret
 
     clustering.min.insync.replicas: 1
 kind: ConfigMap

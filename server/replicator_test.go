@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	natsdTest "github.com/nats-io/nats-server/v2/test"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
@@ -86,13 +85,8 @@ func stopFollowing(t *testing.T, p *partition) {
 func TestPartitionLeaderFailover(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s1Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
 	s1Config.Clustering.ReplicaFetchTimeout = 500 * time.Millisecond
@@ -101,7 +95,6 @@ func TestPartitionLeaderFailover(t *testing.T) {
 
 	// Configure second server.
 	s2Config := getTestConfig("b", false, 5051)
-	s2Config.EmbeddedNATS = false
 	s2Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s2Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
 	s2Config.Clustering.ReplicaFetchTimeout = 500 * time.Millisecond
@@ -110,7 +103,6 @@ func TestPartitionLeaderFailover(t *testing.T) {
 
 	// Configure third server.
 	s3Config := getTestConfig("c", false, 5052)
-	s3Config.EmbeddedNATS = false
 	s3Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s3Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
 	s3Config.Clustering.ReplicaFetchTimeout = 500 * time.Millisecond
@@ -237,13 +229,8 @@ func TestPartitionLeaderFailover(t *testing.T) {
 func TestCommitOnISRShrink(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.ReplicaMaxLagTime = time.Second
 	s1Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s1 := runServerWithConfig(t, s1Config)
@@ -251,7 +238,6 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Configure second server.
 	s2Config := getTestConfig("b", false, 5051)
-	s2Config.EmbeddedNATS = false
 	s2Config.Clustering.ReplicaMaxLagTime = time.Second
 	s2Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s2 := runServerWithConfig(t, s2Config)
@@ -263,7 +249,6 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Configure third server.
 	s3Config := getTestConfig("c", false, 5052)
-	s3Config.EmbeddedNATS = false
 	s3Config.Clustering.ReplicaMaxLagTime = time.Second
 	s3Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s3 := runServerWithConfig(t, s3Config)
@@ -271,7 +256,6 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Configure forth server.
 	s4Config := getTestConfig("d", false, 5053)
-	s4Config.EmbeddedNATS = false
 	s4Config.Clustering.ReplicaMaxLagTime = time.Second
 	s4Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s4 := runServerWithConfig(t, s4Config)
@@ -331,13 +315,8 @@ func TestCommitOnISRShrink(t *testing.T) {
 func TestAckPolicyLeader(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -402,13 +381,8 @@ func TestAckPolicyLeader(t *testing.T) {
 func TestCommitOnRestart(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.MinISR = 2
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
@@ -676,13 +650,8 @@ func TestTruncateFastLeaderElection(t *testing.T) {
 func TestTruncatePreventReplicaDivergence(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.MinISR = 1
 	s1Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s1Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
@@ -887,11 +856,6 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 	s2 := runServerWithConfig(t, s2Config)
 	defer s2.Stop()
 
-	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
-	require.NoError(t, err)
-	defer nc.Close()
-
 	client, err := lift.Connect([]string{"localhost:5050", "localhost:5051"})
 	require.NoError(t, err)
 	defer client.Close()
@@ -912,6 +876,13 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 	} else {
 		follower = s1
 	}
+
+	// Intercept notifications on the leader's own NATS server, where they're
+	// published, so the subscription is in effect immediately (over routes,
+	// interest reaches other servers asynchronously).
+	nc, err := testNATSConn(leader)
+	require.NoError(t, err)
+	defer nc.Close()
 
 	// Wait until the leader has seen the follower caught up (it registers a
 	// data waiter for it then). The follower first truncates its log against
@@ -955,13 +926,8 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 func TestShrinkExpandISR(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.ReplicaMaxLagTime = time.Second
 	s1Config.Clustering.ReplicaMaxIdleWait = 2 * time.Millisecond
 	s1 := runServerWithConfig(t, s1Config)
@@ -980,11 +946,6 @@ func TestShrinkExpandISR(t *testing.T) {
 	s3Config.Clustering.ReplicaMaxIdleWait = 2 * time.Millisecond
 	s3 := runServerWithConfig(t, s3Config)
 	defer s3.Stop()
-
-	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
-	require.NoError(t, err)
-	defer nc.Close()
 
 	getMetadataLeader(t, 10*time.Second, s1, s2, s3)
 

@@ -9,30 +9,27 @@ In addition to running a native binary as described in the [quick start
 guide](./quick_start.md), there are three options for running a Liftbridge
 cluster locally for development and testing purposes:
 
-- [Docker](https://www.docker.com) - single-node Liftbridge cluster backed by a
-  single-node NATS cluster in one container
+- [Docker](https://www.docker.com) - single-node Liftbridge cluster in one
+  container
 - [Docker Compose](https://docs.docker.com/compose) - three-node Liftbridge
-  cluster backed by a single-node NATS cluster in separate containers
+  cluster in separate containers
 - [Kind](https://kind.sigs.k8s.io) (Kubernetes in Docker) - three-node
-  Liftbridge cluster backed by a three-node NATS cluster running inside a local
-  Kubernetes cluster
+  Liftbridge cluster running inside a local Kubernetes cluster
+
+NATS runs inside each Liftbridge node; there's nothing else to deploy (see
+[Clustering](./embedded_nats.md)).
 
 ### Docker
 
-There is a [container image](https://hub.docker.com/r/liftbridge/standalone-dev)
-available which runs an instance of Liftbridge and NATS inside a single Docker
-container for development and testing purposes. In effect, this runs a
-single-node Liftbridge cluster on your machine.
-
-Use the following Docker commands to run the container:
+Run a single node from the release image:
 
 ```shell
-$ docker pull liftbridge/standalone-dev
-$ docker run -d --name=liftbridge-main -p 4222:4222 -p 9292:9292 -p 8222:8222 -p 6222:6222 liftbridge/standalone-dev
+$ docker run -d --name=liftbridge-main -p 9292:9292 \
+    -v liftbridge-data:/tmp/liftbridge/liftbridge-default \
+    ghcr.io/liftbridge-io/liftbridge:latest --raft-bootstrap-seed
 ```
 
-This will run the container which will start both the NATS and Liftbridge
-servers. To check the logs to see if the container started properly, run:
+To check the logs to see if the container started properly, run:
 
 ```shell
 $ docker logs liftbridge-main
@@ -42,20 +39,13 @@ When running the container, you can optionally specify the mount point with:
 
 `--volume=/tmp/host/liftbridge:/tmp/liftbridge/liftbridge-default`
 
-This container exposes several ports described below.
-
-Liftbridge server exposes:
-- 9292 for clients connections
-
-NATS server exposes:
-- 4222 for clients connections
-- 8222 as an HTTP management port for information reporting and monitoring
-- 6222 is a routing port for clustering
+The container exposes 9292 for client connections. (A cluster also needs its
+route port, 9393 by default, reachable between nodes.)
 
 ### Docker Compose
 
-This will bring up three Liftbridge containers and one NATS node using Docker
-Compose:
+This will bring up three Liftbridge containers using Docker Compose; they
+mesh with each other through their route ports:
 
 ```shell
 $ make compose-up
@@ -69,8 +59,7 @@ $ make compose-down
 
 ### Kind
 
-This will deploy a three-node Liftbridge cluster backed by a three-node NATS
-cluster locally using Kind. For this you'll also need
+This will deploy a three-node Liftbridge cluster locally using Kind. For this you'll also need
 [Skaffold](https://skaffold.dev) and [Kustomize](https://kustomize.io) in
 addition to Kind.
 

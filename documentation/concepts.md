@@ -10,8 +10,12 @@ pub/sub messaging system that centers around the concept of *subjects*. Clients
 publish messages to subjects and receive messages from *subscriptions* to
 subjects.
 
-Liftbridge is currently compatible with [version 1.x.x of the NATS
-protocol](https://github.com/nats-io/nats-general/blob/master/VERSIONING.md).
+> **Note:** NATS now runs inside every Liftbridge node and isn't exposed (see
+> [Clustering](./embedded_nats.md)). Streams still have NATS subjects
+> internally, as described below, but other applications can no longer publish
+> to them, or have Liftbridge capture an existing NATS subject, over NATS
+> directly: everything goes through the Liftbridge API. The subject-based
+> features on this page are being revised accordingly.
 
 ## Streams and Partitions
 

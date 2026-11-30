@@ -61,7 +61,7 @@ func TestPartitionCommitLoopCommitNoAck(t *testing.T) {
 	defer server.Stop()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -125,7 +125,7 @@ func TestPartitionCommitLoopCommitAck(t *testing.T) {
 	defer server.Stop()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -188,7 +188,7 @@ func TestPartitionCommitLoopEmptyQueue(t *testing.T) {
 	defer server.Stop()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -247,7 +247,7 @@ func TestPartitionCommitLoopDisposedQueue(t *testing.T) {
 	defer server.Stop()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -522,7 +522,7 @@ func TestPartitionReplicationRequestLoopPreempt(t *testing.T) {
 	defer server.Stop()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -611,7 +611,7 @@ func TestPartitionAutoPause(t *testing.T) {
 	defer s1.Stop()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(s1)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -664,7 +664,7 @@ func TestPartitionAutoPauseDisableIfSubscribers(t *testing.T) {
 	defer s1.Stop()
 
 	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(s1)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1186,7 +1186,7 @@ func TestPartitionFollowerTruncatesAgainstLateLeader(t *testing.T) {
 	server := runServerWithConfig(t, config)
 	defer server.Stop()
 
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1227,7 +1227,7 @@ func TestPartitionLeaderOffsetRequestFencing(t *testing.T) {
 	server := runServerWithConfig(t, getTestConfig("a", true, 5050))
 	defer server.Stop()
 
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1296,7 +1296,7 @@ func TestPartitionFollowerLeaderNeverAnswers(t *testing.T) {
 	server := runServerWithConfig(t, config)
 	defer server.Stop()
 
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1334,7 +1334,7 @@ func TestPartitionStopFollowingInterruptsFetch(t *testing.T) {
 	server := runServerWithConfig(t, config)
 	defer server.Stop()
 
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1376,7 +1376,7 @@ func TestPartitionFollowerRetriesFailedFetchQuickly(t *testing.T) {
 	server := runServerWithConfig(t, config)
 	defer server.Stop()
 
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1448,7 +1448,7 @@ func testStopFollowingWaitsForLoop(t *testing.T, stopPartition func(*partition) 
 	server := runServerWithConfig(t, config)
 	defer server.Stop()
 
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 
@@ -1543,7 +1543,7 @@ func testCloseDuringFollowerStepDown(t *testing.T, stopPartition func(*partition
 	server := runServerWithConfig(t, config)
 	defer server.Stop()
 
-	nc, err := nats.GetDefaultOptions().Connect()
+	nc, err := testNATSConn(server)
 	require.NoError(t, err)
 	defer nc.Close()
 

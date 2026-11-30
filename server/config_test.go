@@ -1,9 +1,6 @@
 package server
 
 import (
-	"crypto/tls"
-	"crypto/x509"
-	"os"
 	"testing"
 	"time"
 
@@ -59,11 +56,13 @@ func TestNewConfigFromFile(t *testing.T) {
 	require.Equal(t, time.Minute, config.ActivityStream.PublishTimeout)
 	require.Equal(t, client.AckPolicy_LEADER, config.ActivityStream.PublishAckPolicy)
 
-	require.True(t, config.EmbeddedNATS)
-	require.Equal(t, "nats.conf", config.EmbeddedNATSConfig)
-	require.Equal(t, []string{"nats://localhost:4222"}, config.NATS.Servers)
-	require.Equal(t, "user", config.NATS.User)
-	require.Equal(t, "pass", config.NATS.Password)
+	require.Equal(t, HostPort{Host: "0.0.0.0", Port: 7393}, config.Clustering.Listen)
+	require.Equal(t, "node-foo:7393", config.Clustering.Advertise)
+	require.Equal(t, []string{"node-a:7393", "node-b:7393"}, config.Clustering.Seeds)
+	require.Equal(t, "s3cret", config.Clustering.Secret)
+	require.Equal(t, "route-cert.pem", config.Clustering.TLSCert)
+	require.Equal(t, "route-key.pem", config.Clustering.TLSKey)
+	require.Equal(t, "route-ca.pem", config.Clustering.TLSCA)
 
 	require.Equal(t, int32(2), config.CursorsStream.Partitions)
 	require.Equal(t, int32(3), config.CursorsStream.ReplicationFactor)
@@ -97,12 +96,13 @@ func TestNewConfigDefaultAndFile(t *testing.T) {
 	require.Equal(t, 1024, config.BatchMaxMessages)
 }
 
-// Ensure we can properly parse NATS username and password from a config file.
-func TestNewConfigNATSAuth(t *testing.T) {
-	config, err := NewConfig("configs/nats-auth.yaml")
-	require.NoError(t, err)
-	require.Equal(t, "admin", config.NATS.User)
-	require.Equal(t, "password", config.NATS.Password)
+// The removed NATS settings fail with guidance instead of being ignored.
+func TestNewConfigRemovedNATSSettings(t *testing.T) {
+	for _, file := range []string{"configs/nats-auth.yaml", "configs/tls-nats.yaml"} {
+		_, err := NewConfig(file)
+		require.Error(t, err, file)
+		require.Contains(t, err.Error(), "clustering.seeds", file)
+	}
 }
 
 // Ensure parsing host and listen.
@@ -122,32 +122,6 @@ func TestNewConfigTLS(t *testing.T) {
 	// Liftbridge TLS
 	require.Equal(t, "./configs/certs/server/server-key.pem", config.TLSKey)
 	require.Equal(t, "./configs/certs/server/server-cert.pem", config.TLSCert)
-}
-
-func TestNewConfigNATSTLS(t *testing.T) {
-	config, err := NewConfig("configs/tls-nats.yaml")
-	require.NoError(t, err)
-	// NATS TLS
-	// Parse test TLS
-	cert, err := tls.LoadX509KeyPair("./configs/certs/server/server-cert.pem", "./configs/certs/server/server-key.pem")
-	require.NoError(t, err)
-	// CARoot parsing
-	// Load CA cert
-	caCert, err := os.ReadFile("./configs/certs/ca-cert.pem")
-	require.NoError(t, err)
-
-	caCertPool := x509.NewCertPool()
-	caCertPool.AppendCertsFromPEM(caCert)
-
-	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-		RootCAs:      caCertPool,
-	}
-	require.Len(t, config.NATS.TLSConfig.Certificates, 1)
-	require.Equal(t, tlsConfig.Certificates[0], config.NATS.TLSConfig.Certificates[0])
-	require.NotNil(t, tlsConfig.RootCAs)
-	require.Equal(t, tlsConfig.MinVersion, config.NATS.TLSConfig.MinVersion)
 }
 
 // Ensure error is raised when given config file not found.

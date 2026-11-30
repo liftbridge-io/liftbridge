@@ -44,8 +44,8 @@ the first connectors are in development; see [where it's going](#where-its-going
   flushed periodically, and recover cleanly after crashes and power loss.
 - **Connectors for free.** Every connector is open source, with no paid tier
   behind it, and contributions of new ones are welcome.
-- **Simple to operate.** No external coordination service: cluster metadata is
-  replicated with Raft, and messaging runs on an embedded NATS server.
+- **Simple to operate.** One binary, nothing else to run: cluster metadata is
+  replicated with Raft, and nodes talk over NATS running inside each of them.
   Graceful shutdowns hand off partition leadership so clients don't wait for
   timeouts.
 
@@ -89,17 +89,25 @@ write its data directory):
 docker run -d --name liftbridge -p 9292:9292 \
   -v liftbridge-data:/tmp/liftbridge/liftbridge-default \
   ghcr.io/liftbridge-io/liftbridge:latest \
-  --embedded-nats --raft-bootstrap-seed
+  --raft-bootstrap-seed
 ```
 
 Or build it (Go 1.27.4+) and run it the same way:
 
 ```bash
-go build -o liftbridge . && ./liftbridge --embedded-nats --raft-bootstrap-seed
+go build -o liftbridge . && ./liftbridge --raft-bootstrap-seed
 ```
 
-`--embedded-nats` runs NATS inside the process; drop it to use an existing NATS
-cluster instead.
+For a cluster, give every node the same seed list and a shared secret, and
+bootstrap one of them:
+
+```bash
+./liftbridge --id a --port 9292 --raft-bootstrap-seed \
+  --clustering-listen 0.0.0.0:9393 --clustering-seeds a:9393,b:9393,c:9393 \
+  --clustering-secret "$SECRET"
+```
+
+See [Clustering](./documentation/embedded_nats.md) for the details.
 
 ## Performance
 

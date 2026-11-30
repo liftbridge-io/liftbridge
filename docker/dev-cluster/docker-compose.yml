@@ -1,23 +1,4 @@
-version: '3'
 services:
-  nats:
-    image: nats:2.12.3
-    ports:
-      - "4222:4222"
-    networks:
-      - overlay
-  natsboard:
-    build:
-      context: .
-      dockerfile: Dockerfile.natsboard
-    ports:
-      - "3000:3000"
-    command: '/wait-for.sh natsboard --nats-mon-url http://nats:8222'
-    environment:
-      - WAIT_FOR_HOST=nats
-      - WAIT_FOR_PORT=8222
-    networks:
-      - overlay
   liftbridge1:
     build:
       context: ../../
@@ -25,18 +6,19 @@ services:
     ports:
       - "9292:9292"
     command: [
-      '/wait-for.sh',
       '/liftbridge',
       '--data-dir=/data1',
       '--port=9292',
       '--level=debug',
-      '--nats-servers=nats:4222',
+      '--id=server-1',
       '--raft-bootstrap-seed',
-      '--id=server-1'
+      # Every node runs NATS internally; the nodes mesh over these routes.
+      '--clustering-listen=0.0.0.0:9393',
+      '--clustering-advertise=liftbridge1:9393',
+      '--clustering-seeds=liftbridge1:9393,liftbridge2:9393,liftbridge3:9393',
+      # Development only: use a real secret (in the config file) elsewhere.
+      '--clustering-secret=dev-cluster-secret'
     ]
-    environment:
-      - WAIT_FOR_HOST=nats
-      - WAIT_FOR_PORT=4222
     networks:
       - overlay
     volumes:
@@ -48,17 +30,18 @@ services:
     ports:
       - "9293:9293"
     command: [
-      '/wait-for.sh',
       '/liftbridge',
       '--data-dir=/data2',
       '--port=9293',
       '--level=debug',
-      '--nats-servers=nats:4222',
-      '--id=server-2'
+      '--id=server-2',
+      # Every node runs NATS internally; the nodes mesh over these routes.
+      '--clustering-listen=0.0.0.0:9393',
+      '--clustering-advertise=liftbridge2:9393',
+      '--clustering-seeds=liftbridge1:9393,liftbridge2:9393,liftbridge3:9393',
+      # Development only: use a real secret (in the config file) elsewhere.
+      '--clustering-secret=dev-cluster-secret'
     ]
-    environment:
-      - WAIT_FOR_HOST=nats
-      - WAIT_FOR_PORT=4222
     networks:
       - overlay
     volumes:
@@ -70,17 +53,18 @@ services:
     ports:
       - "9294:9294"
     command: [
-      '/wait-for.sh',
       '/liftbridge',
       '--data-dir=/data3',
       '--port=9294',
       '--level=debug',
-      '--nats-servers=nats:4222',
-      '--id=server-3'
+      '--id=server-3',
+      # Every node runs NATS internally; the nodes mesh over these routes.
+      '--clustering-listen=0.0.0.0:9393',
+      '--clustering-advertise=liftbridge3:9393',
+      '--clustering-seeds=liftbridge1:9393,liftbridge2:9393,liftbridge3:9393',
+      # Development only: use a real secret (in the config file) elsewhere.
+      '--clustering-secret=dev-cluster-secret'
     ]
-    environment:
-      - WAIT_FOR_HOST=nats
-      - WAIT_FOR_PORT=4222
     networks:
       - overlay
     volumes:
