@@ -13,6 +13,26 @@ binary written in Go: no JVM, no ZooKeeper, nothing else to run.
 groups, retention and compaction) is what ships today. Native pipelines and
 the first connectors are in development; see [where it's going](#where-its-going).
 
+## Use cases
+
+- **Telemetry at scale.** Metrics, logs, traces and events from services,
+  devices and fleets, from many sources and formats, into durable streams,
+  then delivered to storage and analytics without a separate connector stack.
+- **AI agents.** A durable, ordered record of what agents see and do: inputs,
+  tool calls, decisions and outcomes. Replay it to debug, evaluate or audit
+  an agent, and stream it to the stores that give agents memory.
+- **Physical AI.** Sensor, telemetry and episode data from robots, vehicles,
+  drones and industrial machines, ingested at high rates and landed as
+  training and analytics datasets in object storage and the lakehouse.
+- **IoT and industrial data.** Readings from sensors, PLCs and edge gateways,
+  partitioned by device or site, retained, and fanned out to monitoring and
+  historians.
+- **Event-driven systems.** Events and change data between services:
+  materialized views, caches, search indexes and audit trails, with consumer
+  groups for scalable processing.
+- **Lakehouse ingestion.** Streams landed as Parquet and Iceberg tables for
+  analytics and machine learning.
+
 ## Why Liftbridge
 
 - **One binary, from ingest to destination.** Durable streams, processing

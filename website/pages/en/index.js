@@ -94,11 +94,12 @@ class Index extends React.Component {
         {[
           {
             content:
-              '<p class="use-case">Pub/sub messaging</p>' +
-              '<p class="use-case">Event sourcing and CQRS</p>' +
-              '<p class="use-case">Stream processing (e.g. processing clickstream events)</p>' +
-              '<p class="use-case">Real-time data pipelines (e.g. log or metric aggregation to feed disparate backends)</p>' +
-              '<p class="use-case">Replicated transaction commit logs (e.g. materialize views, populate caches, update indexes, or synchronize data)</p>',
+              '<p class="use-case">Telemetry at scale: metrics, logs, traces and events from many sources into durable streams, delivered to storage and analytics</p>' +
+              '<p class="use-case">AI agents: a durable, replayable record of what agents see and do, for debugging, evaluation, audit and memory</p>' +
+              '<p class="use-case">Physical AI: sensor and episode data from robots, vehicles and machines, landed as training and analytics datasets</p>' +
+              '<p class="use-case">IoT and industrial data: sensors, PLCs and edge gateways, partitioned by device or site and fanned out</p>' +
+              '<p class="use-case">Event-driven systems: change data between services for materialized views, caches, indexes and audit trails</p>' +
+              '<p class="use-case">Lakehouse ingestion: streams landed as Parquet and Iceberg tables for analytics and machine learning</p>',
             image: `${baseUrl}img/use_cases.svg`,
             imageAlign: 'right',
             title: 'Use Cases',
