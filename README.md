@@ -1,6 +1,6 @@
 ![Liftbridge Logo](./documentation/assets/liftbridge_full.png)
 ---
-[![Build][Build-Status-Image]][Build-Status-Url] [![License][License-Image]][License-Url] [![ReportCard][ReportCard-Image]][ReportCard-Url] [![Go Version](https://img.shields.io/badge/go-1.25.6-blue)](https://go.dev/)
+[![Build][Build-Status-Image]][Build-Status-Url] [![License][License-Image]][License-Url] [![ReportCard][ReportCard-Image]][ReportCard-Url] [![Go Version](https://img.shields.io/badge/go-1.27.4-blue)](https://go.dev/)
 
 Liftbridge is an open source streaming and pipeline engine. It ingests events
 into durable, replicated streams and moves them where they need to go through
@@ -92,7 +92,7 @@ docker run -d --name liftbridge -p 9292:9292 \
   --embedded-nats --raft-bootstrap-seed
 ```
 
-Or build it (Go 1.25.6+) and run it the same way:
+Or build it (Go 1.27.4+) and run it the same way:
 
 ```bash
 go build -o liftbridge . && ./liftbridge --embedded-nats --raft-bootstrap-seed

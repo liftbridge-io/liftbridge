@@ -128,7 +128,7 @@ func (c *cursorManager) SetCursor(ctx context.Context, streamName, cursorID stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	_, err = c.api.Publish(ctx, &client.PublishRequest{
+	_, err = c.api.publishInternal(ctx, &client.PublishRequest{
 		Key:       cursorKey,
 		Value:     serializedCursor,
 		Stream:    cursorsStream,
@@ -136,6 +136,14 @@ func (c *cursorManager) SetCursor(ctx context.Context, streamName, cursorID stri
 		AckPolicy: client.AckPolicy_ALL,
 	})
 	if err != nil {
+		// Pass on the codes that tell a client to retry; anything else
+		// describes the internal cursors stream, not the caller's request.
+		if st, ok := status.FromError(err); ok {
+			switch st.Code() {
+			case codes.Unavailable, codes.FailedPrecondition, codes.DeadlineExceeded:
+				return st
+			}
+		}
 		return status.New(codes.Internal, err.Error())
 	}
 

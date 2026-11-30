@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/nats-io/nuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/cast"
 	"github.com/spf13/viper"
 
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
@@ -453,9 +455,91 @@ func NewDefaultConfig() *Config {
 }
 
 // NATSServersString returns a human-readable string representation of the
-// list of NATS servers.
+// list of NATS servers, with credentials redacted.
 func (c Config) NATSServersString() string {
-	return "[" + strings.Join(c.NATS.Servers, ", ") + "]"
+	return "[" + redactNATSURLs(c.NATS.Servers) + "]"
+}
+
+// redactNATSURLs redacts each NATS server URL and joins them. An entry can hold
+// a comma (nats.go doesn't split entries), which is ambiguous: several URLs,
+// or a comma inside a password or token. So an entry with a comma and any
+// userinfo is redacted whole.
+func redactNATSURLs(servers []string) string {
+	redacted := make([]string, 0, len(servers))
+	for _, entry := range servers {
+		if strings.Contains(entry, ",") && strings.Contains(entry, "@") {
+			redacted = append(redacted, "<redacted>")
+			continue
+		}
+		for _, u := range strings.Split(entry, ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				redacted = append(redacted, redactNATSURL(u))
+			}
+		}
+	}
+	return strings.Join(redacted, ", ")
+}
+
+// redactNATSURL returns a NATS server URL safe to log: any userinfo
+// (user:password, or a bare token in the user position) becomes "redacted",
+// and the query and fragment are dropped.
+// Like nats.go, a URL without a scheme is read as nats://, otherwise
+// "user:pass@host:4222" would parse with no userinfo. Anything that doesn't
+// parse, or still has an '@' outside the userinfo, is fully redacted.
+func redactNATSURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !strings.Contains(s, "://") {
+		s = "nats://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "<redacted>"
+	}
+	hadUser := u.User != nil
+	if hadUser {
+		u.User = url.User("redacted")
+	}
+	// NATS doesn't use these; drop them in case they carry anything.
+	u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = "", "", "", false
+	out := u.String()
+	ats := strings.Count(out, "@")
+	if (hadUser && ats != 1) || (!hadUser && ats != 0) {
+		return "<redacted>"
+	}
+	return out
+}
+
+// validateAuthz checks that client authorization has everything it needs:
+// TLS, client certificates verified against a configured CA (the client
+// identity) and a policy. Without them
+// every call would be denied, or authorization would silently not apply.
+func (c *Config) validateAuthz() error {
+	if !c.TLSClientAuthz {
+		return nil
+	}
+	var missing []string
+	if c.TLSKey == "" || c.TLSCert == "" {
+		missing = append(missing, "tls.key and tls.cert")
+	}
+	if !c.TLSClientAuth {
+		missing = append(missing, "tls.client.auth.enabled")
+	}
+	// The client identity is the certificate's common name: without a CA,
+	// certificates are verified against the system roots, so any publicly
+	// trusted CA could issue one with a name in the policy.
+	if c.TLSClientAuthCA == "" {
+		missing = append(missing, "tls.client.auth.ca")
+	}
+	if c.TLSClientAuthzModel == "" {
+		missing = append(missing, "tls.client.authz.model")
+	}
+	if c.TLSClientAuthzPolicy == "" {
+		missing = append(missing, "tls.client.authz.policy")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("tls.client.authz.enabled requires %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // GetListenAddress returns the address and port to listen to.
@@ -616,7 +700,13 @@ func NewConfig(configFile string) (*Config, error) { // nolint: gocyclo
 	}
 
 	if v.IsSet(configTLSClientAuthEnabled) {
-		config.TLSClientAuth = v.GetBool(configTLSClientAuthEnabled)
+		// Strict: an unrecognized value (e.g. "yes") would otherwise read as
+		// false and silently turn client authentication off.
+		b, err := cast.ToBoolE(v.Get(configTLSClientAuthEnabled))
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: %v", configTLSClientAuthEnabled, err)
+		}
+		config.TLSClientAuth = b
 	}
 
 	if v.IsSet(configTLSClientAuthCA) {
@@ -624,7 +714,11 @@ func NewConfig(configFile string) (*Config, error) { // nolint: gocyclo
 	}
 
 	if v.IsSet(configTLSClientAuthzEnabled) {
-		config.TLSClientAuthz = v.GetBool(configTLSClientAuthEnabled)
+		b, err := cast.ToBoolE(v.Get(configTLSClientAuthzEnabled))
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: %v", configTLSClientAuthzEnabled, err)
+		}
+		config.TLSClientAuthz = b
 	}
 
 	if v.IsSet(configTLSClientAuthzModel) {
@@ -633,6 +727,18 @@ func NewConfig(configFile string) (*Config, error) { // nolint: gocyclo
 
 	if v.IsSet(configTLSClientAuthzPolicy) {
 		config.TLSClientAuthzPolicy = v.GetString(configTLSClientAuthzPolicy)
+	}
+
+	// Earlier versions read tls.client.authz.enabled from
+	// tls.client.auth.enabled, so this combination enforced authorization.
+	// Refuse it rather than silently stop enforcing on upgrade.
+	if v.IsSet(configTLSClientAuthzEnabled) && !config.TLSClientAuthz && config.TLSClientAuth &&
+		config.TLSClientAuthzModel != "" && config.TLSClientAuthzPolicy != "" {
+		return nil, fmt.Errorf("%s is false but %s, %s and %s are set: earlier versions "+
+			"enforced authorization with this configuration. Set %s to true to keep enforcing it, "+
+			"or remove the model and policy settings to run without it",
+			configTLSClientAuthzEnabled, configTLSClientAuthEnabled, configTLSClientAuthzModel,
+			configTLSClientAuthzPolicy, configTLSClientAuthzEnabled)
 	}
 	if err := parseNATSConfig(config, v); err != nil {
 		return nil, err

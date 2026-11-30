@@ -6,8 +6,13 @@ p, client1, foo, PauseStream
 p, client1, foo, Subscribe
 p, client1, foo, PublishToSubject
 p, client1, foo, Publish
-p, client1, __cursors, Publish
 p, client1, foo, SetStreamReadonly
 p, client1, foo, FetchPartitionMetadata
 p, client1, foo, SetCursor
 p, client1, foo, FetchCursor
+p, client1, group:g1, ConsumerGroup
+p, client1, __activity, Subscribe
+p, client2, *, FetchMetadata
+p, client2, foo, Subscribe
+p, client2, foo, SetCursor
+p, client2, foo, FetchCursor
