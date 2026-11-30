@@ -763,6 +763,7 @@ func TestPublishToSubject(t *testing.T) {
 
 	sub, err := nc.SubscribeSync("foo.bar")
 	require.NoError(t, err)
+	require.NoError(t, nc.Flush()) // The server has the subscription before we publish
 
 	// Publish message to subject.
 	_, err = client.PublishToSubject(context.Background(), "foo.bar", []byte("hello"),
