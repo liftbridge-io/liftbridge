@@ -178,3 +178,44 @@ func TestNoopNATSLoggerDoesNotLog(t *testing.T) {
 var _ Logger = (*logger)(nil)
 var _ gnatsd.Logger = (*natsLogger)(nil)
 var _ gnatsd.Logger = (*noopNATSLogger)(nil)
+
+// Ensure quiet mode drops debug and info output but keeps warnings and errors,
+// restores the previous level, and ignores repeated calls.
+func TestLogger_Quiet(t *testing.T) {
+	l := NewLogger(uint32(log.DebugLevel)).(*logger)
+	var buf bytes.Buffer
+	l.Logger.SetOutput(&buf)
+
+	l.Quiet(true)
+	l.Quiet(true) // Must not save the quiet level as the one to restore
+	l.Debug("quiet-debug")
+	l.Info("quiet-info")
+	l.Warn("quiet-warn")
+	l.Errorf("quiet-%s", "error")
+	l.Quiet(false)
+	l.Quiet(false)
+	l.Debug("loud-debug")
+
+	out := buf.String()
+	for _, absent := range []string{"quiet-debug", "quiet-info"} {
+		if strings.Contains(out, absent) {
+			t.Errorf("%q logged in quiet mode", absent)
+		}
+	}
+	for _, present := range []string{"quiet-warn", "quiet-error", "loud-debug"} {
+		if !strings.Contains(out, present) {
+			t.Errorf("%q not logged", present)
+		}
+	}
+
+	// A level already above warn is left alone and restored.
+	l.SetLevel(log.ErrorLevel)
+	l.Quiet(true)
+	if l.GetLevel() != log.ErrorLevel {
+		t.Errorf("quiet mode lowered level to %s", l.GetLevel())
+	}
+	l.Quiet(false)
+	if l.GetLevel() != log.ErrorLevel {
+		t.Errorf("level not restored: %s", l.GetLevel())
+	}
+}

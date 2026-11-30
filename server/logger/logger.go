@@ -20,14 +20,17 @@ type Logger interface {
 	Info(...interface{})
 	Fatal(...interface{})
 	Silent(bool)
+	Quiet(bool)
 	Prefix(string)
 }
 
 type logger struct {
 	*log.Logger
-	oldOut io.Writer
-	prefix string
-	mu     sync.RWMutex
+	oldOut     io.Writer
+	prefix     string
+	quieted    bool
+	quietLevel log.Level // Level to restore when quieting ends
+	mu         sync.RWMutex
 }
 
 // NewLogger returns a new Logger instance backed by Logrus.
@@ -102,6 +105,26 @@ func (l *logger) Silent(enable bool) {
 		}
 		l.SetOutput(oldOut)
 	}
+}
+
+// Quiet enables and disables quiet mode, which drops debug and info output
+// (warnings and errors still get through). Ending it restores the previous
+// level. Repeated calls with the same value do nothing.
+func (l *logger) Quiet(enable bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if enable == l.quieted {
+		return
+	}
+	l.quieted = enable
+	if enable {
+		l.quietLevel = l.GetLevel()
+		if l.quietLevel > log.WarnLevel {
+			l.SetLevel(log.WarnLevel)
+		}
+		return
+	}
+	l.SetLevel(l.quietLevel)
 }
 
 // Prefix all log output with the given string. Pass an empty string to clear

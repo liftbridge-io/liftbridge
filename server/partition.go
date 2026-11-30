@@ -2055,7 +2055,13 @@ func (p *partition) RemoveFromISR(replica string) error {
 	// operators to be aware of.
 	isrSize := len(p.isr)
 	if !p.belowMinISR && isrSize < p.minISR {
-		p.srv.logger.Errorf("ISR for partition %s has shrunk below minimum size %d, currently %d",
+		logf := p.srv.logger.Errorf
+		if p.recovered {
+			// Replaying the Raft log at startup: this is history (the
+			// matching recovery is logged at info level).
+			logf = p.srv.logger.Debugf
+		}
+		logf("ISR for partition %s has shrunk below minimum size %d, currently %d",
 			p, p.minISR, isrSize)
 		p.belowMinISR = true
 	}

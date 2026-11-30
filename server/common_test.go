@@ -79,11 +79,14 @@ func (c *captureFatalLogger) Fatalf(format string, args ...interface{}) {
 func (c *captureFatalLogger) Silent(enable bool) {
 }
 
+func (c *captureFatalLogger) Quiet(enable bool) {
+}
+
 func (c *captureFatalLogger) Prefix(prefix string) {
 }
 
 func noopLogger() logger.Logger {
 	log := logger.NewLogger(0)
-    log.Silent(true)
+	log.Silent(true)
 	return log
 }
