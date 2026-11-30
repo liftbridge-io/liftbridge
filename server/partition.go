@@ -2541,7 +2541,8 @@ func (p *partition) markPendingExpand(r *replicator, inSync bool) (epoch uint64,
 // given leader epoch before it started: leader epochs are the Raft indices of
 // the entries that assigned them, so any epoch up to the local Raft log's last
 // index at startup may have been. Leading it again would continue a term whose
-// state (the log tail, pending ISR additions) may be gone.
+// state (the log tail, pending ISR additions) may be gone. A snapshot installed
+// at runtime raises the threshold to the epochs it has this server leading.
 //
 // A partition with no other replica has nobody to diverge from and an ISR that
 // can't grow: it isn't fenced (becoming leader lowers its HW to its log end).

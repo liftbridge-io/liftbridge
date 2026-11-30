@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/dustin/go-humanize/english"
 	"github.com/hashicorp/raft"
 	"github.com/pkg/errors"
 
@@ -52,55 +51,56 @@ func (s *Server) recoverLatestCommittedFSMLog(applyIndex uint64) (*raft.Log, err
 // committed to Raft as part of the recovery process. As such, this should be
 // an idempotent call.
 func (s *Server) Apply(l *raft.Log) interface{} {
-	// If recoveryStarted is false, the server was just started. We are going
-	// to recover the last committed Raft FSM log entry, if any, to determine
-	// the recovery high watermark. Once we apply all entries up to that point,
-	// we know we've completed the recovery process and subsequent entries are
-	// newly committed operations.
+	s.fsmMu.Lock()
+	defer s.fsmMu.Unlock()
+	r := &s.recovery
+
+	// A server that started without metadata to replay recovers up to the
+	// latest committed entry seen now: nothing was applied before, so those
+	// entries are only replayed recovered to avoid starting streams in
+	// intermediate states. A server with metadata replays every entry it had
+	// (see prepareRecovery).
 	//
-	// During the recovery process, any recovered streams will not be started
-	// until recovery is finished to avoid starting streams in an intermediate
-	// state. Streams that are deleted will only be marked for deletion to
-	// avoid deleting potentially valid stream data, e.g. in the case of a
-	// stream being deleted, recreated, and then published to. When recovery
-	// completes, we'll call finishedRecovery() to start the recovered streams
-	// and delete any tombstoned streams.
-	if !s.recoveryStarted {
+	// During recovery, recovered streams and groups are not started until
+	// recovery finishes, and deleted streams are only tombstoned, to avoid
+	// deleting potentially valid stream data (e.g. a stream deleted,
+	// recreated and then published to). When recovery completes,
+	// finishRecovery() starts them and deletes tombstoned streams.
+	if r.firstApply {
+		r.firstApply = false
 		lastCommittedLog, err := s.recoverLatestCommittedFSMLog(l.Index)
 		// If this returns an error, something is very wrong.
 		if err != nil {
 			panic(err)
 		}
-		s.latestRecoveredLog = lastCommittedLog
-		s.recoveryStarted = true
-		if s.latestRecoveredLog != nil {
-			s.logger.Debug("fsm: Replaying Raft log...")
-			s.startedRecovery()
+		if lastCommittedLog != nil {
+			r.active = true
+			r.until = lastCommittedLog.Index
 		}
 	}
-
-	// Check if this is a "recovered" Raft entry, meaning we are still applying
-	// logs up to and including the latest recovered log.
-	recovered := false
-	if s.latestRecoveredLog != nil && l.Index <= s.latestRecoveredLog.Index {
-		recovered = true
-		if l.Index == s.latestRecoveredLog.Index {
-			// We've applied all entries up to the latest recovered log, so
-			// recovery is finished. Call finishedRecovery() to start any
-			// recovered streams and consumer groups and delete tombstoned
-			// streams.
-			defer func() {
-				recoveredStreams, recoveredGroups, err := s.finishedRecovery(l.Index)
-				if err != nil {
-					panic(fmt.Sprintf("failed to recover from Raft log: %v", err))
-				}
-				s.logger.Debugf("fsm: Finished replaying Raft log, recovered %s and %s",
-					english.Plural(recoveredStreams, "stream", ""),
-					english.Plural(recoveredGroups, "consumer group", ""),
-				)
-			}()
-			s.latestRecoveredLog = nil
+	if r.active && r.recorded && !r.isRecorded(l.Index, l.Term) {
+		// Not an entry the server started with (they're done, or were
+		// overwritten): it's new, so replay is over.
+		if err := s.finishRecovery(r.applied); err != nil {
+			s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
 		}
+	}
+	recovered := r.active
+	if recovered && !r.logging {
+		s.logger.Debug("fsm: Replaying Raft log...")
+		s.startedRecovery()
+	}
+	if recovered && l.Index >= r.until {
+		// This is the last entry to replay: once applied, start recovered
+		// streams and consumer groups and delete tombstoned streams.
+		defer func() {
+			if err := s.finishRecovery(l.Index); err != nil {
+				s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
+			}
+		}()
+	}
+	if l.Index > r.applied {
+		r.applied = l.Index
 	}
 
 	// Unmarshal the log data and apply the operation to the FSM.
@@ -266,6 +266,7 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 // startedRecovery should be called when the FSM has started replaying any
 // unapplied log entries.
 func (s *Server) startedRecovery() {
+	s.recovery.logging = true
 	if s.config.LogRecovery {
 		// If LogRecovery is enabled, prefix recovery logs with "-->" so they
 		// are visually distinct.
@@ -277,12 +278,9 @@ func (s *Server) startedRecovery() {
 	}
 }
 
-// finishedRecovery should be called when the FSM has finished replaying any
-// unapplied log entries. This will start any stream partitions and consumer
-// groups recovered during the replay and delete any tombstoned streams. It
-// returns the number of streams which had partitions that were recovered and
-// the number of consumer groups that were recovered.
-func (s *Server) finishedRecovery(epoch uint64) (int, int, error) {
+// stoppedRecoveryLogging undoes startedRecovery's logging changes.
+func (s *Server) stoppedRecoveryLogging() {
+	s.recovery.logging = false
 	if s.config.LogRecovery {
 		// If LogRecovery is enabled, clear the logging prefix.
 		s.logger.Prefix("")
@@ -291,18 +289,38 @@ func (s *Server) finishedRecovery(epoch uint64) (int, int, error) {
 		// output.
 		s.logger.Silent(false)
 	}
+}
+
+// finishedRecovery deletes tombstoned streams, makes stream data on disk match
+// the metadata if reconcile is set (see reconcileStreamData), and starts
+// recovered partitions and consumer groups. A failure doesn't stop the rest;
+// the first error is returned (calling it again retries what's left).
+func (s *Server) finishedRecovery(epoch uint64, reconcile bool) (int, int, error) {
+	var firstErr error
+	for _, stream := range s.metadata.GetStreams() {
+		if stream.IsTombstoned() {
+			if err := s.metadata.RemoveTombstonedStream(stream, epoch); err != nil && firstErr == nil {
+				firstErr = errors.Wrap(err, "failed to delete tombstoned stream")
+			}
+		}
+	}
+	if reconcile && firstErr == nil {
+		if err := s.reconcileStreamData(); err != nil {
+			firstErr = err
+		}
+	}
 	recoveredStreams := make(map[string]struct{})
 	for _, stream := range s.metadata.GetStreams() {
 		if stream.IsTombstoned() {
-			if err := s.metadata.RemoveTombstonedStream(stream, epoch); err != nil {
-				return 0, 0, errors.Wrap(err, "failed to delete tombstoned stream")
-			}
 			continue
 		}
 		for _, partition := range stream.GetPartitions() {
 			recovered, err := partition.StartRecovered()
 			if err != nil {
-				return 0, 0, err
+				if firstErr == nil {
+					firstErr = errors.Wrapf(err, "failed to start partition %s", partition)
+				}
+				continue
 			}
 			if recovered {
 				recoveredStreams[stream.GetName()] = struct{}{}
@@ -315,7 +333,7 @@ func (s *Server) finishedRecovery(epoch uint64) (int, int, error) {
 			recoveredGroups++
 		}
 	}
-	return len(recoveredStreams), recoveredGroups, nil
+	return len(recoveredStreams), recoveredGroups, firstErr
 }
 
 // fsmSnapshot is returned by an FSM in response to a Snapshot. It must be safe
@@ -365,13 +383,26 @@ func (f *fsmSnapshot) Release() {}
 // in a fashion that allows for concurrent updates while a snapshot is
 // happening.
 func (s *Server) Snapshot() (raft.FSMSnapshot, error) {
+	s.fsmMu.Lock()
+	defer s.fsmMu.Unlock()
+	if s.recovery.active {
+		// Mid-replay metadata isn't settled (deletions are pending, so
+		// their effects, e.g. on consumer groups, are missing): Raft
+		// retries later.
+		return nil, errors.New("metadata recovery in progress")
+	}
 	var (
 		streams      = s.metadata.GetStreams()
 		groups       = s.metadata.GetConsumerGroups()
-		protoStreams = make([]*proto.Stream, len(streams))
+		protoStreams = make([]*proto.Stream, 0, len(streams))
 		protoGroups  = make([]*proto.ConsumerGroup, len(groups))
 	)
-	for i, stream := range streams {
+	for _, stream := range streams {
+		if stream.IsTombstoned() {
+			// Deleted by a replayed entry (deletion waits for recovery to
+			// finish): it isn't part of the metadata.
+			continue
+		}
 		var (
 			partitions  = stream.GetPartitions()
 			protoStream = &proto.Stream{
@@ -391,7 +422,7 @@ func (s *Server) Snapshot() (raft.FSMSnapshot, error) {
 			// applies, so the copy is consistent with one log index).
 			protoStream.Partitions[j] = partition.snapshotProto()
 		}
-		protoStreams[i] = protoStream
+		protoStreams = append(protoStreams, protoStream)
 	}
 	for i, group := range groups {
 		coordinator, epoch := group.GetCoordinator()
@@ -420,45 +451,16 @@ func (s *Server) Snapshot() (raft.FSMSnapshot, error) {
 // concurrently with any other command. The FSM must discard all previous
 // state.
 func (s *Server) Restore(snapshot io.ReadCloser) error {
-	s.logger.Debug("fsm: Restoring Raft state from snapshot...")
+	// Raft doesn't restore snapshots at startup (prepareRecovery does), so
+	// this is the metadata leader sending one at runtime.
 	defer snapshot.Close()
-
-	// Read snapshot size.
-	sizeBuf := make([]byte, 4)
-	if _, err := io.ReadFull(snapshot, sizeBuf); err != nil {
+	snap, err := readSnapshot(snapshot)
+	if err != nil {
 		return err
 	}
-	// Read snapshot.
-	size := binary.BigEndian.Uint32(sizeBuf)
-	buf := make([]byte, size)
-	if _, err := io.ReadFull(snapshot, buf); err != nil {
-		return err
-	}
-	snap := &proto.MetadataSnapshot{}
-	if err := snap.Unmarshal(buf); err != nil {
-		return err
-	}
-
-	// Drop state and restore.
-	if err := s.metadata.Reset(); err != nil {
-		return err
-	}
-	// Mark streams and groups as recovered so they don't start leader/follower
-	// loops until finishedRecovery() is called after log replay completes.
-	// This is critical because s.api is not yet initialized during Restore().
-	for _, stream := range snap.Streams {
-		if err := s.applyCreateStream(stream, true, 0); err != nil {
-			return err
-		}
-	}
-	for _, group := range snap.Groups {
-		if err := s.applyCreateConsumerGroup(group, true); err != nil {
-			return err
-		}
-	}
-	s.logger.Debugf("fsm: Finished restoring Raft state from snapshot, recovered %s",
-		english.Plural(len(snap.Streams), "stream", ""))
-	return nil
+	s.fsmMu.Lock()
+	defer s.fsmMu.Unlock()
+	return s.installSnapshot(snap)
 }
 
 // applyCreateStream adds the given stream and its partitions to the metadata
