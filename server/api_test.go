@@ -2308,6 +2308,9 @@ func TestAuthzWithDeniedResource(t *testing.T) {
 	_, err = client.Publish(context.Background(), stream, []byte("hello"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "The client is not authorized to call")
+	// And nothing was published.
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int64(-1), s1.metadata.GetPartition(stream, 0).log.NewestOffset())
 
 	// PublishToSubject (legacy) should fail
 	_, err = client.PublishToSubject(context.Background(), stream, []byte("hello"),
