@@ -699,7 +699,7 @@ jobs:
             -p 9292:9292 \\
             -v liftbridge-data:/tmp/liftbridge/liftbridge-default \\
             ghcr.io/liftbridge-io/liftbridge:${VERSION} \\
-            --raft-bootstrap-seed
+            --embedded-nats --raft-bootstrap-seed
           \`\`\`
 
           ### Debian/Ubuntu
