@@ -1,4 +1,4 @@
-![Liftbridge Logo](./website/static/img/liftbridge_full.png)
+![Liftbridge Logo](./documentation/assets/liftbridge_full.png)
 ---
 [![Build][Build-Status-Image]][Build-Status-Url] [![License][License-Image]][License-Url] [![ReportCard][ReportCard-Image]][ReportCard-Url] [![Go Version](https://img.shields.io/badge/go-1.25.6-blue)](https://go.dev/)
 

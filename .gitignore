@@ -17,9 +17,6 @@
 .idea/
 
 # Ignore website node modules and build
-website/node_modules/
-website/build/
-website/deploy/build/
 
 dev/data
 

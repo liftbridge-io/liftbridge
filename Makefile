@@ -43,19 +43,4 @@ clean:
 	rm -f liftbridge
 	rm -f liftbridge-dev
 
-.PHONY: website-deploy
-website-deploy: website/build
-	gcloud app deploy $(WEBSITE_DEPLOY_FLAGS) website/app.yaml
-
-website/build:
-	yarn --cwd website run build
-
-.PHONY: website-clean
-website-clean:
-	rm -rf website/build
-
-.PHONY: website-up
-website-up:
-	yarn --cwd website start
-
 
