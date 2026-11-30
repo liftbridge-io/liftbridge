@@ -343,7 +343,9 @@ func (s *Server) settleHandoff(p *partition, epoch uint64) handoffOutcome {
 		} else if e != epoch {
 			return handoffKept
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || !s.ncRaft.IsConnected() {
+			// Nothing can be settled without the metadata leader (e.g.
+			// the NATS host stopped first).
 			return handoffUnsettled
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), handoffStepTimeout)
