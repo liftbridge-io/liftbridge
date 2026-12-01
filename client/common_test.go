@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	gproto "google.golang.org/protobuf/proto"
 )
@@ -52,7 +53,11 @@ type mockServer struct {
 }
 
 func newMockServer() *mockServer {
-	server := grpc.NewServer()
+	// Accept the client's keepalive pings, as Liftbridge servers do.
+	server := grpc.NewServer(grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime:             5 * time.Second,
+		PermitWithoutStream: true,
+	}))
 	api := newMockAPI()
 	proto.RegisterAPIServer(server, api)
 	return &mockServer{
@@ -520,8 +525,11 @@ func (m *mockAPI) FetchMetadata(ctx context.Context, in *proto.FetchMetadataRequ
 		// Delay the response to simulate a server with high latency.
 		time.Sleep(time.Second)
 	}
-	resp := m.responses["FetchMetadata"]
-	return resp.(*proto.FetchMetadataResponse), nil
+	resp, _ := m.responses["FetchMetadata"].(*proto.FetchMetadataResponse)
+	if resp == nil {
+		resp = &proto.FetchMetadataResponse{}
+	}
+	return resp, nil
 }
 
 func (m *mockAPI) FetchPartitionMetadata(ctx context.Context, in *proto.FetchPartitionMetadataRequest) (*proto.FetchPartitionMetadataResponse, error) {

@@ -167,6 +167,33 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **The Go client never recovered from a server failure (#538, #541):**
+  after a server died, every publish routed to it failed with `EOF` until
+  the client was restarted, and `Connect` failed while any listed server was
+  unreachable. Measured with `bench/failover`:
+
+  | Scenario | Before | After |
+  |---|---|---|
+  | Leader killed | Never recovered | Recovers with the cluster's leader failover |
+  | Leader restarted | Never recovered | Recovers |
+  | Single node restarted | Never recovered | Recovers |
+  | Server frozen | Recovered only when it resumed | Recovers via keepalive |
+
+  The client's connections now:
+  - are owned by gRPC and reconnect on their own;
+  - outlive the context given to `Connect`;
+  - ping idle servers (`KeepaliveInterval`, 10s).
+
+  Publishes skip servers that are down: 64 hashring points per server,
+  spreading a down server's partitions over the rest. A publish in flight
+  on a server that goes down fails at once with the new
+  `ErrBrokerUnavailable`, which matches `ErrAckTimeout`. When no server is
+  up, publishes and RPCs wait within their context (or `AckWaitTime`) and
+  fail with `ErrNoBrokers`. The client refreshes its metadata on its own
+  (`MetadataRefreshInterval`, 30s, and when a server goes down or comes
+  back). `Connect` succeeds as long as one server is reachable, and reports
+  the connection error, not a timeout, when none is. Subscriptions are no
+  longer cut when a publish stream breaks.
 - **Go client:**
   - **Partial broker metadata panicked:** reading from an ISR replica that
     the metadata didn't list panicked. Unlisted replicas and ISR members are

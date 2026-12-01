@@ -3,6 +3,8 @@ package liftbridge
 import (
 	"context"
 	"fmt"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,10 +169,10 @@ func TestCloseFromAckHandler(t *testing.T) {
 	}
 }
 
-// When the publish stream breaks, the client replaces the broker's
-// connection, which ends the subscriptions sharing it with Canceled. They
-// must resubscribe instead of ending silently.
-func TestSubscribeResubscribesWhenConnectionReplaced(t *testing.T) {
+// When a broker's publish stream breaks, its connection is kept: the
+// subscriptions on it continue undisturbed, and publishing resumes once the
+// stream is reopened.
+func TestPublishStreamBreakKeepsSubscriptions(t *testing.T) {
 	server := newMockServer()
 	defer server.Stop(t)
 	port := server.Start(t)
@@ -194,19 +196,26 @@ func TestSubscribeResubscribesWhenConnectionReplaced(t *testing.T) {
 
 	server.BreakPublishAsync()
 
-	require.Eventually(t, func() bool { return len(server.GetSubscribeRequests()) >= 2 },
-		10*time.Second, 50*time.Millisecond, "the subscription didn't resubscribe")
+	// Publishing resumes on a new stream. A publish in flight on the broken
+	// stream fails at once with ErrBrokerUnavailable (outcome unknown): retry
+	// as a caller would.
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err := c.Publish(ctx, "foo", []byte("x"), AckPolicyLeader())
+		if err != nil {
+			require.ErrorIs(t, err, ErrAckTimeout)
+		}
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	time.Sleep(200 * time.Millisecond)
+	require.Len(t, server.GetSubscribeRequests(), 1, "the subscription was disturbed")
 	select {
 	case err := <-errs:
-		t.Fatalf("handler got an error instead of a resubscribe: %v", err)
+		t.Fatalf("subscription handler got an error: %v", err)
 	default:
 	}
-
-	// Publishing works on the new connection.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = c.Publish(ctx, "foo", []byte("x"), AckPolicyLeader())
-	require.NoError(t, err)
 }
 
 // The ack timeout runs from the publish call: time spent waiting to send
@@ -223,12 +232,12 @@ func TestAckTimeoutIncludesSendWait(t *testing.T) {
 	defer c.Close()
 
 	// Hold the stream's send slot for 300ms, as a concurrent send would.
-	g, err := c.(*client).brokers.GetGrpcClient("foo", 0)
+	b, err := c.(*client).brokers.pick(context.Background(), "foo", 0, nil)
 	require.NoError(t, err)
-	g.sendSlot <- struct{}{}
+	b.sendSlot <- struct{}{}
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		<-g.sendSlot
+		<-b.sendSlot
 	}()
 
 	start := time.Now()
@@ -260,4 +269,270 @@ func TestResubscribeBacksOff(t *testing.T) {
 	time.Sleep(3 * time.Second)
 	n := len(server.GetSubscribeRequests())
 	require.Less(t, n, 20, "resubscribed %d times in 3s", n)
+}
+
+// Cancelling the context given to ConnectCtx after it returns doesn't affect
+// the client: connections and streams have their own lifetime.
+func TestConnectCtxCancelKeepsClient(t *testing.T) {
+	server := newMockServer()
+	defer server.Stop(t)
+	port := server.Start(t)
+	server.SetupMockFetchMetadataResponse(metadataFor(nil, port))
+	server.SetupMockPublishAsyncResponse(&proto.PublishResponse{Ack: &proto.Ack{Stream: "foo"}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	c, err := ConnectCtx(ctx, []string{fmt.Sprintf("localhost:%d", port)})
+	require.NoError(t, err)
+	defer c.Close()
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+
+	for i := 0; i < 3; i++ {
+		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err = c.Publish(pctx, "foo", []byte("x"), AckPolicyLeader())
+		pcancel()
+		require.NoError(t, err)
+	}
+}
+
+// A broker that dies and comes back on the same address is used again: its
+// connection reconnects and a new publish stream is opened.
+func TestBrokerRestartRecovers(t *testing.T) {
+	server := newMockServer()
+	port := server.Start(t)
+	server.SetupMockFetchMetadataResponse(metadataFor(nil, port))
+	server.SetupMockPublishAsyncResponse(&proto.PublishResponse{Ack: &proto.Ack{Stream: "foo"}})
+
+	c, err := Connect([]string{fmt.Sprintf("localhost:%d", port)})
+	require.NoError(t, err)
+	defer c.Close()
+	_, err = c.Publish(context.Background(), "foo", []byte("x"), AckPolicyLeader())
+	require.NoError(t, err)
+
+	server.Stop(t)
+	time.Sleep(500 * time.Millisecond)
+	server2 := newMockServer()
+	server2.StartOnPort(t, port)
+	defer server2.Stop(t)
+	server2.SetupMockFetchMetadataResponse(metadataFor(nil, port))
+	server2.SetupMockPublishAsyncResponse(&proto.PublishResponse{Ack: &proto.Ack{Stream: "foo"}})
+
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, err := c.Publish(ctx, "foo", []byte("x"), AckPolicyLeader())
+		return err == nil
+	}, 10*time.Second, 50*time.Millisecond, "publishing never recovered after the broker restarted")
+}
+
+// Connect succeeds when some bootstrap addresses are dead, and publishes go
+// through the live broker.
+func TestConnectWithDeadBootstrapAddress(t *testing.T) {
+	server := newMockServer()
+	defer server.Stop(t)
+	port := server.Start(t)
+	server.SetupMockFetchMetadataResponse(metadataFor(nil, port))
+	server.SetupMockPublishAsyncResponse(&proto.PublishResponse{Ack: &proto.Ack{Stream: "foo"}})
+
+	dead := closedPort(t)
+	start := time.Now()
+	c, err := Connect([]string{fmt.Sprintf("localhost:%d", dead), fmt.Sprintf("localhost:%d", port)})
+	require.NoError(t, err)
+	defer c.Close()
+	require.Less(t, time.Since(start), 3*time.Second)
+
+	// Every stream partition hashes to a live broker.
+	for i := int32(0); i < 20; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err = c.Publish(ctx, "foo", []byte("x"), ToPartition(i), AckPolicyLeader())
+		cancel()
+		require.NoError(t, err)
+	}
+}
+
+// With no reachable broker, Connect reports why (the connection error), not
+// just a timeout.
+func TestConnectReportsConnectionError(t *testing.T) {
+	dead := closedPort(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := ConnectCtx(ctx, []string{fmt.Sprintf("localhost:%d", dead)})
+	require.Error(t, err)
+	// The caller's deadline ended first: its error.
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// Without a deadline, the internal limit applies and the cause is given.
+	start := time.Now()
+	_, err = Connect([]string{fmt.Sprintf("localhost:%d", dead)})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "refused")
+	require.Less(t, time.Since(start), defaultConnectTimeout+3*time.Second)
+}
+
+// closedPort returns a local port nothing listens on.
+func closedPort(t *testing.T) int {
+	l, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close())
+	return port
+}
+
+// freezeProxy forwards TCP connections to target until frozen: then it stops
+// forwarding without closing anything, like a frozen process or a broken
+// network path.
+type freezeProxy struct {
+	listener net.Listener
+	frozen   chan struct{}
+}
+
+func newFreezeProxy(t *testing.T, target string) *freezeProxy {
+	l, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+	p := &freezeProxy{listener: l, frozen: make(chan struct{})}
+	go func() {
+		for {
+			in, err := l.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				in.Close()
+				continue
+			}
+			go p.pipe(in, out)
+			go p.pipe(out, in)
+		}
+	}()
+	t.Cleanup(func() { l.Close() })
+	return p
+}
+
+func (p *freezeProxy) pipe(dst, src net.Conn) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := src.Read(buf)
+		if err != nil {
+			dst.Close()
+			return
+		}
+		select {
+		case <-p.frozen:
+			// Swallow everything, and never close.
+			continue
+		default:
+		}
+		if _, err := dst.Write(buf[:n]); err != nil {
+			src.Close()
+			return
+		}
+	}
+}
+
+func (p *freezeProxy) port() int { return p.listener.Addr().(*net.TCPAddr).Port }
+
+// A broker that stops answering without closing its connection is detected by
+// keepalive (about 15s: gRPC pings at most every 10s, then waits 5s), taken
+// out of use, and its in-flight publishes fail with ErrBrokerUnavailable.
+func TestFrozenBrokerDetected(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes about 20s")
+	}
+	server := newMockServer()
+	defer server.Stop(t)
+	port := server.Start(t)
+	proxy := newFreezeProxy(t, fmt.Sprintf("localhost:%d", port))
+	server.SetupMockFetchMetadataResponse(metadataFor(nil, proxy.port()))
+	server.SetupMockPublishAsyncResponse(&proto.PublishResponse{Ack: &proto.Ack{Stream: "foo"}})
+
+	c, err := Connect([]string{fmt.Sprintf("localhost:%d", proxy.port())})
+	require.NoError(t, err)
+	defer c.Close()
+	_, err = c.Publish(context.Background(), "foo", []byte("x"), AckPolicyLeader())
+	require.NoError(t, err)
+
+	close(proxy.frozen)
+	start := time.Now()
+	acked := make(chan error, 1)
+	require.NoError(t, c.PublishAsync(context.Background(), "foo", []byte("x"), func(_ *Ack, err error) {
+		acked <- err
+	}, AckPolicyLeader(), func(o *MessageOptions) { o.CorrelationID = "frozen" }))
+
+	// The default ack timeout (5s) fires first.
+	select {
+	case err := <-acked:
+		require.ErrorIs(t, err, ErrAckTimeout)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no ack timeout")
+	}
+	// Keepalive takes the broker down.
+	require.Eventually(t, func() bool {
+		return len(c.(*client).brokers.state.Load().up) == 0
+	}, 25*time.Second, 100*time.Millisecond, "the frozen broker was never detected")
+	t.Logf("frozen broker detected after %s", time.Since(start).Round(time.Second))
+}
+
+// Metadata refreshes, brokers going up and down, publishes and Close all race
+// without deadlocking (run with -race).
+func TestBrokersConcurrency(t *testing.T) {
+	servers := make([]*mockServer, 3)
+	ports := make([]int, 3)
+	for i := range servers {
+		servers[i] = newMockServer()
+		ports[i] = servers[i].Start(t)
+		defer servers[i].Stop(t)
+	}
+	for _, s := range servers {
+		s.SetupMockFetchMetadataResponse(metadataFor(nil, ports...))
+		s.SetupMockPublishAsyncResponse(&proto.PublishResponse{Ack: &proto.Ack{Stream: "foo"}})
+	}
+
+	for iter := 0; iter < 10; iter++ {
+		c, err := Connect([]string{fmt.Sprintf("localhost:%d", ports[0])},
+			AckWaitTime(200*time.Millisecond))
+		require.NoError(t, err)
+		cl := c.(*client)
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					switch w {
+					case 0: // refreshes
+						ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+						cl.updateMetadata(ctx)
+						cancel()
+					case 1: // publish stream breaks (brokers go down and up)
+						servers[i%3].BreakPublishAsync()
+						time.Sleep(20 * time.Millisecond)
+					default: // publishes
+						_ = c.PublishAsync(context.Background(), "foo", []byte("x"),
+							func(*Ack, error) {}, ToPartition(int32(i%8)), AckPolicyLeader())
+					}
+				}
+			}(w)
+		}
+		time.Sleep(300 * time.Millisecond)
+		done := make(chan struct{})
+		go func() {
+			c.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Close deadlocked on iteration %d", iter)
+		}
+		close(stop)
+		wg.Wait()
+	}
 }

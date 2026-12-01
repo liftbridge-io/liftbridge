@@ -1030,13 +1030,14 @@ is true.
 ### Connections
 
 A client might have connections to several servers in a Liftbridge cluster.
-The Go client keeps one gRPC connection per known server and reuses it for all
-RPCs to that server, including long-lived `Subscribe` streams. Each connection
-also carries one long-lived `PublishAsync` stream and has a background
-goroutine that receives the responses on it and dispatches acks (see the
+The Go client keeps one gRPC connection per known server, for the client's
+lifetime, and reuses it for all RPCs to that server, including long-lived
+`Subscribe` streams. gRPC reconnects it when the server goes away. Each
+connection also carries one long-lived `PublishAsync` stream, with a
+background goroutine that owns it (see the
 [`PublishAsync` implementation](#publishasync-implementation)). When the
 client refreshes its metadata, it opens connections to new servers and closes
-connections to servers that have left the cluster.
+connections to servers that are no longer listed.
 
 The Go client's `MaxConnsPerBroker` and `KeepAliveTime` options, which
 controlled an earlier connection pool, are deprecated and have no effect.
@@ -1427,247 +1428,73 @@ is `NONE` unless the publish fails. Every `PublishResponse` carries the
 matches responses to messages.
 
 Since any server accepts a publish for any partition, the client can choose
-which server to send a message to. The Go client opens a `PublishAsync` stream
-on its connection to each known server (see [Connections](#connections)) and
-picks the server for a message by consistent hashing over the stream name and
-partition number. All messages for a given partition then go over the same
-stream, in the order they were sent, and the load of different partitions is
-spread across the cluster. The Go implementation of this lookup is shown below.
+which server to send a message to. The Go client keeps a `PublishAsync`
+stream open on its connection to each known server and picks the server for a
+message by consistent hashing over the stream name and partition number. That
+way all the messages for a partition go over the same stream, in the order
+they were sent, and the load of different partitions is spread across the
+cluster.
 
-```go
-// GetGrpcClient returns a grpcClient based on a stream name and a partition.
-func (b *brokers) GetGrpcClient(stream string, partition int32) (*grpcClient, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+**What happens when a server fails.** These are the parts of the Go client's
+design that keep publishing going when a server goes away. A client in
+another language should provide the same behavior:
 
-	key := brokerHashringKey(stream, partition)
-	addr, ok := b.ring.GetNode(key)
-	if !ok {
-		return nil, errors.New("no brokers")
-	}
+- **One connection per server, kept for the client's lifetime.** The
+  connection is never replaced; gRPC reconnects it with backoff (100ms growing
+  to 5s). Replacing a connection would also cut the `Subscribe` streams that
+  share it. The connection and its streams don't depend on the context passed
+  to `Connect`: that context only bounds the wait for the first server.
+- **One owner per `PublishAsync` stream.** A goroutine per server opens the
+  stream once the connection is ready, delivers the acks it receives, and
+  opens a new stream when it breaks. While a server has no working stream,
+  it's "down" and is left out of the hashring. Its partitions then spread
+  over the other servers: each server has 64 points on the ring. A stream
+  that breaks right after opening backs off before the next one.
+- **Publishes go to the next server when one is down.** A send that fails
+  because the stream broke is retried on the next server in the hashring
+  order, skipping that server. If no server is up, a publish waits for one,
+  within its context or within `AckWaitTime`, and then fails with
+  `ErrNoBrokers`.
+- **Publishes in flight fail fast.** Each pending ack records the stream it
+  was sent on. When that stream ends, its pending publishes fail at once with
+  `ErrBrokerUnavailable` instead of waiting for `AckWaitTime`. As with
+  `ErrAckTimeout`, which it matches (`errors.Is`), the publish may or may not
+  have been committed, so retrying can produce a duplicate. With an expected
+  offset (optimistic concurrency), a retry of a publish that did commit gets
+  `INCORRECT_OFFSET`.
+- **Ordering can change across a switch.** While messages for a partition
+  move from one server to another, they can arrive at the leader out of
+  order: each server forwards on its own connection. Expected offsets turn
+  that into an error; without them it's silent.
+- **Keepalive.** Each connection pings the server when idle (every 10s by
+  default, `KeepaliveInterval`) and is dropped if a ping isn't answered within
+  5s. That's how a frozen server, or one behind a broken network, is detected.
+  Servers accept pings every 5 seconds or more.
+- **The client refreshes its metadata on its own.** It refreshes every 30s
+  (`MetadataRefreshInterval`) and, at most once a second, when a server goes
+  down or comes back. Servers the metadata no longer lists are closed; new
+  ones are connected. The metadata only lists servers the answering server
+  can reach. The bootstrap addresses are always kept.
+- **Locking.** Never hold a lock that ack delivery needs while waiting for an
+  owner goroutine to stop (see [Close Implementation](#close-implementation)).
+  Publish to a hashring snapshot that's read without locks, and rebuild it
+  from every server's current state whenever one changes, so a late rebuild
+  can't bring back a server that went down.
 
-	broker, ok := b.brokersMap[addr]
-	if !ok {
-		return nil, fmt.Errorf("broker not found: %v", addr)
-	}
+The client's `publishAsync` helper:
 
-	return broker.grpcClient, nil
-}
+- assigns a correlation ID to the message (if none was specified);
+- builds the `PublishRequest`;
+- registers an `ackContext` for the ack;
+- sends the request as described above.
 
-func brokerHashringKey(stream string, partition int32) string {
-	return fmt.Sprintf("%s:%d", stream, partition)
-}
-```
-
-gRPC client streams don't allow concurrent sends, so the Go client serializes
-the sends on each `PublishAsync` stream:
-
-```go
-// Send sends a publish request on the PublishAsync stream. gRPC client streams
-// don't support concurrent SendMsg calls, and concurrent publishes share the
-// stream, so sends are serialized; waiting for another send ends with ctx
-// (a send in progress can't be interrupted).
-func (g *grpcClient) Send(ctx context.Context, req *proto.PublishRequest) error {
-	select {
-	case g.sendSlot <- struct{}{}:
-	default:
-		// Another send is in progress: wait for it, or for ctx.
-		select {
-		case g.sendSlot <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	defer func() { <-g.sendSlot }()
-	return g.AsyncClient().Send(req)
-}
-```
-
-A background goroutine per stream receives the responses from the server and
-dispatches them. Since the `PublishAsync` RPC is a long-lived streaming
-endpoint, it's possible for the connection to be disrupted, such as in the
-case of a server failure. Therefore, it's important that this stream be
-re-established in the event of a disconnection. Note that there are two
-different threads of execution which use the `PublishAsync` stream
-concurrently, one for publishing messages and one for receiving acks. To
-simplify the reconnect logic, we recommend handling the reconnect only on the
-ack dispatch side. This also has the added benefit of avoiding duplicate
-deliveries in the event of a disconnect during publish. Thus, it's up to end
-users to implement retries around publish in order to handle these types of
-transient failures. The Go implementation of `dispatchAcks` is shown below. On
-an `Unavailable` error, it redials the server and opens a new `PublishAsync`
-stream.
-
-```go
-func (b *broker) dispatchAcks(ackReceived ackReceivedFunc) {
-	stream := b.grpcClient.AsyncClient()
-	for {
-		resp, err := stream.Recv()
-		if err == io.EOF {
-			return
-		}
-		if err != nil {
-			// Check if the broker connection has been closed.
-			select {
-			case <-b.closed:
-				return
-			default:
-			}
-			if status.Code(err) == codes.Unavailable {
-				// Attempt to reconnect.
-				if err := b.reconnect(); err == nil {
-					stream = b.grpcClient.AsyncClient()
-					continue
-				}
-			}
-			return
-		}
-		ackReceived(resp)
-	}
-}
-```
-
-The client also maintains a mapping of correlation ID to `ackContext`, which is
-a struct used to store a timer and ack handler for a given message. When a
-response is received from the server, `ackReceived` removes the `ackContext`
-for its correlation ID from the map and invokes the handler callback. The
-timer is used to implement an ack timeout, which similarly invokes the handler
-callback but with an error instead of the ack.
-
-```go
-// ackContext tracks state for an in-flight message expecting an ack.
-type ackContext struct {
-	handler AckHandler
-	timer   *time.Timer
-}
-
-func (c *client) removeAckContext(cid string) *ackContext {
-	var timer *time.Timer
-	c.mu.Lock()
-	ctx := c.ackContexts[cid]
-	if ctx != nil {
-		timer = ctx.timer
-		delete(c.ackContexts, cid)
-	}
-	c.mu.Unlock()
-	// Cancel ack timeout if any.
-	if timer != nil {
-		timer.Stop()
-	}
-	return ctx
-}
-
-func (c *client) ackReceived(resp *proto.PublishResponse) {
-	ctx := c.removeAckContext(resp.CorrelationId)
-	if ctx != nil && ctx.handler != nil {
-		ctx.handler(ackFromProto(resp.Ack), asyncErrorFromProto(resp.AsyncError))
-	}
-}
-```
-
-So far, we have covered how the `PublishAsync` streams are managed and how
-acks are dispatched. Now we will look at the actual publish implementation.
-Both [`Publish`](#publish-implementation) and `PublishAsync` rely on a private
-`publishAsync` helper function.
-
-```go
-// PublishAsync publishes a new message to the Liftbridge stream and
-// asynchronously processes the ack or error for the message.
-func (c *client) PublishAsync(ctx context.Context, stream string, value []byte,
-	ackHandler AckHandler, options ...MessageOption) error {
-
-	opts := &MessageOptions{Headers: make(map[string][]byte)}
-
-	// set expected offset to -1 to inicate next offset.
-	// this will keep clients that are not yet providing support for Optimistic Concurrency Control
-	// to operate normally.
-	opts.ExpectedOffset = -1
-
-	for _, opt := range options {
-		opt(opts)
-	}
-	return c.publishAsync(ctx, stream, value, ackHandler, opts)
-}
-```
-
-This `publishAsync` helper function handles assigning a correlation ID to the
-message options (if one is not specified) and constructs a `PublishRequest` for
-sending to the server. It then picks the `PublishAsync` stream for the
-message's stream and partition, sets up the `ackContext`, and sends the
-`PublishRequest` on that stream. There is a client option for configuring a
-global ack timeout for publishes called `AckWaitTime`. This can be overridden
-on individual publishes. In the Go implementation, shown below, this is done
-via the `Context` deadline.
-
-```go
-func (c *client) publishAsync(ctx context.Context, streamName string, value []byte,
-	ackHandler AckHandler, opts *MessageOptions) error {
-
-	if opts.CorrelationID == "" {
-		opts.CorrelationID = newID()
-	}
-
-	req, err := c.newPublishRequest(ctx, streamName, value, opts)
-	if err != nil {
-		return err
-	}
-
-	grpcClient, err := c.brokers.GetGrpcClient(streamName, req.Partition)
-	if err != nil {
-		return fmt.Errorf("broker for stream: %w", err)
-	}
-	if ackHandler != nil {
-		c.mu.Lock()
-		// Setup ack timeout.
-		var (
-			timeout      = c.opts.AckWaitTime
-			deadline, ok = ctx.Deadline()
-		)
-		if ok {
-			timeout = time.Until(deadline)
-		}
-		ack := &ackContext{
-			handler: ackHandler,
-			timer: time.AfterFunc(timeout, func() {
-				ackCtx := c.removeAckContext(req.CorrelationId)
-				// Ack was processed before timeout finished.
-				if ackCtx == nil {
-					return
-				}
-				if ackCtx.handler != nil {
-					ackCtx.handler(nil, ErrAckTimeout)
-				}
-			}),
-		}
-		c.ackContexts[req.CorrelationId] = ack
-		c.mu.Unlock()
-	}
-
-	for i := 0; i < 5; i++ {
-		if e := grpcClient.Send(ctx, req); e != nil {
-			err = e
-			if e == io.EOF {
-				// We were disconnected, so attempt to use the reconnected
-				// stream (the dispatchAcks goroutine will attempt to
-				// reconnect).
-				sleepContext(ctx, 50*time.Millisecond)
-				continue
-			}
-			if status.Code(e) == codes.FailedPrecondition {
-				e = ErrReadonlyPartition
-			}
-			c.removeAckContext(req.CorrelationId)
-			return e
-		}
-		return nil
-	}
-
-	return err
-}
-```
-
-In this code, `newID` returns a unique string, and `sleepContext` sleeps for
-the given duration or until the context is done.
+The ack timeout (the `AckWaitTime` client option, or the publish's context
+deadline) runs from the call: time spent waiting to send counts. The timer
+starts only once the message is sent, so a publish whose send fails gets the
+returned error and no handler call. The Go implementation is in
+[`client/client.go`](https://github.com/liftbridge-io/liftbridge/blob/master/client/client.go)
+(`publishAsync`) and
+[`client/brokers.go`](https://github.com/liftbridge-io/liftbridge/blob/master/client/brokers.go).
 
 `newPublishRequest` determines which stream partition to publish to using the
 `partition` helper and then constructs the `PublishRequest`.
