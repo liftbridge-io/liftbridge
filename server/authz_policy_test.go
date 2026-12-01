@@ -3,6 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -63,10 +64,11 @@ func TestNewAuthzEnforcerMalformedPolicyRow(t *testing.T) {
 func TestAuthzEnforcerReloadMalformedPolicyRowKeepsPolicy(t *testing.T) {
 	for _, tc := range malformedPolicyRows {
 		t.Run(tc.name, func(t *testing.T) {
-			path := writePolicy(t, "p, client1, foo, Subscribe\n")
+			path := writePolicy(t, "p, client3, foo, Publish\n")
 			e, err := newAuthzEnforcer(authzTestModel, path)
 			require.NoError(t, err)
-			requirePolicy(t, e, "client1", "foo", "Subscribe", true)
+			requirePolicy(t, e, "client3", "foo", "Publish", true)
+			requirePolicy(t, e, "client1", "foo", "Subscribe", false)
 			requirePolicy(t, e, "client2", "foo", "Publish", false)
 
 			require.NoError(t, os.WriteFile(path, []byte(malformedPolicy(tc.row)), 0o600))
@@ -76,17 +78,28 @@ func TestAuthzEnforcerReloadMalformedPolicyRowKeepsPolicy(t *testing.T) {
 			require.Error(t, err)
 			require.Contains(t, err.Error(), path+":3")
 
-			// The previous policy is still in force, and the lock was released.
-			requirePolicy(t, e, "client1", "foo", "Subscribe", true)
+			// The previous policy is still in force, none of the rows before
+			// the bad one were loaded, and the lock was released.
+			requirePolicy(t, e, "client3", "foo", "Publish", true)
+			requirePolicy(t, e, "client1", "foo", "Subscribe", false)
 			requirePolicy(t, e, "client2", "foo", "Publish", false)
 
 			// A corrected file reloads.
 			require.NoError(t, os.WriteFile(path, []byte("p, client2, foo, Publish\n"), 0o600))
 			require.NoError(t, e.reload())
-			requirePolicy(t, e, "client1", "foo", "Subscribe", false)
+			requirePolicy(t, e, "client3", "foo", "Publish", false)
 			requirePolicy(t, e, "client2", "foo", "Publish", true)
 		})
 	}
+}
+
+// A line too long to read is reported with its line number too.
+func TestNewAuthzEnforcerPolicyLineTooLong(t *testing.T) {
+	path := writePolicy(t, "p, client1, foo, Subscribe\n# "+strings.Repeat("x", 128*1024)+"\n")
+	e, err := newAuthzEnforcer(authzTestModel, path)
+	require.Error(t, err)
+	require.Nil(t, e)
+	require.Contains(t, err.Error(), path+":2")
 }
 
 // Ensure a server refuses to start, with an error naming the bad line, when

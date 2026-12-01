@@ -64,12 +64,19 @@ func (a *policyFileAdapter) LoadPolicy(m model.Model) error {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	for line := 1; scanner.Scan(); line++ {
+	line := 0
+	for scanner.Scan() {
+		line++
 		if err := loadPolicyRow(strings.TrimSpace(scanner.Text()), m); err != nil {
 			return fmt.Errorf("%s:%d: %w", a.path, line, err)
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		// The line being read when the scan failed, such as one too long to
+		// buffer, is the one after the last that was loaded.
+		return fmt.Errorf("%s:%d: %w", a.path, line+1, err)
+	}
+	return nil
 }
 
 func loadPolicyRow(row string, m model.Model) (err error) {
