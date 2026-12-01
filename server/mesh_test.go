@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	gnatsd "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
@@ -98,7 +98,7 @@ func TestMeshSurvivesSeedFailure(t *testing.T) {
 
 	c, err := lift.Connect([]string{"localhost:5050", "localhost:5051", "localhost:5052"})
 	require.NoError(t, err)
-	require.NoError(t, c.CreateStream(context.Background(), "foo", "foo", lift.ReplicationFactor(3)))
+	require.NoError(t, c.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
 	c.Close()
 	getPartitionLeader(t, 10*time.Second, "foo", 0, s1, s2, s3)
 	publishUntilAcked(t, 10*time.Second, 5051, "foo")
@@ -314,6 +314,12 @@ func TestValidateClustering(t *testing.T) {
 		"bad advertise":       {func(c *Config) { c.Clustering.Advertise = "host:abc" }, "invalid clustering.advertise"},
 		"bcrypt-like secret":  {func(c *Config) { c.Clustering.Secret = "$2a$10$abc" }, "can't start with"},
 		"replication too big": {func(c *Config) { c.Clustering.ReplicationMaxBytes = 128 * 1024 * 1024 }, "above the maximum"},
+		"namespace wildcard":  {func(c *Config) { c.Clustering.Namespace = "a.*" }, "invalid clustering.namespace"},
+		"namespace space":     {func(c *Config) { c.Clustering.Namespace = "a b" }, "invalid clustering.namespace"},
+		"namespace empty tok": {func(c *Config) { c.Clustering.Namespace = "a..b" }, "invalid clustering.namespace"},
+		"namespace system":    {func(c *Config) { c.Clustering.Namespace = "$SYS" }, "invalid clustering.namespace"},
+		"namespace slash":     {func(c *Config) { c.Clustering.Namespace = "a/b" }, "invalid clustering.namespace"},
+		"namespace unicode":   {func(c *Config) { c.Clustering.Namespace = "ü" }, "invalid clustering.namespace"},
 	} {
 		c := valid()
 		tc.mutate(c)
@@ -365,7 +371,7 @@ func TestWaitForLeaderInterest(t *testing.T) {
 	getMetadataLeader(t, 10*time.Second, s)
 	c, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, c.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, c.CreateStream(context.Background(), "foo"))
 	c.Close()
 	waitForPartition(t, 10*time.Second, "foo", 0, s)
 	p := s.metadata.GetPartition("foo", 0)
@@ -379,7 +385,7 @@ func TestWaitForLeaderInterest(t *testing.T) {
 	ctx := context.Background()
 
 	// The leader's own subscription is local: no wait.
-	require.Less(t, timed(ctx, "foo"), 20*time.Millisecond)
+	require.Less(t, timed(ctx, s.partitionSubject("foo", 0)), 20*time.Millisecond)
 
 	// A subject nobody subscribes to stands in for a leader whose
 	// subscription hasn't arrived. Right after a leader change: wait, once.
@@ -399,9 +405,9 @@ func TestWaitForLeaderInterest(t *testing.T) {
 	p.interestWaitFailed.Store(0)
 	require.Less(t, timed(ctx, "foo.none"), 20*time.Millisecond)
 
-	// Publishes outside any stream (PublishToSubject) never wait.
+	// Unknown streams never wait.
 	start := time.Now()
-	s.api.waitForLeaderInterest(ctx, "", 0, "nothing")
+	s.api.waitForLeaderInterest(ctx, "nothing", 0, s.partitionSubject("nothing", 0))
 	require.Less(t, time.Since(start), 20*time.Millisecond)
 }
 

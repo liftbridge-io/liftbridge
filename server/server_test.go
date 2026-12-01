@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
@@ -249,7 +249,7 @@ func getPartitionLeader(t *testing.T, timeout time.Duration, name string, partit
 	return leader
 }
 
-func forceLogClean(t *testing.T, subject, name string, s *Server) {
+func forceLogClean(t *testing.T, name string, s *Server) {
 	partition := s.metadata.GetPartition(name, 0)
 	if partition == nil {
 		stackFatalf(t, "Stream not found")
@@ -694,8 +694,7 @@ func TestSubscribeOffsetOverflow(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -750,8 +749,7 @@ func TestSubscribeOffsetOverflowEmptyStream(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Subscribe with overflowed offset. This should wait for new messages
@@ -801,8 +799,7 @@ func TestSubscribeOffsetUnderflow(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -815,7 +812,7 @@ func TestSubscribeOffsetUnderflow(t *testing.T) {
 	}
 
 	// Force log clean.
-	forceLogClean(t, subject, name, s1)
+	forceLogClean(t, name, s1)
 
 	// Subscribe with underflowed offset. This should set the offset to 1.
 	gotMsg := make(chan struct{})
@@ -844,7 +841,8 @@ func TestStreamRetentionBytes(t *testing.T) {
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
 	s1Config.Streams.SegmentMaxBytes = 1
-	s1Config.Streams.RetentionMaxBytes = 100
+	// One message per segment; the limit keeps only the newest one.
+	s1Config.Streams.RetentionMaxBytes = 75
 	s1Config.BatchMaxMessages = 1
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
@@ -858,8 +856,7 @@ func TestStreamRetentionBytes(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -872,7 +869,7 @@ func TestStreamRetentionBytes(t *testing.T) {
 	}
 
 	// Force log clean.
-	forceLogClean(t, subject, name, s1)
+	forceLogClean(t, name, s1)
 
 	// The first message read back should have offset 9.
 	msgs := make(chan *lift.Message, 1)
@@ -915,8 +912,7 @@ func TestStreamRetentionMessages(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -929,7 +925,7 @@ func TestStreamRetentionMessages(t *testing.T) {
 	}
 
 	// Force log clean.
-	forceLogClean(t, subject, name, s1)
+	forceLogClean(t, name, s1)
 
 	// The first message read back should have offset 5.
 	msgs := make(chan *lift.Message, 1)
@@ -972,8 +968,7 @@ func TestStreamRetentionAge(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -986,7 +981,7 @@ func TestStreamRetentionAge(t *testing.T) {
 	}
 
 	// Force log clean.
-	forceLogClean(t, subject, name, s1)
+	forceLogClean(t, name, s1)
 
 	// We expect all segments but the last to be truncated due to age, so the
 	// first message read back should have offset 9.
@@ -1031,8 +1026,7 @@ func TestSubscribeEarliest(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -1045,7 +1039,7 @@ func TestSubscribeEarliest(t *testing.T) {
 	}
 
 	// Force log clean.
-	forceLogClean(t, subject, name, s1)
+	forceLogClean(t, name, s1)
 
 	// Subscribe with EARLIEST. This should start reading from offset 1.
 	gotMsg := make(chan struct{})
@@ -1084,8 +1078,7 @@ func TestSubscribeLatest(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -1134,8 +1127,7 @@ func TestSubscribeNewOnly(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -1206,8 +1198,7 @@ func TestSubscribeStartTime(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Publish some messages.
@@ -1401,8 +1392,7 @@ func TestPropagatedShrinkExpandISR(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name,
+	err = client.CreateStream(context.Background(), name,
 		lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
@@ -1468,8 +1458,7 @@ func TestPauseStreamAllPartitions(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Partitions(2))
+	err = client.CreateStream(context.Background(), name, lift.Partitions(2))
 	require.NoError(t, err)
 
 	// Check partition load counts.
@@ -1560,8 +1549,7 @@ func TestPauseStreamSomePartitions(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Partitions(2))
+	err = client.CreateStream(context.Background(), name, lift.Partitions(2))
 	require.NoError(t, err)
 
 	// Try to pause a non-existing partition.
@@ -1629,7 +1617,7 @@ func TestPauseStreamPropagate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	name := "foo"
-	err = client.CreateStream(ctx, "foo", name)
+	err = client.CreateStream(ctx, name)
 	require.NoError(t, err)
 
 	// Pause stream on follower.
@@ -1669,8 +1657,7 @@ func TestSetStreamReadonlyAllPartitions(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Partitions(2))
+	err = client.CreateStream(context.Background(), name, lift.Partitions(2))
 	require.NoError(t, err)
 
 	// Set the stream as readonly.
@@ -1714,8 +1701,7 @@ func TestSetStreamReadonlySomePartitions(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Partitions(2))
+	err = client.CreateStream(context.Background(), name, lift.Partitions(2))
 	require.NoError(t, err)
 
 	// Try to set a non-existing stream as readonly.
@@ -1792,8 +1778,7 @@ func TestSetStreamReadonlySubscription(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Partitions(2))
+	err = client.CreateStream(context.Background(), name, lift.Partitions(2))
 	require.NoError(t, err)
 
 	// Publish a message to the stream.
@@ -1853,7 +1838,7 @@ func TestSetStreamReadonlyPropagate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	name := "foo"
-	err = client.CreateStream(ctx, "foo", name)
+	err = client.CreateStream(ctx, name)
 	require.NoError(t, err)
 
 	// Set the stream as readonly on follower.
@@ -1911,8 +1896,7 @@ func TestPublishNoSuchPartition(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -1960,8 +1944,7 @@ func TestRaftLogListener(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	// Delete stream.

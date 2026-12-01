@@ -3,25 +3,19 @@ id: envelope-protocol
 title: Envelope Protocol
 ---
 
-Liftbridge works by wrapping NATS with higher-level stream APIs. It is also
-possible for a client to publish messages to Liftbridge via NATS directly.
-Liftbridge accepts plain NATS messages, allowing it to make existing subjects
-durable without any publisher changes. However, these messages will not have
-features such as acks.
-
-In order to opt into Liftbridge-specific features, the message must be prefixed
-with an envelope header and be encoded as a `Message` (defined in
-[api.proto](https://github.com/liftbridge-io/liftbridge-api/blob/master/api.proto)).
-Stream acks sent over NATS use the same envelope protocol. This envelope
-protocol is described below. Refer
-[here](https://github.com/liftbridge-io/liftbridge-api) for more information on
-the Liftbridge API.
+Liftbridge nodes talk to each other over NATS, which runs inside every node
+(see [Clustering](./embedded_nats.md)). Every message they exchange over NATS
+is prefixed with the envelope header described here. This is an internal
+format: clients use the gRPC API
+([api.proto](https://github.com/liftbridge-io/liftbridge-api/blob/master/api.proto))
+and never see it, and Liftbridge no longer accepts messages published to NATS
+by anything other than a Liftbridge node.
 
 ## Liftbridge Envelope Header
 
-All Liftbridge messages and RPCs sent over NATS are prefixed with an envelope
-header. This includes client-facing messages, such as publishes and acks, as
-well as internal RPCs like replication.
+All messages and RPCs Liftbridge nodes send over NATS are prefixed with an
+envelope header: publishes forwarded to a partition leader (an internal
+`PublishedMessage`) and the acks returned for them, and RPCs like replication.
 
 ```plaintext
 0               8               16              24              32
@@ -68,8 +62,8 @@ This is the Liftbridge-specific message type the envelope contains:
 
 | MsgType | Name                      | Description                                            | Internal |
 | :------ | :------------------------ | :----------------------------------------------------- | :------- |
-| 0       | Publish                   | Client-published message                               | no       |
-| 1       | Ack                       | Server-published ack                                   | no       |
+| 0       | (PublishV2)               | Publish before v3; no longer accepted                  | yes      |
+| 1       | Ack                       | Ack for a published message                            | yes      |
 | 2       | ReplicationRequest        | Request to replicate partition data                    | yes      |
 | 3       | ReplicationResponse       | Response to ReplicationRequest                         | yes      |
 | 4       | RaftJoinRequest           | Request to join Raft cluster                           | yes      |
@@ -83,9 +77,9 @@ This is the Liftbridge-specific message type the envelope contains:
 | 12      | PartitionStatusRequest    | Request to get partition status                        | yes      |
 | 13      | PartitionStatusResponse   | Response to PartitionStatusRequest                     | yes      |
 | 14      | PartitionNotification     | Signal new data or a HW advance for partition          | yes      |
+| 15      | Publish                   | Message published to a stream partition                | yes      |
 
 ### CRC-32C [4 bytes, optional]
 
 The CRC-32C (Castagnoli) is the checksum of the payload (i.e. from HeaderLen to
-the end). This is optional but should significantly reduce the chance that a
-random NATS message is interpreted as a Liftbridge message.
+the end). This is optional.

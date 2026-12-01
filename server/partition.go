@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/Workiva/go-datastructures/queue"
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/nats-io/nats.go"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"
@@ -165,6 +165,7 @@ type partition struct {
 	leaderOffsetSub               *nats.Subscription // Subscription for leader epoch offset requests from followers
 	log                           commitlog.CommitLog
 	srv                           *Server
+	lastDropWarn                  atomic.Int64 // UnixNano of the last dropped-message warning
 	isLeading                     bool
 	isFollowing                   bool
 	isClosed                      bool
@@ -231,8 +232,7 @@ func (s *Server) newPartition(protoPartition *proto.Partition, recovered bool, c
 	var (
 		file = filepath.Join(s.config.DataDir, "streams", protoPartition.Stream,
 			strconv.FormatInt(int64(protoPartition.Id), 10))
-		name = fmt.Sprintf("[subject=%s, stream=%s, partition=%d]",
-			protoPartition.Subject, protoPartition.Stream, protoPartition.Id)
+		name = fmt.Sprintf("[stream=%s, partition=%d]", protoPartition.Stream, protoPartition.Id)
 
 		log, err = commitlog.New(commitlog.Options{
 			Name:                 name,
@@ -322,7 +322,7 @@ func (s *Server) replacePartition(oldPartition *partition, recovered bool, confi
 
 // String returns a human-readable string representation of the partition.
 func (p *partition) String() string {
-	return fmt.Sprintf("[subject=%s, stream=%s, partition=%d]", p.Subject, p.Stream, p.Id)
+	return fmt.Sprintf("[stream=%s, partition=%d]", p.Stream, p.Id)
 }
 
 // close stops the partition if it is running and closes the commit log. Must
@@ -625,15 +625,13 @@ func (p *partition) newSubscribeLoop(ctx context.Context, groupID, consumerID st
 
 			var (
 				msg = &client.Message{
-					Stream:       p.Stream,
-					Partition:    p.Id,
-					Offset:       offset,
-					Key:          m.Key(),
-					Value:        msgValue,
-					Timestamp:    timestamp,
-					Headers:      headers,
-					Subject:      string(headers["subject"]),
-					ReplySubject: string(headers["reply"]),
+					Stream:    p.Stream,
+					Partition: p.Id,
+					Offset:    offset,
+					Key:       m.Key(),
+					Value:     msgValue,
+					Timestamp: timestamp,
+					Headers:   headers,
 				}
 			)
 			select {
@@ -1306,15 +1304,13 @@ func (p *partition) handleReplicationResponse(msg *nats.Msg) int {
 // getReplicationRequestInbox returns the NATS subject to send replication
 // requests to.
 func (p *partition) getReplicationRequestInbox() string {
-	return fmt.Sprintf("%s.%s.%d.replicate",
-		p.srv.config.Clustering.Namespace, p.Stream, p.Id)
+	return p.srv.replicationRequestSubject(p.Stream, p.Id)
 }
 
 // getLeaderOffsetRequestInbox returns the NATS subject to send leader epoch
 // offset requests to.
 func (p *partition) getLeaderOffsetRequestInbox() string {
-	return fmt.Sprintf("%s.%s.%d.offset",
-		p.srv.config.Clustering.Namespace, p.Stream, p.Id)
+	return p.srv.leaderOffsetRequestSubject(p.Stream, p.Id)
 }
 
 // autoPauseLoop is a long-running loop the leader runs to check if the
@@ -1388,29 +1384,20 @@ func (p *partition) messageProcessingLoop(recvChan <-chan *nats.Msg, stop <-chan
 		case msg = <-recvChan:
 		}
 
+		m := p.toCommitLogMessage(msg, leaderEpoch)
+		if m == nil {
+			continue
+		}
 		p.mu.Lock()
 		p.messagesReceivedTimestamps.update()
 		p.mu.Unlock()
-
-		m := natsToProtoMessage(msg, leaderEpoch)
 
 		if p.encryptionHandler != nil {
 			// Encrypt value
 			encryptedValue, err := p.encryptionHandler.Seal(m.Value)
 
 			if err != nil {
-				ack := &client.Ack{
-					Stream:             p.Stream,
-					PartitionSubject:   p.Subject,
-					MsgSubject:         string(m.Headers["subject"]),
-					AckInbox:           m.AckInbox,
-					CorrelationId:      m.CorrelationID,
-					AckPolicy:          m.AckPolicy,
-					ReceptionTimestamp: m.Timestamp,
-					AckError:           client.Ack_ENCRYPTION,
-				}
-
-				p.sendAck(ack)
+				p.sendAck(m.AckInbox, p.newAck(m, 0, client.Ack_ENCRYPTION))
 				p.srv.logger.Errorf("Failed to encrypt message %s: %v", p, err)
 				continue
 			}
@@ -1440,22 +1427,15 @@ func (p *partition) messageProcessingLoop(recvChan <-chan *nats.Msg, stop <-chan
 			// First, drain any immediately available messages without blocking
 			select {
 			case msg = <-recvChan:
-				m := natsToProtoMessage(msg, leaderEpoch)
+				m := p.toCommitLogMessage(msg, leaderEpoch)
+				if m == nil {
+					continue batchLoop
+				}
 
 				if p.encryptionHandler != nil {
 					encryptedValue, err := p.encryptionHandler.Seal(m.Value)
 					if err != nil {
-						ack := &client.Ack{
-							Stream:             p.Stream,
-							PartitionSubject:   p.Subject,
-							MsgSubject:         string(m.Headers["subject"]),
-							AckInbox:           m.AckInbox,
-							CorrelationId:      m.CorrelationID,
-							AckPolicy:          m.AckPolicy,
-							ReceptionTimestamp: m.Timestamp,
-							AckError:           client.Ack_ENCRYPTION,
-						}
-						p.sendAck(ack)
+						p.sendAck(m.AckInbox, p.newAck(m, 0, client.Ack_ENCRYPTION))
 						p.srv.logger.Errorf("Failed to encrypt message %s: %v", p, err)
 						continue batchLoop
 					}
@@ -1476,22 +1456,15 @@ func (p *partition) messageProcessingLoop(recvChan <-chan *nats.Msg, stop <-chan
 				// Wait for more messages or timeout
 				select {
 				case msg = <-recvChan:
-					m := natsToProtoMessage(msg, leaderEpoch)
+					m := p.toCommitLogMessage(msg, leaderEpoch)
+					if m == nil {
+						continue batchLoop
+					}
 
 					if p.encryptionHandler != nil {
 						encryptedValue, err := p.encryptionHandler.Seal(m.Value)
 						if err != nil {
-							ack := &client.Ack{
-								Stream:             p.Stream,
-								PartitionSubject:   p.Subject,
-								MsgSubject:         string(m.Headers["subject"]),
-								AckInbox:           m.AckInbox,
-								CorrelationId:      m.CorrelationID,
-								AckPolicy:          m.AckPolicy,
-								ReceptionTimestamp: m.Timestamp,
-								AckError:           client.Ack_ENCRYPTION,
-							}
-							p.sendAck(ack)
+							p.sendAck(m.AckInbox, p.newAck(m, 0, client.Ack_ENCRYPTION))
 							p.srv.logger.Errorf("Failed to encrypt message %s: %v", p, err)
 							continue batchLoop
 						}
@@ -1527,18 +1500,7 @@ func (p *partition) messageProcessingLoop(recvChan <-chan *nats.Msg, stop <-chan
 			// AckErr should be dispatched if ErrIncorrectOffset is raised.
 			if errors.Is(err, commitlog.ErrIncorrectOffset) {
 				msg := msgBatch[0]
-				ack := &client.Ack{
-					Stream:             p.Stream,
-					PartitionSubject:   p.Subject,
-					MsgSubject:         string(msg.Headers["subject"]),
-					AckInbox:           msg.AckInbox,
-					CorrelationId:      msg.CorrelationID,
-					AckPolicy:          msg.AckPolicy,
-					ReceptionTimestamp: msg.Timestamp,
-					AckError:           client.Ack_INCORRECT_OFFSET,
-				}
-
-				p.sendAck(ack)
+				p.sendAck(msg.AckInbox, p.newAck(msg, 0, client.Ack_INCORRECT_OFFSET))
 			}
 			p.srv.logger.Errorf("Failed to append to log %s: %v", p, err)
 			continue
@@ -1572,20 +1534,11 @@ func (p *partition) messageProcessingLoop(recvChan <-chan *nats.Msg, stop <-chan
 // adds the pending message to the commit queue. Messages are removed from the
 // queue and committed when the entire ISR has replicated them.
 func (p *partition) processPendingMessage(offset int64, msg *commitlog.Message) {
-	ack := &client.Ack{
-		Stream:             p.Stream,
-		PartitionSubject:   p.Subject,
-		MsgSubject:         string(msg.Headers["subject"]),
-		Offset:             offset,
-		AckInbox:           msg.AckInbox,
-		CorrelationId:      msg.CorrelationID,
-		AckPolicy:          msg.AckPolicy,
-		ReceptionTimestamp: msg.Timestamp,
-	}
+	ack := p.newAck(msg, offset, client.Ack_OK)
 	if msg.AckPolicy == client.AckPolicy_LEADER {
 		// Send the ack now since AckPolicy_LEADER means we ack as soon as the
 		// leader has written the message to its WAL.
-		p.sendAck(ack)
+		p.sendAck(msg.AckInbox, ack)
 	}
 
 	// Fast path: skip commit queue for RF=1 when ack policy doesn't require
@@ -1598,7 +1551,7 @@ func (p *partition) processPendingMessage(offset int64, msg *commitlog.Message) 
 		return
 	}
 
-	if err := p.commitQueue.Put(ack); err != nil {
+	if err := p.commitQueue.Put(&pendingAck{inbox: msg.AckInbox, ack: ack}); err != nil {
 		// An error here indicates the queue was disposed as a result of the
 		// leader stepping down.
 		p.srv.logger.Errorf("Failed to add message to commit queue for partition %s: %v", p, err)
@@ -1690,7 +1643,7 @@ func (p *partition) commitLoop(stop chan struct{}) {
 			p.sendPartitionNotification(replica)
 		}
 		committed, err := p.commitQueue.TakeUntil(func(pending interface{}) bool {
-			return pending.(*client.Ack).Offset <= minLatest
+			return pending.(*pendingAck).ack.Offset <= minLatest
 		})
 
 		// An error here indicates the queue was disposed as a result of the
@@ -1704,28 +1657,54 @@ func (p *partition) commitLoop(stop chan struct{}) {
 		}
 
 		// Ack any committed entries (if applicable).
-		for _, ackIface := range committed {
-			ack := ackIface.(*client.Ack)
+		for _, pending := range committed {
+			pa := pending.(*pendingAck)
 			// Only send an ack if the AckPolicy is ALL.
-			if ack.AckPolicy == client.AckPolicy_ALL {
-				p.sendAck(ack)
+			if pa.ack.AckPolicy == client.AckPolicy_ALL {
+				p.sendAck(pa.inbox, pa.ack)
 			}
 		}
 	}
 }
 
-// sendAck publishes an ack to the specified AckInbox. If no AckInbox is set,
-// this does nothing.
-func (p *partition) sendAck(ack *client.Ack) {
-	if ack.AckInbox == "" {
+// pendingAck is a message in the commit queue: its ack, and the inbox the
+// ack goes to once the message is committed.
+type pendingAck struct {
+	inbox string
+	ack   *client.Ack
+}
+
+// newAck returns the ack for a message published to this partition, with the
+// given offset (0 if it wasn't appended) and error (Ack_OK if none).
+func (p *partition) newAck(m *commitlog.Message, offset int64, ackErr client.Ack_Error) *client.Ack {
+	return &client.Ack{
+		Stream:             p.Stream,
+		Partition:          p.Id,
+		Offset:             offset,
+		CorrelationId:      m.CorrelationID,
+		AckPolicy:          m.AckPolicy,
+		ReceptionTimestamp: m.Timestamp,
+		AckError:           ackErr,
+	}
+}
+
+// sendAck publishes an ack, with its commit timestamp, to the given inbox. If
+// the inbox is empty, this does nothing.
+func (p *partition) sendAck(inbox string, ack *client.Ack) {
+	ack.CommitTimestamp = timestamp()
+	p.publishAck(inbox, ack)
+}
+
+// publishAck publishes an ack to the given inbox, if any.
+func (p *partition) publishAck(inbox string, ack *client.Ack) {
+	if inbox == "" {
 		return
 	}
-	ack.CommitTimestamp = timestamp()
 	data, err := proto.MarshalAck(ack)
 	if err != nil {
 		panic(err)
 	}
-	if err := p.srv.ncAcks.Publish(ack.AckInbox, data); err != nil {
+	if err := p.srv.ncAcks.Publish(inbox, data); err != nil {
 		p.srv.logger.Errorf("Error sending ack for partition %s: %v", p, err)
 	}
 }
@@ -1737,26 +1716,7 @@ func (p *partition) sendTooLargeNack(msg *commitlog.Message) {
 	p.srv.logger.Errorf(
 		"Rejecting message received on partition %s that exceeds clustering.replication.max.bytes (%d)",
 		p, p.srv.config.Clustering.ReplicationMaxBytes)
-	if msg.AckInbox == "" {
-		return
-	}
-	ack := &client.Ack{
-		Stream:             p.Stream,
-		PartitionSubject:   p.Subject,
-		MsgSubject:         string(msg.Headers["subject"]),
-		AckInbox:           msg.AckInbox,
-		CorrelationId:      msg.CorrelationID,
-		AckPolicy:          msg.AckPolicy,
-		ReceptionTimestamp: msg.Timestamp,
-		AckError:           client.Ack_TOO_LARGE,
-	}
-	data, err := proto.MarshalAck(ack)
-	if err != nil {
-		panic(err)
-	}
-	if err := p.srv.ncAcks.Publish(ack.AckInbox, data); err != nil {
-		p.srv.logger.Errorf("Error sending ack for partition %s: %v", p, err)
-	}
+	p.publishAck(msg.AckInbox, p.newAck(msg, 0, client.Ack_TOO_LARGE))
 }
 
 // replicationRequestLoop is a long-running loop which sends replication
@@ -2325,52 +2285,47 @@ func (p *partition) pauseReplication() {
 	p.pause = true
 }
 
-// getSubject returns the derived NATS subject the partition should subscribe
-// to. A partitioned stream maps to separate NATS subjects: subject, subject.1,
-// subject.2, etc.
+// getSubject returns the NATS subject the partition receives published
+// messages on, derived from the namespace, stream name and partition ID.
 func (p *partition) getSubject() string {
-	if p.Id == 0 {
-		return p.Subject
-	}
-	return fmt.Sprintf("%s.%d", p.Subject, p.Id)
+	// Derived from the stream name, not the stored subject, so streams from
+	// before subjects became internal get their own subject too.
+	return p.srv.partitionSubject(p.Stream, p.Id)
 }
 
-// getMessage converts the given payload into a client Message if it is one.
-// This is indicated by the presence of the envelope magic number. If it is
-// not, nil is returned.
-func getMessage(data []byte) *client.Message {
-	msg, err := proto.UnmarshalPublish(data)
-	if err != nil {
+// toCommitLogMessage converts a message received on the partition's subject to
+// a commit log message. Only Liftbridge publish envelopes addressed to this
+// stream partition are accepted: anything else (not an envelope, or for
+// another stream or partition) returns nil and is dropped.
+func (p *partition) toCommitLogMessage(msg *nats.Msg, leaderEpoch uint64) *commitlog.Message {
+	published, err := proto.UnmarshalPublish(msg.Data)
+	if err != nil || published.Stream != p.Stream || published.Partition != p.Id {
+		// Rate-limited. Only Liftbridge nodes reach this subject, so this
+		// means a bug or a node of another version (not supported; such a
+		// node mostly causes timeouts that never get here).
+		now := time.Now().UnixNano()
+		if last := p.lastDropWarn.Load(); now-last > int64(time.Minute) &&
+			p.lastDropWarn.CompareAndSwap(last, now) {
+			p.srv.logger.Warnf("Dropping messages received for partition %s that aren't "+
+				"publishes to it (is a node running another Liftbridge version?)", p)
+		}
 		return nil
 	}
-	return msg
-}
-
-// natsToProtoMessage converts the given NATS message to a commit log Message.
-func natsToProtoMessage(msg *nats.Msg, leaderEpoch uint64) *commitlog.Message {
-	message := getMessage(msg.Data)
 	m := &commitlog.Message{
-		MagicByte:   1,
-		Timestamp:   timestamp(),
-		LeaderEpoch: leaderEpoch,
-		Headers:     make(map[string][]byte),
+		MagicByte:     1,
+		Timestamp:     timestamp(),
+		LeaderEpoch:   leaderEpoch,
+		Key:           published.Key,
+		Value:         published.Value,
+		Headers:       make(map[string][]byte, len(published.Headers)),
+		AckInbox:      published.AckInbox,
+		CorrelationID: published.CorrelationId,
+		AckPolicy:     client.AckPolicy(published.AckPolicy),
+		Offset:        published.ExpectedOffset,
 	}
-
-	if message != nil {
-		m.Key = message.Key
-		m.Value = message.Value
-		for key, value := range message.Headers {
-			m.Headers[key] = value
-		}
-		m.AckInbox = message.AckInbox
-		m.CorrelationID = message.CorrelationId
-		m.AckPolicy = message.AckPolicy
-		m.Offset = message.Offset
-	} else {
-		m.Value = msg.Data
+	for key, value := range published.Headers {
+		m.Headers[key] = value
 	}
-	m.Headers["subject"] = []byte(msg.Subject)
-	m.Headers["reply"] = []byte(msg.Reply)
 	return m
 }
 
@@ -2437,7 +2392,7 @@ func (p *partition) handoffCandidate() (string, uint64) {
 // once the processing loop has exited nobody receives, and a blocked send
 // would block NATS dispatch forever.
 func (p *partition) subscribePublishes(recvChan chan *nats.Msg, stop chan struct{}) (*nats.Subscription, error) {
-	sub, err := p.srv.nc.QueueSubscribe(p.getSubject(), p.Group, func(m *nats.Msg) {
+	sub, err := p.srv.nc.Subscribe(p.getSubject(), func(m *nats.Msg) {
 		select {
 		case recvChan <- m:
 		case <-stop:

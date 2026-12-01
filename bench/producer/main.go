@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/urfave/cli"
 
 	"github.com/liftbridge-io/liftbridge/bench/common"
@@ -232,7 +232,7 @@ func createStream(ctx context.Context, client lift.Client, cfg config, prefix, r
 	}()
 	for attempt := 0; attempt < 60; attempt++ {
 		name := fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), attempt)
-		err := client.CreateStream(ctx, name, name,
+		err := client.CreateStream(ctx, name,
 			lift.Partitions(int32(cfg.partitions)), lift.ReplicationFactor(int32(cfg.rf)))
 		if err != nil {
 			return "", nil, fmt.Errorf("failed to create stream: %w", err)

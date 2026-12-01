@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/hako/durafmt"
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/nats-io/nuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -967,9 +968,19 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// validateClustering checks the route (inter-node) settings.
+// validNamespace is one or more tokens of ASCII letters, digits, '-' and '_',
+// separated by single dots.
+var validNamespace = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
+
+// validateClustering checks the route (inter-node) settings and the namespace.
 func (c *Config) validateClustering() error {
 	cl := c.Clustering
+	// The namespace prefixes every internal NATS subject and names the NATS
+	// cluster.
+	if !validNamespace.MatchString(cl.Namespace) {
+		return fmt.Errorf("invalid clustering.namespace %q: use ASCII letters, digits, '-' "+
+			"or '_', with single dots between them", cl.Namespace)
+	}
 	if cl.Listen.Port < 0 || cl.Listen.Port > 65535 {
 		return fmt.Errorf("invalid %s port %d", configClusteringListen, cl.Listen.Port)
 	}

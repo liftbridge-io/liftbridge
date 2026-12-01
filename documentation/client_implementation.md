@@ -9,22 +9,44 @@ inaccurate, feel free to make a PR fixing it.
 
 ## Generating gRPC API
 
-Liftbridge relies on gRPC and Protocol Buffers (protobufs) for its API. These
-definitions are stored in the
-[liftbridge-api](https://github.com/liftbridge-io/liftbridge-api) repository.
-Refer to the [gRPC documentation](https://grpc.io/docs/) for guidance on
-generating the gRPC code from the protobuf definitions for your particular
-programming language. The liftbridge-api repository also contains generated
-code for some languages which you can use in your client library (for example,
-the official Go client [relies on](https://github.com/liftbridge-io/go-liftbridge/blob/6fbf530bb220797fd91174d9f858fad3114dbc48/go.mod#L8)
-the generated Go code in liftbridge-api). If there is no generated code for
-your language, feel free to make a PR adding it. Otherwise, you can simply
-vendor the generated code alongside your client library.
+Liftbridge relies on gRPC and Protocol Buffers (protobufs) for its API. Clients
+talk to Liftbridge through this API only. These definitions are stored in the
+[liftbridge-api](https://github.com/liftbridge-io/liftbridge-api) repository,
+in `api.proto`. Refer to the [gRPC documentation](https://grpc.io/docs/) for
+guidance on generating the gRPC code from the protobuf definitions for your
+particular programming language. The liftbridge-api repository also contains
+generated code for some languages which you can use in your client library.
+For example, the official Go client (`github.com/liftbridge-io/go-liftbridge/v3`)
+relies on the generated Go code in liftbridge-api
+(`github.com/liftbridge-io/liftbridge-api/v3/go`). If there is no generated
+code for your language, feel free to make a PR adding it. Otherwise, you can
+simply vendor the generated code alongside your client library.
 
 Generating the gRPC API results in a low-level client that can be used to talk
 to Liftbridge. However, it's useful to implement a higher-level client that
 provides a more user-friendly abstraction. The remainder of this guide relates
 to implementing a high-level client.
+
+### API Version 3
+
+This guide describes version 3 of the API (the liftbridge-api module
+`github.com/liftbridge-io/liftbridge-api/v3`). Version 3 identifies streams by
+name only and has no NATS concepts. Compared to version 2, it removes:
+
+- the `PublishToSubject` RPC;
+- `subject` and `group` from `CreateStreamRequest`;
+- `ackInbox` from `PublishRequest`, since acks come back on the `Publish` and
+  `PublishAsync` RPCs;
+- `subject`, `replySubject`, `ackInbox`, `correlationId`, and `ackPolicy` from
+  `Message`;
+- `partitionSubject`, `msgSubject`, and `ackInbox` from `Ack`, which gains a
+  `partition` field;
+- `subject` from `StreamMetadata`.
+
+The protobuf package is still `proto`, so version 2 clients keep working
+against a version 3 server for the features that still exist. Fields they send
+that version 3 removed are ignored, and `PublishToSubject` returns an
+`Unimplemented` gRPC error.
 
 ## Client Interface
 
@@ -32,22 +54,24 @@ A high-level client has the following operations:
 
 | Operation | Description |
 |:----|:----|
-| [CreateStream](#createstream) | Creates a new stream attached to a NATS subject (or group of related NATS subjects if partitioned) |
+| [CreateStream](#createstream) | Creates a new stream with the given name |
 | [DeleteStream](#deletestream) | Deletes a stream and all of its partitions |
 | [PauseStream](#pausestream) | Pauses some or all of a stream's partitions until they are published to |
 | [SetStreamReadonly](#setstreamreadonly) | Sets some or all of a stream's partitions as readonly or readwrite |
-| [Subscribe](#subscribe) | Creates an ephemeral subscription for a given stream that messages are received on |
+| [Subscribe](#subscribe) | Creates an ephemeral subscription for a given stream partition that messages are received on |
 | [Publish](#publish) | Publishes a new message to a Liftbridge stream |
 | [PublishAsync](#publishasync) | Publishes a new message to a Liftbridge stream asynchronously |
-| [PublishToSubject](#publishtosubject) | Publishes a new message to a NATS subject |
 | [FetchMetadata](#fetchmetadata) | Retrieves metadata from the cluster |
 | [FetchPartitionMetadata](#fetchpartitionmetadata) | Retrieves partition metadata from the partition leader |
 | [SetCursor](#setcursor) | Persists a cursor position for a particular stream partition. |
 | [FetchCursor](#fetchcursor) | Retrieves a cursor position for a particular stream partition. |
+| CreateConsumer | Creates a member of a [consumer group](./consumer_groups.md) |
 | [Close](#close) | Closes any client connections to Liftbridge |
 
 Below is the interface definition of the Go Liftbridge client. We'll walk
-through each of these operations in more detail below.
+through each of these operations in more detail below, except
+`CreateConsumer`, which is covered in the [consumer groups
+documentation](./consumer_groups.md).
 
 ```go
 // Client is the main API used to communicate with a Liftbridge cluster. Call
@@ -56,11 +80,10 @@ type Client interface {
 	// Close the client connection.
 	Close() error
 
-	// CreateStream creates a new stream attached to a NATS subject. Subject is
-	// the NATS subject the stream is attached to, and name is the stream
-	// identifier, unique per subject. It returns ErrStreamExists if a stream
-	// with the given subject and name already exists.
-	CreateStream(ctx context.Context, subject, name string, opts ...StreamOption) error
+	// CreateStream creates a new stream. Name is the stream identifier, unique
+	// in the cluster. It returns ErrStreamExists if a stream with the given
+	// name already exists.
+	CreateStream(ctx context.Context, name string, opts ...StreamOption) error
 
 	// DeleteStream deletes a stream and all of its partitions. Name is the
 	// stream identifier, globally unique.
@@ -86,18 +109,19 @@ type Client interface {
 	// Subscribe creates an ephemeral subscription for the given stream. It
 	// begins receiving messages starting at the configured position and waits
 	// for new messages when it reaches the end of the stream. The default
-	// start position is the end of the stream. It returns an
-	// ErrNoSuchPartition if the given stream or partition does not exist. Use
-	// a cancelable Context to close a subscription.
+	// start position is the end of the stream.
+	// ErrNoSuchPartition is returned if the given stream or partition does not
+	// exist.
+	// ErrReadonlyPartition is return to subscribers when all messages have been
+	// read from a read only stream, or when the configured stop position is
+	// reached.
+	// Use a cancelable Context to close a subscription.
 	Subscribe(ctx context.Context, stream string, handler Handler, opts ...SubscriptionOption) error
 
 	// Publish publishes a new message to the Liftbridge stream. The partition
 	// that gets published to is determined by the provided partition or
 	// Partitioner passed through MessageOptions, if any. If a partition or
-	// Partitioner is not provided, this defaults to the base partition. This
-	// partition determines the underlying NATS subject that gets published to.
-	// To publish directly to a specific NATS subject, use the low-level
-	// PublishToSubject API.
+	// Partitioner is not provided, this defaults to the base partition.
 	//
 	// If the AckPolicy is not NONE, this will synchronously block until the
 	// ack is received. If the ack is not received in time, ErrAckTimeout is
@@ -108,22 +132,9 @@ type Client interface {
 	// asynchronously processes the ack or error for the message.
 	PublishAsync(ctx context.Context, stream string, value []byte, ackHandler AckHandler, opts ...MessageOption) error
 
-	// PublishToSubject publishes a new message to the NATS subject. Note that
-	// because this publishes directly to a subject, there may be multiple (or
-	// no) streams that receive the message. As a result, MessageOptions
-	// related to partitioning will be ignored. To publish at the
-	// stream/partition level, use the high-level Publish API.
-	//
-	// If the AckPolicy is not NONE and a deadline is provided, this will
-	// synchronously block until the first ack is received. If an ack is not
-	// received in time, ErrAckTimeout is returned. If an AckPolicy and
-	// deadline are configured, this returns the first Ack on success,
-	// otherwise it returns nil.
-	PublishToSubject(ctx context.Context, subject string, value []byte, opts ...MessageOption) (*Ack, error)
-
 	// FetchMetadata returns cluster metadata including broker and stream
 	// information.
-	FetchMetadata(ctx context.Context) (*Metadata, error)
+	FetchMetadata(ctx context.Context, opts ...MetadataOption) (*Metadata, error)
 
 	// SetCursor persists a cursor position for a particular stream partition.
 	// This can be used to checkpoint a consumer's position in a stream to
@@ -133,39 +144,51 @@ type Client interface {
 	// FetchCursor retrieves a cursor position for a particular stream
 	// partition. It returns -1 if the cursor does not exist.
 	FetchCursor(ctx context.Context, id, stream string, partition int32) (int64, error)
+
+	// FetchPartitionMetadata retrieves the metadata of a particular partition
+	FetchPartitionMetadata(ctx context.Context, stream string, partition int32) (*PartitionInfo, error)
+
+	// CreateConsumer creates a consumer that is part of a consumer group which
+	// consumes a set of streams. Liftbridge handles assigning partitions to
+	// the group members and tracking the group's position in the streams.
+	CreateConsumer(groupID string, opts ...ConsumerOption) (*Consumer, error)
 }
 ```
 
 ### CreateStream
 
 ```go
-// CreateStream creates a new stream attached to a NATS subject. Subject is
-// the NATS subject the stream is attached to, and name is the stream
-// identifier, unique per subject. It returns ErrStreamExists if a stream
-// with the given subject and name already exists.
-func CreateStream(ctx context.Context, subject, name string, opts ...StreamOption) error
+// CreateStream creates a new stream. Name is the stream identifier, unique in
+// the cluster. It returns ErrStreamExists if a stream with the given name
+// already exists.
+func (c *client) CreateStream(ctx context.Context, name string, options ...StreamOption) error
 ```
 
-`CreateStream` creates a new stream attached to a NATS subject or set of NATS
-subjects. Every stream is uniquely identified by a name.
+`CreateStream` creates a new stream. Every stream is uniquely identified by its
+name within the cluster. A stream name is 1 to 249 bytes of printable characters, with no leading or trailing
+whitespace, and can't contain `/`, `\`, `,`, `<`, `>`, `:`, `"`, `|`, `?`, or
+`*`, end with `.`, be `.` or `..`, or be a Windows device name such as `CON`
+or `NUL` (stream names are directory names on every replica). The server rejects
+other names with an `InvalidArgument` gRPC error, and a name that only differs
+from an existing stream's by case or Unicode normalization (`Orders` and
+`orders`) with `FailedPrecondition`. `AlreadyExists` means a stream with exactly
+that name exists.
 
-Streams are partitioned for increased parallelism. Each partition maps to a
-separate NATS subject. For example, a stream created for the subject `foo` with
-three partitions has partitions that map to the NATS subjects `foo`, `foo.1`,
-and `foo.2`, respectively. By default, streams consist of just a single
-partition.
+Streams are partitioned for increased parallelism. A stream with N partitions
+has partitions numbered 0 through N-1, and clients address a partition by the
+stream name and partition number. By default, streams consist of just a single
+partition, partition 0.
 
 Each stream partition has a server in the cluster that acts as the leader and
 some set of followers which replicate the partition depending on the stream's
 replication factor. Liftbridge handles the cases where leaders and followers
 fail to maximize availability.
 
-In the Go client example above, `CreateStream` takes four arguments:
+In the Go client example above, `CreateStream` takes three arguments:
 
 | Argument | Type | Description | Required |
 |:----|:----|:----|:----|
 | context | context | A [context](https://golang.org/pkg/context/#Context) which is a Go idiom for passing things like a timeout, cancellation signal, and other values across API boundaries. For Liftbridge, this is primarily used for two things: request timeouts and cancellation. In other languages, this might be replaced by explicit arguments, optional named arguments, or other language-specific idioms. | language-dependent |
-| subject | string | A subject string which is the NATS subject to attach the stream to. If the stream has more than one partition, this is used as the base subject for each partition. | yes |
 | name | string | A name string which uniquely identifies the stream in the Liftbridge cluster. Attempting to create another stream with the same name will result in an error. | yes |
 | options | stream options | Zero or more stream options. These are used to pass in optional settings for the stream. This is a common [Go pattern](https://dave.cheney.net/2014/10/17/functional-options-for-friendly-apis) for implementing extensible APIs. In other languages, this might be replaced with a builder pattern or optional named arguments. These `CreateStream` options are described below. | language-dependent |
 
@@ -174,7 +197,6 @@ configure a stream. Supported options are:
 
 | Option | Type | Description | Default |
 |:----|:----|:----|:----|
-| Group | string | The name of a load-balance group for the stream to join. When there are multiple streams in the same group, messages on the subject will be distributed randomly among them. | |
 | MaxReplication | bool | Sets the stream replication factor equal to the current number of servers in the cluster. This means all partitions for the stream will be fully replicated within the cluster. | false |
 | ReplicationFactor | int | Sets the replication factor for the stream. The replication factor controls the number of servers a stream's partitions should be replicated to. For example, a value of 1 would mean only 1 server would have the data, and a value of 3 would mean 3 servers would have it. A value of -1 will signal to the server to set the replication factor equal to the current number of servers in the cluster (i.e. MaxReplication). | 1 |
 | Partitions | int | Sets the number of partitions for the stream. | 1 |
@@ -186,6 +208,11 @@ configure a stream. Supported options are:
 | SegmentMaxAge | time duration | The maximum time before a new stream log segment is rolled out. A value of 0 means new segments will only be rolled when segment.max.bytes is reached. Retention is always done a file at a time, so a larger value means fewer files but less granular control over retention. If this is not set, it takes the server default. |  |
 | CompactMaxGoroutines | int32 | The maximum number of concurrent goroutines to use for compaction on a stream log (only applicable if compact.enabled is true). If this is not set, it takes the server default. |  |
 | CompactEnabled | bool | Enable message compaction by key on the server for this stream. If this is not set, it takes the server default. |  |
+| AutoPauseTime | time duration | The amount of time a stream partition can go idle, i.e. not receive a message, before it is automatically paused. If this is not set, it takes the server default. |  |
+| AutoPauseDisableIfSubscribers | bool | Disables automatic partition pausing when there are subscribers. If this is not set, it takes the server default. |  |
+| MinISR | int | The minimum number of replicas that must acknowledge a stream write before it can be committed. If this is not set, it takes the server default. |  |
+| OptimisticConcurrencyControl | bool | Enables optimistic concurrency control on the stream: publishes are checked against their expected offset (see [Publish](#publish)). If this is not set, it takes the server default. |  |
+| Encryption | bool | Enables encryption of data at rest on the server for the stream. If this is not set, it takes the server default. |  |
 
 `CreateStream` returns/throws an error if the operation fails, specifically
 `ErrStreamExists` if a stream with the given name already exists.
@@ -224,14 +251,13 @@ In the Go client example above, `DeleteStream` takes two arguments:
 // partitions. A partition is resumed when it is published to via the
 // Liftbridge Publish API or ResumeAll is enabled and another partition in the
 // stream is published to.
-func (c *client) PauseStream(ctx context.Context, name string, options ...PauseOption)
+func (c *client) PauseStream(ctx context.Context, name string, options ...PauseOption) error
 ```
 
-`PauseStream` pauses some or all of a stream's partitions. In effect, thie
-means closing NATS subscriptions, stopping replication, closing any associated
-file handles, and generally releasing any resources used in maintaining a
-partition. This can be done selectively on partitions or the entirety of a
-stream.
+`PauseStream` pauses some or all of a stream's partitions. In effect, this
+means stopping replication, closing any associated file handles, and generally
+releasing any resources used in maintaining a partition. This can be done
+selectively on partitions or the entirety of a stream.
 
 A partition is paused until it is published to via the Liftbridge
 [`Publish`](#publish) API or `ResumeAll` is enabled and another partition in
@@ -309,14 +335,21 @@ specifically `ErrNoSuchPartition` if the stream or partition(s) do not exist.
 // Subscribe creates an ephemeral subscription for the given stream. It
 // begins receiving messages starting at the configured position and waits
 // for new messages when it reaches the end of the stream. The default
-// start position is the end of the stream. It returns an ErrNoSuchStream
-// if the given stream does not exist. Use a cancelable Context to close a
-// subscription.
-func Subscribe(ctx context.Context, stream string, handler Handler, opts ...SubscriptionOption) error
+// start position is the end of the stream.
+// ErrNoSuchPartition is returned if the given stream or partition does not
+// exist.
+// ErrReadonlyPartition is return to subscribers when all messages have been
+// read from a read only stream, or when the configured stop position is
+// reached.
+// Use a cancelable Context to close a subscription.
+func (c *client) Subscribe(ctx context.Context, streamName string, handler Handler,
+	options ...SubscriptionOption) (err error)
 ```
 
-`Subscribe` is used to consume streams. By default, it begins reading messages
-from the end of the stream and blocks for new messages.
+`Subscribe` is used to consume streams. A subscription reads one stream
+partition, identified by the stream name and partition number (0 by default).
+By default, it begins reading messages from the end of the partition and blocks
+for new messages.
 
 By default, the client automatically binds to the partition's leader for a
 subscribe request. However, it is also possible to bind a subscribe request to
@@ -354,16 +387,34 @@ configure a subscription. Supported options are:
 | Option | Type | Description | Default |
 |:----|:----|:----|:----|
 | Partition | int | Specifies the stream partition to consume. | 0 |
+| StartAtNewOnly | bool | Sets the subscription start position to new messages only, i.e. messages published after the subscription is created. This is the default start position. | true |
 | StartAtEarliestReceived | bool | Sets the subscription start position to the earliest message received in the stream. | false |
 | StartAtLatestReceived | bool | Sets the subscription start position to the last message received in the stream. | false |
 | StartAtOffset | int | Sets the subscription start position to the first message with an offset greater than or equal to the given offset. | |
 | StartAtTime | timestamp | Sets the subscription start position to the first message with a timestamp greater than or equal to the given time. | |
 | StartAtTimeDelta | time duration | Sets the subscription start position to the first message with a timestamp greater than or equal to `now - delta`. | |
+| StopAtOffset | int | Sets the subscription stop position to the given offset. The subscription ends after the message at this offset has been received. | |
+| StopAtTime | timestamp | Sets the subscription stop position to the given time, which can't be in the future. | |
+| StopAtLatestReceived | bool | Sets the subscription stop position to the last message received in the stream when the subscription is created. | false |
 | ReadISRReplica | bool | Sets the subscription to one of a random ISR replica instead of subscribing to the partition's leader. | false |
 | Resume | bool | Specifies whether a paused partition should be resumed before subscribing. | false |
 
-Currently, `Subscribe` can only subscribe to a single partition. In the future,
-there will be functionality for consuming all partitions.
+These options map to the fields of `SubscribeRequest`: `stream`, `partition`,
+`startPosition` (`NEW_ONLY`, `OFFSET`, `EARLIEST`, `LATEST`, or `TIMESTAMP`),
+`startOffset`, `startTimestamp`, `stopPosition` (`STOP_ON_CANCEL`,
+`STOP_OFFSET`, `STOP_LATEST`, or `STOP_TIMESTAMP`), `stopOffset`,
+`stopTimestamp`, `readISRReplica`, and `resume`. Timestamps are in nanoseconds
+since the Unix epoch. `SubscribeRequest` also has a `consumer` field, set by
+consumer group members, and a `reverse` field, which reads messages from
+newest to oldest. The Go client doesn't expose `reverse`.
+
+When a subscription reaches its stop position, the server ends it and the
+client reports `ErrReadonlyPartition`, the same error used when a subscriber
+reaches the end of a readonly partition.
+
+`Subscribe` consumes a single partition. To consume all partitions of a
+stream, or several streams, in aggregate, use [consumer
+groups](./consumer_groups.md).
 
 `Subscribe` returns/throws an error if the operation fails, specifically
 `ErrNoSuchPartition` if the specified stream or partition does not exist.
@@ -373,39 +424,35 @@ there will be functionality for consuming all partitions.
 ### Publish
 
 ```go
-// Publish publishes a new message to the Liftbridge stream. The partition
-// that gets published to is determined by the provided partition or
-// Partitioner passed through MessageOptions, if any. If a partition or
-// Partitioner is not provided, this defaults to the base partition. This
-// partition determines the underlying NATS subject that gets published to.
-// To publish directly to a specific NATS subject, use the low-level
-// PublishToSubject API.
+// Publish publishes a new message to the Liftbridge stream. The partition that
+// gets published to is determined by the provided partition or Partitioner
+// passed through MessageOptions, if any. If a partition or Partitioner is not
+// provided, this defaults to the base partition.
 //
-// If the AckPolicy is not NONE, this will synchronously block until the
-// ack is received. If the ack is not received in time, ErrAckTimeout is
-// returned. If AckPolicy is NONE, this returns nil on success.
-Publish(ctx context.Context, stream string, value []byte, opts ...MessageOption) (*Ack, error)
+// If the AckPolicy is not NONE, this will synchronously block until the ack is
+// received. If the ack is not received in time, ErrAckTimeout is returned. If
+// AckPolicy is NONE, this returns nil on success. An ErrReadonlyPartition error
+// is returned if the partition is readonly.
+func (c *client) Publish(ctx context.Context, stream string, value []byte,
+	options ...MessageOption) (*Ack, error)
 ```
 
-`Publish` sends a message to a Liftbridge stream. Since Liftbridge streams
-attach to normal NATS subjects, it's also possible to [publish messages
-directly to NATS](https://github.com/liftbridge-io/go-liftbridge#publishing-directly-with-nats)
-using a [NATS client](https://nats.io/download/). Liftbridge works fine with
-plain, opaque NATS messages, but it also extends NATS with a protobuf-based
-[envelope protocol](./envelope_protocol.md). This allows publishers to add
-metadata to messages like a key, headers, and acking information. Liftbridge
-client libraries may provide helper methods to make it easy to create envelopes
-and deal with acks yourself using a NATS client directly ([described
-below](#low-level-publish-helpers)). However, the `Publish` API is intended to
-abstract this work away from you.
+`Publish` sends a message to a partition of a Liftbridge stream. The target is
+always a stream name and a partition number: the client computes the partition
+(see the options below) and sends both in the `PublishRequest`. A message
+consists of a value made of opaque bytes and, optionally, a key and headers,
+all of which are fields of the `PublishRequest`. The server builds the stored
+message from these fields; clients don't serialize messages in any other
+format.
 
 `Publish` is a synchronous operation, meaning when it returns, the message has
 been successfully published. `Publish` can also be configured to block until a
 message acknowledgement (ack) is returned from the cluster. This is useful for
 ensuring a message has been stored and replicated, guaranteeing at-least-once
 delivery. The default ack policy is `LEADER`, meaning the ack is sent once the
-partition leader has stored the message. See [below](#messages-and-acks) for
-guidance on implementing acks.
+partition leader has stored the message. The ack is returned on the RPC the
+message was published with. See [below](#messages-and-acks) for guidance on
+implementing acks.
 
 If the ack policy is not `NONE`, `Publish` will synchronously block until the
 ack is received. If the ack is not received in time, an `ErrAckTimeout`
@@ -414,16 +461,14 @@ immediately.
 
 `Publish` can send messages to particular stream partitions using a
 `Partitioner` or an explicitly provided partition. By default, it publishes to
-the base partition. The partition determines the underlying NATS subject that
-gets published to. To publish directly to a specific NATS subject, use the
-low-level [`PublishToSubject`](#publishtosubject) API.
+partition 0.
 
 In the Go client example above, `Publish` takes four arguments:
 
 | Argument | Type | Description | Required |
 |:----|:----|:----|:----|
-| context | context | A [context](https://golang.org/pkg/context/#Context) which is a Go idiom for passing things like a timeout, cancellation signal, and other values across API boundaries. For Liftbridge, this is primarily used for two things: request timeouts and cancellation. In other languages, this might be replaced by explicit arguments, optional named arguments, or other language-specific idioms. With `Publish`, the timeout is particularly important as it relates to acking. If an ack policy is set (see below) and a timeout is provided, `Publish` will block until the first ack is received. If the ack is not received in time, a timeout error is returned. If the ack policy is `NONE` or a timeout is not set, `Publish` returns as soon as the message has been published. | language-dependent |
-| stream | string | The stream to publish to. | yes |
+| context | context | A [context](https://golang.org/pkg/context/#Context) which is a Go idiom for passing things like a timeout, cancellation signal, and other values across API boundaries. For Liftbridge, this is primarily used for two things: request timeouts and cancellation. In other languages, this might be replaced by explicit arguments, optional named arguments, or other language-specific idioms. With `Publish`, the timeout is particularly important as it relates to acking. If an ack policy is set (see below) and a timeout is provided, `Publish` will block until the ack is received. If the ack is not received in time, a timeout error is returned. If no timeout is set, the client-wide ack wait time applies. If the ack policy is `NONE`, `Publish` returns as soon as the message has been sent. | language-dependent |
+| stream | string | The name of the stream to publish to. | yes |
 | value | bytes | The message value to publish consisting of opaque bytes. | yes |
 | options | message options | Zero or more message options. These are used to pass in optional settings for the message. This is a common [Go pattern](https://dave.cheney.net/2014/10/17/functional-options-for-friendly-apis) for implementing extensible APIs. In other languages, this might be replaced with a builder pattern or optional named arguments. These `Publish` options are described below. | language-dependent |
 
@@ -432,18 +477,18 @@ to configure a message. Supported options are:
 
 | Option | Type | Description | Default |
 |:----|:----|:----|:----|
-| AckInbox | string | Sets the NATS subject Liftbridge should publish the message ack to. If this is not set, the server will generate a random inbox. This generally does not need to be configured when using the `Publish` API since the server will handle acks for you. Instead, it's used if, for some reason, you wish to handle the ack yourself. | |
-| CorrelationID | string | Sets the identifier used to correlate an ack with the published message. If it's not set, the ack will not have a correlation ID. This generally does not need to be configured when using the `Publish` API since the server will handle acks for you. Instead, it's used if, for some reason, you wish to handle the ack yourself. | |
+| CorrelationID | string | Sets the identifier used to correlate an ack with the published message. The server returns it in the `PublishResponse` and the `Ack`. Clients generate one when it isn't set, since they need it to match acks to messages on `PublishAsync`, so this generally does not need to be configured. | generated |
 | AckPolicyAll | bool | Sets the ack policy of the message to `ALL`. This means the ack will be sent when the message has been stored by all partition replicas. | false |
 | AckPolicyLeader | bool | Sets the ack policy of the message to `LEADER`. This means the ack will be sent when the partition leader has stored the message. This is the default ack policy if not otherwise set. | true |
 | AckPolicyNone | bool | Sets the ack policy of the message to `NONE`. This means no ack will be sent. | false |
 | Header | string and bytes | String and opaque bytes representing a key-value pair to set as a header on the message. This may overwrite previously set headers. Client libraries may choose to forgo this option in favor of the bulk `Headers` option below. This is a convenience for setting a single header. | |
 | Headers | map of strings to bytes | Map of strings to opaque bytes representing key-value pairs to set as headers on the message. This may overwrite previously set headers. | |
 | Key | bytes | Opaque bytes used for the message key. If Liftbridge has stream compaction enabled, the stream will retain only the last message for each key (if not set, the message is always retained). | |
-| PartitionByKey | bool | Flag which maps the message to a stream partition based on a hash of the message key. This computes the partition number for the message by hashing the key and modding by the number of partitions for the first stream found with the subject of the published message. This does not work with streams containing wildcards in their subjects, e.g. `foo.*`, since this matches on the subject literal of the published message. This also has undefined behavior if there are multiple streams for the given subject. This is used to derive the actual NATS subject the message is published to, e.g. `foo`, `foo.1`, `foo.2`, etc. By default, it's published to the subject provided. | false |
-| PartitionByRoundRobin | bool | Flag which maps the message to stream partitions in a round-robin fashion. This computes the partition number for the message by atomically incrementing a counter for the message subject and modding it by the number of partitions for the first stream found with the subject. This does not work with streams containing wildcards in their subjects, e.g. `foo.*`, since this matches on the subject literal of the published message. This also has undefined behavior if there are multiple streams for the given subject. This is used to derive the actual NATS subject the message is published to, e.g. `foo`, `foo.1`, `foo.2`, etc. By default, it's published to the subject provided. | false |
-| PartitionBy | partitioner | `Partitioner` (detailed below) which sets the strategy used to map the message to a stream partition. This is used to derive the actual NATS subject the message is published to, e.g. `foo`, `foo.1`, `foo.2`, etc. By default, it's published to the subject provided. | |
-| ToPartition | int | Sets the partition to publish the message to. If this is set, any specified `Partitioner` will not be used. This is used to derive the actual NATS subject the message is published to, e.g. `foo`, `foo.1`, `foo.2`, etc. By default, it's published to the subject provided. | |
+| PartitionByKey | bool | Flag which maps the message to a stream partition based on a hash of the message key. This computes the partition number by hashing the key and modding by the number of partitions of the stream, taken from the cluster metadata. | false |
+| PartitionByRoundRobin | bool | Flag which maps the message to stream partitions in a round-robin fashion. This computes the partition number by atomically incrementing a counter for the stream and modding it by the number of partitions of the stream, taken from the cluster metadata. | false |
+| PartitionBy | partitioner | `Partitioner` (detailed below) which sets the strategy used to map the message to a stream partition. | |
+| ToPartition | int | Sets the partition to publish the message to. If this is set, any specified `Partitioner` will not be used. | 0 |
+| ExpectedOffset | int | Sets the offset the message is expected to get in the partition, for streams with optimistic concurrency control enabled. If the offset the message would get differs, the server rejects it: `Publish` returns an error, and `PublishAsync` returns a `PublishResponse` with a `PublishAsyncError` of code `INCORRECT_OFFSET`. A value of -1 skips the check. Clients should send -1 when this option isn't set, since 0 is a valid expected offset. | -1 |
 
 `Partitioner` is an interface which implements logic for mapping a message to a
 stream partition. It passes a `Metadata` object into `Partition`, which is
@@ -482,7 +527,7 @@ In the Go client example above, `PublishAsync` takes five arguments:
 | Argument | Type | Description | Required |
 |:----|:----|:----|:----|
 | context | context | A [context](https://golang.org/pkg/context/#Context) which is a Go idiom for passing things like a timeout, cancellation signal, and other values across API boundaries. For Liftbridge, this is primarily used for two things: request timeouts and cancellation. In other languages, this might be replaced by explicit arguments, optional named arguments, or other language-specific idioms. With `PublishAsync`, the timeout is particularly important as it relates to acking. If an ack policy is set (see below) and a timeout is provided, `PublishAsync` will allow up to this much time to pass until the ack is received. If the ack is not received in time, a timeout error is returned. | language-dependent |
-| stream | string | The stream to publish to. | yes |
+| stream | string | The name of the stream to publish to. | yes |
 | value | bytes | The message value to publish consisting of opaque bytes. | yes |
 | ackHandler | callback | A handler callback used to receive the ack for the published message, described below. | yes |
 | options | message options | Zero or more message options. These are used to pass in optional settings for the message. This is a common [Go pattern](https://dave.cheney.net/2014/10/17/functional-options-for-friendly-apis) for implementing extensible APIs. In other languages, this might be replaced with a builder pattern or optional named arguments. These `PublishAsync` options are described below. | language-dependent |
@@ -499,6 +544,9 @@ on implementing acks.
 // stream. If the AckPolicy on the published message is not NONE, the handler
 // will receive the ack once it's received from the cluster or an error if the
 // message was not received successfully.
+//
+// Handlers run on the goroutine that receives acks from the broker: they must
+// not block, nor publish and wait (publish from another goroutine instead).
 type AckHandler func(ack *Ack, err error)
 ```
 
@@ -508,175 +556,13 @@ supported by [`Publish`](#publish).
 
 [Implementation Guidance](#publishasync-implementation)
 
-### PublishToSubject
-
-```go
-// PublishToSubject publishes a new message to the NATS subject. Note that
-// because this publishes directly to a subject, there may be multiple (or
-// no) streams that receive the message. As a result, MessageOptions
-// related to partitioning will be ignored. To publish at the
-// stream/partition level, use the high-level Publish API.
-//
-// If the AckPolicy is not NONE and a deadline is provided, this will
-// synchronously block until the first ack is received. If an ack is not
-// received in time, ErrAckTimeout is returned. If an AckPolicy and
-// deadline are configured, this returns the first Ack on success,
-// otherwise it returns nil.
-PublishToSubject(ctx context.Context, subject string, value []byte, opts ...MessageOption) (*Ack, error)
-```
-
-`PublishToSubject` sends a message to a NATS subject (and, in turn, any streams
-that match the subject). Since Liftbridge streams attach to normal NATS
-subjects, it's also possible to [publish messages directly to
-NATS](https://github.com/liftbridge-io/go-liftbridge#publishing-directly-with-nats)
-using a [NATS client](https://nats.io/download/). Liftbridge works fine with
-plain, opaque NATS messages, but it also extends NATS with a protobuf-based
-[envelope protocol](./envelope_protocol.md). This allows publishers to add
-metadata to messages like a key, headers, and acking information. Liftbridge
-client libraries may provide helper methods to make it easy to create envelopes
-and deal with acks yourself using a NATS client directly ([described
-below](#low-level-publish-helpers)). However, the `PublishToSubject` API is
-intended to abstract this work away from you.
-
-`PublishToSubject` is a synchronous operation, meaning when it returns, the
-message has been successfully published. `PublishToSubject` can also be
-configured to block until a message acknowledgement (ack) is returned from the
-cluster. This is useful for ensuring a message has been stored and replicated,
-guaranteeing at-least-once delivery. The default ack policy is `LEADER`,
-meaning the ack is sent once the partition leader has stored the message.
-`PublishToSubject` only waits on the first ack received. This is important to
-be aware of since there may be multiple streams attached to a subject. See
-[below](#messages-and-acks) for guidance on implementing acks.
-
-In the Go client example above, `PublishToSubject` takes four arguments:
-
-| Argument | Type | Description | Required |
-|:----|:----|:----|:----|
-| context | context | A [context](https://golang.org/pkg/context/#Context) which is a Go idiom for passing things like a timeout, cancellation signal, and other values across API boundaries. For Liftbridge, this is primarily used for two things: request timeouts and cancellation. In other languages, this might be replaced by explicit arguments, optional named arguments, or other language-specific idioms. With `PublishToSubject`, the timeout is particularly important as it relates to acking. If an ack policy is set (see below) and a timeout is provided, `PublishToSubject` will block until the first ack is received. If the ack is not received in time, a timeout error is returned. If the ack policy is `NONE` or a timeout is not set, `PublishToSubject` returns as soon as the message has been published. | language-dependent |
-| subject | string | The NATS subject to publish to. | yes |
-| value | bytes | The message value to publish consisting of opaque bytes. | yes |
-| options | message options | Zero or more message options. These are used to pass in optional settings for the message. This is a common [Go pattern](https://dave.cheney.net/2014/10/17/functional-options-for-friendly-apis) for implementing extensible APIs. In other languages, this might be replaced with a builder pattern or optional named arguments. These `PublishToSubject` options are described below. | language-dependent |
-
-The publish message options are the equivalent of optional named arguments used
-to configure a message. Unlike `Publish`, `PublishToSubject` does not support
-message options relating to partitioning since it operates at a lower level.
-Supported options are:
-
-| Option | Type | Description | Default |
-|:----|:----|:----|:----|
-| AckInbox | string | Sets the NATS subject Liftbridge should publish the message ack to. If this is not set, the server will generate a random inbox. This generally does not need to be configured when using the `PublishToSubject` API since the server will handle acks for you. Instead, it's used if, for some reason, you wish to handle the ack yourself. | |
-| CorrelationID | string | Sets the identifier used to correlate an ack with the published message. If it's not set, the ack will not have a correlation ID. This generally does not need to be configured when using the `PublishToSubject` API since the server will handle acks for you. Instead, it's used if, for some reason, you wish to handle the ack yourself. | |
-| AckPolicyAll | bool | Sets the ack policy of the message to `ALL`. This means the ack will be sent when the message has been stored by all partition replicas. | false |
-| AckPolicyLeader | bool | Sets the ack policy of the message to `LEADER`. This means the ack will be sent when the partition leader has stored the message. This is the default ack policy if not otherwise set. | true |
-| AckPolicyNone | bool | Sets the ack policy of the message to `NONE`. This means no ack will be sent. | false |
-| Header | string and bytes | String and opaque bytes representing a key-value pair to set as a header on the message. This may overwrite previously set headers. Client libraries may choose to forgo this option in favor of the bulk `Headers` option below. This is a convenience for setting a single header. | |
-| Headers | map of strings to bytes | Map of strings to opaque bytes representing key-value pairs to set as headers on the message. This may overwrite previously set headers. | |
-| Key | bytes | Opaque bytes used for the message key. If Liftbridge has stream compaction enabled, the stream will retain only the last message for each key (if not set, the message is always retained). | |
-
-[Implementation Guidance](#publishtosubject-implementation)
-
-#### Low-Level Publish Helpers
-
-Because Liftbridge is simply a consumer of NATS, it's also possible to publish
-messages directly to NATS rather than using Liftbridge's `Publish` and
-`PublishToSubject` APIs. This can be useful for extending the capabilities of
-NATS in existing systems. This means we can publish NATS messages as normal, as
-shown in the example Go code below, and Liftbridge streams will be able to
-receive them.
-
-```go
-package main
-
-import "github.com/nats-io/nats.go"
-
-func main() {
-	// Connect to NATS.
-	nc, _ := nats.Connect(nats.DefaultURL)
-
-	// Publish a message.
-	nc.Publish("foo.bar", []byte("Hello, world!"))
-	nc.Flush()
-}
-```
-
-However, these low-level publishes lose out on some of the additional
-capabilities of Liftbridge provided by message
-[envelopes](./envelope_protocol.md), such as message headers, keys, etc. As a
-result, client libraries may provide helper methods to facilitate publishing
-message envelopes directly to NATS as well as handling acks. These include
-`NewMessage`, `UnmarshalAck`, and `UnmarshalMessage` described below.
-
-##### NewMessage
-
-```go
-// NewMessage returns a serialized message for the given payload and options.
-func NewMessage(value []byte, options ...MessageOption) []byte
-```
-
-`NewMessage` creates a Liftbridge message envelope serialized to bytes ready
-for publishing to NATS. This consists of an [envelope
-header](envelope_protocol.md#liftbridge-envelope-header) followed by the
-serialized message protobuf. It takes the same arguments as `Publish` (see
-above) with the exception of the context and subject.
-
-Note that the envelope protocol does not need to be implemented in the
-`Publish` API since the envelope serialization is handled by the server.
-
-##### UnmarshalMessage
-
-```go
-// UnmarshalMessage deserializes a message from the given byte slice. It
-// returns an error if the given data is not actually a Message.
-func UnmarshalMessage(data []byte) (Message, error)
-```
-
-`UnmarshalMessage` is a helper method which effectively does the reverse of
-`NewMessage`, taking a serialized message envelope and returning a deserialized
-message object or indication the data is not actually a message.
-
-##### UnmarshalAck
-
-```go
-// UnmarshalAck deserializes an Ack from the given byte slice. It returns an
-// error if the given data is not actually an Ack.
-func UnmarshalAck(data []byte) (*Ack, error)
-```
-
-`UnmarshalAck` is used to deserialize a message ack received on a NATS
-subscription. It takes a single argument consisting of the ack bytes as
-received from NATS and throws an error/exception if the bytes are not actually
-a serialized ack envelope.
-
-This is useful for handling acks for messages published with a set ack inbox
-(i.e. the NATS subject Liftbridge will publish message acks to). For example:
-
-```go
-// Connect to NATS.
-nc, _ := nats.Connect(nats.DefaultURL)
-
-// Subscribe to ack inbox.
-nc.Subscribe("my.ack.inbox", func(msg *nats.Msg) {
-    ack, _ := lift.UnmarshalAck(msg.Data)
-    // CorrelationId can be used to correlate an ack with a particular message.
-    if ack.CorrelationID() == "123" {
-        println("message acked!")
-    }
-})
-
-// Publish a message envelope.
-nc.Publish("foo.bar", lift.NewMessage(
-    []byte("hello"),
-    lift.AckInbox("my.ack.inbox"),
-    lift.CorrelationID("123"),
-))
-```
-
 ### FetchMetadata
 
 ```go
 // FetchMetadata returns cluster metadata including broker and stream
 // information.
-func FetchMetadata(ctx context.Context) (*Metadata, error)
+func (c *client) FetchMetadata(ctx context.Context, options ...MetadataOption) (
+	*Metadata, error)
 ```
 
 Liftbridge provides a metadata API which clients can use to retrieve cluster
@@ -688,8 +574,9 @@ use cases for this metadata:
   failover of subsequent RPCs. This should be handled internally by client
   libraries.
 - Subscribe requests must be sent to the leader of the requested stream
-  partition, so the client can fetch metadata from the cluster to determine
-  which server to send particular requests to. This should be handled
+  partition (or, if requested, a member of its ISR), so the client can fetch
+  metadata from the cluster to determine which server to send particular
+  requests to. This should be handled
   internally by client libraries.
 - Stream partitioning requires knowing how many partitions exist for a stream,
   so the client can fetch metadata from the cluster to determine partitions.
@@ -702,20 +589,43 @@ As noted in the above use cases, most uses of this metadata is handled
 internally by client libraries. Generally, `FetchMetadata` is only needed by
 users in cases where the number of stream partitions is required.
 
-In the Go client example above, `FetchMetadata` takes one argument:
+The `FetchMetadataRequest` has two fields: `streams`, the names of the streams
+to fetch metadata for (all streams if empty), and `groups`, the IDs of the
+consumer groups to fetch metadata for. The `FetchMetadataResponse` contains:
+
+- `brokers`: every server in the cluster, with its ID, host, port, and the
+  number of partitions it stores and leads.
+- `streamMetadata`: one `StreamMetadata` per requested stream, with the stream
+  `name`, an `error` (`UNKNOWN_STREAM` if the stream doesn't exist), its
+  `creationTimestamp`, and `partitions`, a map from partition number to
+  `PartitionMetadata`. `PartitionMetadata` holds the partition's leader,
+  replicas, ISR, high watermark, newest offset, paused and readonly flags, and
+  related timestamps.
+- `groupMetadata`: one `ConsumerGroupMetadata` per requested group, with its
+  coordinator and epoch.
+
+In the Go client example above, `FetchMetadata` takes two arguments:
 
 | Argument | Type | Description | Required |
 |:----|:----|:----|:----|
 | context | context | A [context](https://golang.org/pkg/context/#Context) which is a Go idiom for passing things like a timeout, cancellation signal, and other values across API boundaries. For Liftbridge, this is primarily used for two things: request timeouts and cancellation. In other languages, this might be replaced by explicit arguments, optional named arguments, or other language-specific idioms. | language-dependent |
+| options | metadata options | Zero or more metadata options, described below. | language-dependent |
+
+Supported metadata options are:
+
+| Option | Type | Description | Default |
+|:----|:----|:----|:----|
+| Streams | list of strings | Names of the streams to fetch metadata for. If not set, metadata is fetched for all streams. | |
+| ConsumerGroups | list of strings | IDs of the consumer groups to fetch metadata for. If not set, no consumer group metadata is fetched. | |
 
 [Implementation Guidance](#fetchmetadata-implementation)
 
 ### FetchPartitionMetadata
 
 ```go
-// FetchPartitionMetadata retrieves the latest partition metadata from partition leader
-// The main interest is to retrieve Highest Watermark and Newest Offset
-FetchPartitionMetadata(ctx context.Context, stream string, partition int32) (*PartitionMetadataResponse, error)
+// FetchPartitionMetadata returns the metadata of the partition. This is sent to
+// the partition's leader
+func (c *client) FetchPartitionMetadata(ctx context.Context, stream string, partition int32) (*PartitionInfo, error)
 ```
 
 Liftbridge provides a partition metadata API which can be used to retrieve
@@ -841,21 +751,34 @@ client library implementations. Currently, Liftbridge relies on gRPC and
 Protocol Buffers, but it's possible that this could change in the future. These
 should be considered implementation details. Thus, it's recommended to provide
 wrapping types around `Message`, `Ack`, `AckPolicy`, and any other API objects.
-Implementations should handle converting protobufs into these wrappers. The Go
-implementation of these is shown below to demonstrate:
+Implementations should handle converting protobufs into these wrappers.
+
+A `Message` received on a subscription has these fields: `offset`, `key`,
+`value`, `timestamp` (when the server received the message, in nanoseconds
+since the Unix epoch), `stream`, `partition`, and `headers`. An `Ack` has
+`stream`, `partition`, and `offset` (where the message was committed),
+`correlationId` (the value from the `PublishRequest`), `ackPolicy`,
+`receptionTimestamp`, `commitTimestamp`, and `ackError`. Neither carries any
+routing information other than the stream name and partition number.
+
+`ackError` is set when the partition refused the message, for example because
+its expected offset was incorrect or it was too large. The server doesn't hand
+such an ack to the client as a success: `Publish` returns a gRPC error, and
+`PublishAsync` returns a `PublishResponse` with a `PublishAsyncError` (see
+below).
+
+The Go implementation of these wrappers is shown below to demonstrate:
 
 ```go
 // Message received from a Liftbridge stream.
 type Message struct {
-	offset       int64
-	key          []byte
-	value        []byte
-	partition    int32
-	timestamp    time.Time
-	stream       string
-	subject      string
-	replySubject string
-	headers      map[string][]byte
+	offset    int64
+	key       []byte
+	value     []byte
+	partition int32
+	timestamp time.Time
+	stream    string
+	headers   map[string][]byte
 }
 
 func messageFromProto(wireMsg *proto.Message) *Message {
@@ -863,15 +786,13 @@ func messageFromProto(wireMsg *proto.Message) *Message {
 		return nil
 	}
 	msg := &Message{
-		offset:       wireMsg.GetOffset(),
-		key:          wireMsg.GetKey(),
-		value:        wireMsg.GetValue(),
-		partition:    wireMsg.GetPartition(),
-		timestamp:    time.Unix(0, wireMsg.GetTimestamp()),
-		stream:       wireMsg.GetStream(),
-		subject:      wireMsg.GetSubject(),
-		replySubject: wireMsg.GetReplySubject(),
-		headers:      wireMsg.GetHeaders(),
+		offset:    wireMsg.GetOffset(),
+		key:       wireMsg.GetKey(),
+		value:     wireMsg.GetValue(),
+		partition: wireMsg.GetPartition(),
+		timestamp: time.Unix(0, wireMsg.GetTimestamp()),
+		stream:    wireMsg.GetStream(),
+		headers:   wireMsg.GetHeaders(),
 	}
 	return msg
 }
@@ -895,16 +816,6 @@ func (m *Message) Value() []byte {
 // Timestamp is the time the Message was received by the server.
 func (m *Message) Timestamp() time.Time {
 	return m.timestamp
-}
-
-// Subject is the NATS subject the Message was received on.
-func (m *Message) Subject() string {
-	return m.subject
-}
-
-// ReplySubject is the NATS reply subject on the Message, if any.
-func (m *Message) ReplySubject() string {
-	return m.replySubject
 }
 
 // Headers is a set of key-value pairs.
@@ -937,10 +848,8 @@ func (a AckPolicy) toProto() proto.AckPolicy {
 // partition.
 type Ack struct {
 	stream             string
-	partitionSubject   string
-	messageSubject     string
+	partition          int32
 	offset             int64
-	ackInbox           string
 	correlationID      string
 	ackPolicy          AckPolicy
 	receptionTimestamp time.Time
@@ -953,10 +862,8 @@ func ackFromProto(wireAck *proto.Ack) *Ack {
 	}
 	ack := &Ack{
 		stream:             wireAck.GetStream(),
-		partitionSubject:   wireAck.GetPartitionSubject(),
-		messageSubject:     wireAck.GetMsgSubject(),
+		partition:          wireAck.GetPartition(),
 		offset:             wireAck.GetOffset(),
-		ackInbox:           wireAck.GetAckInbox(),
 		correlationID:      wireAck.GetCorrelationId(),
 		ackPolicy:          AckPolicy(wireAck.GetAckPolicy()),
 		receptionTimestamp: time.Unix(0, wireAck.GetReceptionTimestamp()),
@@ -970,24 +877,14 @@ func (a *Ack) Stream() string {
 	return a.stream
 }
 
-// PartitionSubject is the NATS subject the partition is attached to.
-func (a *Ack) PartitionSubject() string {
-	return a.partitionSubject
-}
-
-// MessageSubject is the NATS subject the message was received on.
-func (a *Ack) MessageSubject() string {
-	return a.messageSubject
+// Partition is the stream partition the message was committed to.
+func (a *Ack) Partition() int32 {
+	return a.partition
 }
 
 // Offset is the partition offset the message was committed to.
 func (a *Ack) Offset() int64 {
 	return a.offset
-}
-
-// AckInbox is the NATS subject the ack was published to.
-func (a *Ack) AckInbox() string {
-	return a.ackInbox
 }
 
 // CorrelationID is the user-supplied value from the message.
@@ -1037,10 +934,16 @@ func asyncErrorFromProto(asyncError *proto.PublishAsyncError) error {
 
 While Liftbridge has a concept of a metadata leader, or controller, which is
 responsible for handling updates to cluster metadata, most RPCs can be made to
-any server in the cluster. The only exception to this is `Subscribe`, which
-requires the RPC to be made to the leader of the partition being subscribed to.
-Metadata RPCs will be automatically forwarded to the metadata leader in the
-cluster.
+any server in the cluster. Metadata RPCs will be automatically forwarded to the
+metadata leader in the cluster. `Publish` and `PublishAsync` can also be sent
+to any server: the server forwards each message to the leader of the stream
+partition named in the request and returns the ack on the same RPC. A client
+doesn't need to know the partition leader to publish.
+
+The exceptions are `Subscribe`, which must be sent to the leader of the
+partition being subscribed to (or to a member of its ISR, if the client opts
+in), and `SetCursor`, `FetchCursor`, and `FetchPartitionMetadata`, which must
+be sent to the leader of a particular partition, as described below.
 
 With this in mind, we recommend implementing a reusable method for making
 resilient RPCs by retrying requests on certain failures and cycling through
@@ -1051,63 +954,34 @@ idempotency reasons. This resilient RPC method can be used for RPCs such as:
 - `DeleteStream`
 - `PauseStream`
 - `SetStreamReadonly`
-- `PublishToSubject`
 - `FetchMetadata`
 
-The Go implementation of this, called `doResilientRPC`, is shown below along
-with the `dialBroker` helper. It takes an RPC closure and retries on gRPC
-`Unavailable` errors while trying different servers in the cluster.
-`dialBroker` relies on the internally managed [metadata
-object](#fetchmetadata-implementation) to track server addresses in the
-cluster.
+The Go implementation of this, called `doResilientRPC`, is shown below. It
+takes an RPC closure and retries on gRPC `Unavailable` errors, choosing a
+server each time from the [connections](#connections) the client holds. By
+default the server is chosen at random; client options select the server with
+the lowest measured latency or the fewest partitions instead. The set of
+servers comes from the internally managed [metadata
+object](#fetchmetadata-implementation).
 
 ```go
 // doResilientRPC executes the given RPC and performs retries if it fails due
 // to the broker being unavailable, cycling through the known broker list.
-func (c *client) doResilientRPC(rpc func(client proto.APIClient) error) (err error) {
-	c.mu.RLock()
-	client := c.apiClient
-	c.mu.RUnlock()
+func (c *client) doResilientRPC(ctx context.Context, rpc func(client proto.APIClient) error) (err error) {
+	var client proto.APIClient
 
 	for i := 0; i < 10; i++ {
-		err = rpc(client)
-		if status.Code(err) == codes.Unavailable {
-			conn, err := c.dialBroker()
-			if err != nil {
-				return err
-			}
-			client = proto.NewAPIClient(conn)
-			c.mu.Lock()
-			c.apiClient = client
-			c.conn.Close()
-			c.conn = conn
-			c.mu.Unlock()
-		} else {
-			break
+		client, err = c.brokers.ChooseBroker(c.opts.ServerSelection)
+		if err != nil {
+			return
 		}
+		if err = rpc(client); status.Code(err) == codes.Unavailable {
+			sleepContext(ctx, 50*time.Millisecond)
+			continue
+		}
+		break
 	}
 	return
-}
-
-// dialBroker dials each broker in the cluster, in random order, returning a
-// gRPC ClientConn to the first one that is successful.
-func (c *client) dialBroker() (*grpc.ClientConn, error) {
-	var (
-		conn  *grpc.ClientConn
-		err   error
-		addrs = c.metadata.getAddrs()
-		perm  = rand.Perm(len(addrs))
-	)
-	for _, i := range perm {
-		conn, err = grpc.Dial(addrs[i], c.dialOpts...)
-		if err == nil {
-			break
-		}
-	}
-	if conn == nil {
-		return nil, err
-	}
-	return conn, nil
 }
 ```
 
@@ -1116,7 +990,10 @@ Additionally, RPCs such as `SetCursor`, `FetchCursor`, and
 to be sent to leaders of particular partitions. Thus, it's also useful to
 implement a variant of `doResilientRPC` for sending RPCs to partition leaders
 in a fault-tolerant fashion. The Go implementation of this is called
-`doResilientLeaderRPC` and is shown below.
+`doResilientLeaderRPC` and is shown below. It looks up the leader of the given
+stream partition in the cached metadata and, if the RPC fails with
+`Unavailable` or `FailedPrecondition` (the server is no longer the leader),
+refreshes the metadata and retries.
 
 ```go
 // doResilientLeaderRPC sends the given RPC to the partition leader and
@@ -1125,29 +1002,20 @@ func (c *client) doResilientLeaderRPC(ctx context.Context, rpc func(client proto
 	stream string, partition int32) (err error) {
 
 	var (
-		pool *connPool
-		addr string
-		conn *conn
+		client proto.APIClient
 	)
 	for i := 0; i < 5; i++ {
-		pool, addr, err = c.getPoolAndAddr(stream, partition, false)
+		client, err = c.getAPIClientForPartition(stream, partition, false)
 		if err != nil {
-			time.Sleep(50 * time.Millisecond)
-			c.metadata.update(ctx)
+			sleepContext(ctx, 50*time.Millisecond)
+			c.updateMetadata(ctx)
 			continue
 		}
-		conn, err = pool.get(c.connFactory(addr))
+		err = rpc(client)
 		if err != nil {
-			time.Sleep(50 * time.Millisecond)
-			c.metadata.update(ctx)
-			continue
-		}
-		err = rpc(conn)
-		pool.put(conn)
-		if err != nil {
-			if status.Code(err) == codes.Unavailable {
-				time.Sleep(50 * time.Millisecond)
-				c.metadata.update(ctx)
+			if status.Code(err) == codes.Unavailable || status.Code(err) == codes.FailedPrecondition {
+				sleepContext(ctx, 50*time.Millisecond)
+				c.updateMetadata(ctx)
 				continue
 			}
 		}
@@ -1157,46 +1025,40 @@ func (c *client) doResilientLeaderRPC(ctx context.Context, rpc func(client proto
 }
 ```
 
-`getPoolAndAddr` is a helper which returns a connection pool and the address
-for the leader of the given partition.
+`getAPIClientForPartition` is a helper which returns the API client for the
+leader of the given partition, or for a random ISR member if the last argument
+is true.
 
-### Connection Pooling
+### Connections
 
-A single client might have multiple connections to different servers in a
-Liftbridge cluster or even multiple connections to the same server. For
-efficiency purposes, it's recommended client libraries implement connection
-pooling to reuse and limit gRPC connections. For simplicity, we recommend
-having a dedicated connection for [all RPCs with the exception of
-`Subscribe`](#rpcs) and using connection pooling for `Subscribe` RPCs which are
-long-lived and asynchronous.
+A client might have connections to several servers in a Liftbridge cluster.
+The Go client keeps one gRPC connection per known server and reuses it for all
+RPCs to that server, including long-lived `Subscribe` streams. Each connection
+also carries one long-lived `PublishAsync` stream and has a background
+goroutine that receives the responses on it and dispatches acks (see the
+[`PublishAsync` implementation](#publishasync-implementation)). When the
+client refreshes its metadata, it opens connections to new servers and closes
+connections to servers that have left the cluster.
 
-There are two important client options that control pooling behavior:
-`KeepAliveTime` and `MaxConnsPerBroker`.  `KeepAliveTime` is the amount of time
-a pooled connection can be idle (unused) before it is closed and removed from
-the pool. A suggested default for this is 30 seconds. `MaxConnsPerBroker` is
-the maximum number of connections to pool for a given server in the cluster. A
-suggested default for this is 2.
-
-Since a connection pool is generally scoped to a server, a client will
+The Go client's `MaxConnsPerBroker` and `KeepAliveTime` options, which
+controlled an earlier connection pool, are deprecated and have no effect.
+Client libraries may still pool connections if it suits their language or
+gRPC library. If so, a pool is generally scoped to a server, so a client will
 typically have a map of server addresses to connection pools.
-
-A connection pool generally has three key operations:
-
-- `get`: return a gRPC connection from the pool, if available, or create one
-  using a provided connection factory. If the connection was taken from a pool,
-  an expiration timer should be canceled on it to prevent it from being closed.
-- `put`: return a gRPC connection to the pool if there is capacity or close it
-  if not. If the connection is added to the pool, a timer should be set to
-  close the connection if it's unused for `KeepAliveTime`.
-- `close`: clean up the connection pool by closing all active gRPC connections
-  and stopping all timers.
 
 ### CreateStream Implementation
 
 The `CreateStream` implementation simply constructs a gRPC request and executes
 it using the [resilient RPC method](#rpcs) described above. If the
 `AlreadyExists` gRPC error is returned, an `ErrStreamExists` error/exception is
-thrown. Otherwise, any other error/exception is thrown if the operation failed.
+thrown. An `InvalidArgument` gRPC error means the stream name isn't valid (see
+[CreateStream](#createstream)). Otherwise, any other error/exception is thrown
+if the operation failed.
+
+A `CreateStreamRequest` has the stream `name`, the `replicationFactor`, and the
+number of `partitions`. A replication factor of -1 asks the server to replicate
+the stream to every server in the cluster. A partition count of 0 creates a
+stream with a single partition.
 
 Also, clients can set custom configurations for the stream to be created. The
 exhaustive list of supported stream configurations are:
@@ -1210,9 +1072,15 @@ SegmentMaxBytes
 SegmentMaxAge
 CompactEnabled
 CompactMaxGoroutines
+AutoPauseTime
+AutoPauseDisableIfSubscribers
+MinIsr
 OptimisticConcurrencyControl
 Encryption
 ```
+
+The request fields for durations (`retentionMaxAge`, `cleanerInterval`,
+`segmentMaxAge`, and `autoPauseTime`) are in milliseconds.
 
 Refer to [Stream Configuration](configuration.md#streams-configuration-settings)
 for more details. Note that these settings are optional. If not provided, the
@@ -1247,14 +1115,13 @@ Note: if `OptimisticConcurrencyControl` is configured, you should to make sure
 that at least one `AckPolicy` is set. A `PublishRequest` with `AckPolicy` is set to `AckPolicy_NONE`
 will be rejected explicity by the server.
 
-Note: if `Encryption` is configured, you should make sure that an environment variable `LIFTBRIDGE_ENCRYPTION_KEY` is set. This is the master key that will be used to wrap data key. See [Encryption of Data-at-rest](concepts.md#Encryption-of-data-at-rest-on-server-side). The value should be a valid 128-bit or 256-bit AES key.
+Note: if `Encryption` is configured, you should make sure that the environment variable `LIFTBRIDGE_ENCRYPTION_KEY` is set on the servers. This is the master key that will be used to wrap data key. See [Server-Side Encryption](concepts.md#server-side-encryption). The value should be a valid 128-bit or 256-bit AES key.
 
 ```go
-// CreateStream creates a new stream attached to a NATS subject. Subject is the
-// NATS subject the stream is attached to, and name is the stream identifier,
-// unique per subject. It returns ErrStreamExists if a stream with the given
-// subject and name already exists.
-func (c *client) CreateStream(ctx context.Context, subject, name string, options ...StreamOption) error {
+// CreateStream creates a new stream. Name is the stream identifier, unique in
+// the cluster. It returns ErrStreamExists if a stream with the given name
+// already exists.
+func (c *client) CreateStream(ctx context.Context, name string, options ...StreamOption) error {
 	opts := &StreamOptions{}
 	for _, opt := range options {
 		if err := opt(opts); err != nil {
@@ -1262,8 +1129,8 @@ func (c *client) CreateStream(ctx context.Context, subject, name string, options
 		}
 	}
 
-	req := opts.newRequest(subject, name)
-	err := c.doResilientRPC(func(client proto.APIClient) error {
+	req := opts.newRequest(name)
+	err := c.doResilientRPC(ctx, func(client proto.APIClient) error {
 		_, err := client.CreateStream(ctx, req)
 		return err
 	})
@@ -1289,7 +1156,7 @@ thrown. Otherwise, any other error/exception is thrown if the operation failed.
 // identifier, globally unique.
 func (c *client) DeleteStream(ctx context.Context, name string) error {
 	req := &proto.DeleteStreamRequest{Name: name}
-	err := c.doResilientRPC(func(client proto.APIClient) error {
+	err := c.doResilientRPC(ctx, func(client proto.APIClient) error {
 		_, err := client.DeleteStream(ctx, req)
 		return err
 	})
@@ -1327,7 +1194,7 @@ func (c *client) PauseStream(ctx context.Context, name string, options ...PauseO
 		Partitions: opts.Partitions,
 		ResumeAll:  opts.ResumeAll,
 	}
-	err := c.doResilientRPC(func(client proto.APIClient) error {
+	err := c.doResilientRPC(ctx, func(client proto.APIClient) error {
 		_, err := client.PauseStream(ctx, req)
 		return err
 	})
@@ -1367,7 +1234,7 @@ func (c *client) SetStreamReadonly(ctx context.Context, name string, options ...
 		Partitions: opts.Partitions,
 		Readonly:   !opts.Readwrite,
 	}
-	err := c.doResilientRPC(func(client proto.APIClient) error {
+	err := c.doResilientRPC(ctx, func(client proto.APIClient) error {
 		_, err := client.SetStreamReadonly(ctx, req)
 		return err
 	})
@@ -1388,12 +1255,16 @@ the user, either using a callback or some other message-passing mechanism. The
 Go implementation of this is shown below:
 
 ```go
-// Subscribe creates an ephemeral subscription for the given stream. It begins
-// receiving messages starting at the configured position and waits for new
-// messages when it reaches the end of the stream. The default start position
-// is the end of the stream. It returns an ErrNoSuchPartition if the given
-// stream or partition does not exist. Use a cancelable Context to close a
-// subscription.
+// Subscribe creates an ephemeral subscription for the given stream. It
+// begins receiving messages starting at the configured position and waits
+// for new messages when it reaches the end of the stream. The default
+// start position is the end of the stream.
+// ErrNoSuchPartition is returned if the given stream or partition does not
+// exist.
+// ErrReadonlyPartition is return to subscribers when all messages have been
+// read from a read only stream, or when the configured stop position is
+// reached.
+// Use a cancelable Context to close a subscription.
 func (c *client) Subscribe(ctx context.Context, streamName string, handler Handler,
 	options ...SubscriptionOption) (err error) {
 
@@ -1404,12 +1275,12 @@ func (c *client) Subscribe(ctx context.Context, streamName string, handler Handl
 		}
 	}
 
-	stream, releaseConn, err := c.subscribe(ctx, streamName, opts)
+	stream, err := c.subscribe(ctx, streamName, opts)
 	if err != nil {
 		return err
 	}
 
-	go c.dispatchStream(ctx, streamName, stream, releaseConn, handler)
+	go c.dispatchStream(ctx, streamName, stream, *opts, handler)
 	return nil
 }
 ```
@@ -1422,8 +1293,8 @@ request in order to subscribe to an ISR replica.
 Whether subscribing to the leader (by default) or a random ISR replica, the
 address should be determined by [fetching the metadata](#fetchmetadata) from
 the cluster. This metadata can (and should) be cached in the client. It's
-recommended `Subscribe` use [connection pooling](#connection-pooling) since
-each `Subscribe` call will involve a long-lived gRPC connection to a different
+recommended `Subscribe` reuse the client's [connections](#connections), since
+each `Subscribe` call involves a long-lived gRPC stream to a possibly different
 server.
 
 When the subscription stream is created, the server sends an empty message to
@@ -1434,7 +1305,10 @@ indicates the server is not the partition leader, perhaps because the leader
 has since changed. In this case, the client should refresh the metadata and
 retry. It's recommended retries also wait a bit, e.g. between 10 and 500 ms,
 ideally with some jitter. A gRPC `NotFound` error is returned if the requested
-partition does not exist.
+partition does not exist. A `ResourceExhausted` error means there is nothing to
+read: the partition is readonly and fully read, or the stop position can't be
+reached, e.g. `STOP_LATEST` on an empty partition. The Go client reports it as
+`ErrReadonlyPartition`.
 
 After the subscription is created and the server has returned a gRPC stream for
 the client to receive messages on, `Subscribe` should start an asynchronous
@@ -1446,10 +1320,14 @@ of behavior to point out with the dispatching component:
 
 - If an error is received on the gRPC stream, it should be propagated to the
   user. This should signal that the subscription is terminated and no more
-  messages are to be received.
+  messages are to be received. The Go client maps `NotFound` to
+  `ErrStreamDeleted` (the stream was deleted), `FailedPrecondition` to
+  `ErrPartitionPaused` (the partition was paused), and `ResourceExhausted` to
+  `ErrReadonlyPartition` (the end of a readonly partition or the stop position
+  was reached).
 - If an error indicating a transient network issue occurs, e.g. a gRPC
   `Unavailable` error, the client may opt to resubscribe to the partition
-  starting at the last received offset. It's recommended to provide a
+  starting after the last received offset. It's recommended to provide a
   configuration, `ResubscribeWaitTime`, which is the amount of time to attempt
   to re-establish a subscription after being disconnected. A suggested default
   for this is 30 seconds. It's recommended to have some wait time with jitter
@@ -1458,8 +1336,8 @@ of behavior to point out with the dispatching component:
   to start a resubscribe from. Note that the internal resubscribe logic is
   purely best effort and, at the moment, it's up to users to track their
   position in the stream if needed.
-- When a subscription is closed, either explicitly or due to an error, its
-  connection should be returned to the connection pool.
+- When a subscription is closed, either explicitly or due to an error, any
+  resources tied to it, such as a pooled connection, should be released.
 
 ### Publish Implementation
 
@@ -1481,17 +1359,22 @@ for the implementation of `publishAsync`.
 // Publish publishes a new message to the Liftbridge stream. The partition that
 // gets published to is determined by the provided partition or Partitioner
 // passed through MessageOptions, if any. If a partition or Partitioner is not
-// provided, this defaults to the base partition. This partition determines the
-// underlying NATS subject that gets published to.  To publish directly to a
-// spedcific NATS subject, use the low-level PublishToSubject API.
+// provided, this defaults to the base partition.
 //
 // If the AckPolicy is not NONE, this will synchronously block until the ack is
 // received. If the ack is not received in time, ErrAckTimeout is returned. If
-// AckPolicy is NONE, this returns nil on success.
+// AckPolicy is NONE, this returns nil on success. An ErrReadonlyPartition error
+// is returned if the partition is readonly.
 func (c *client) Publish(ctx context.Context, stream string, value []byte,
 	options ...MessageOption) (*Ack, error) {
 
 	opts := &MessageOptions{Headers: make(map[string][]byte)}
+
+	// set expected offset to -1 to inicate next offset.
+	// this will keep clients that are not yet providing support for Optimistic Concurrency Control
+	// to operate normally.
+	opts.ExpectedOffset = -1
+
 	for _, opt := range options {
 		opt(opts)
 	}
@@ -1531,94 +1414,122 @@ func (c *client) Publish(ctx context.Context, stream string, value []byte,
 
 The `PublishAsync` RPC endpoint is a bidirectional streaming API. This means
 both the client can continually send new messages to the server and the server
-can continually send acks back to the client. This requires the client to have
-a background connection to a server in the cluster for handling asynchronous
-publishes. This also requires a long-running process for dispatching acks
-received from the server. We recommend initializing a dedicated gRPC connection
-for `PublishAsync` and starting a background thread for dispatching acks when
-the client is initialized. In the Go implementation, we start a `dispatchAcks`
-goroutine, shown below, which receives acks from the server and dispatches the
-appropriate callback. `PublishResponse`, the message sent by the server, also
-includes a `PublishAsyncError`. This is set if an async publish failed, e.g.
-because the partition published to does not exist.
+can continually send responses back to the client. Each `PublishRequest` names
+the stream and partition to publish to, and the server answers on the same
+stream with a `PublishResponse`, which contains the `Ack`, or a
+`PublishAsyncError` if the publish failed, e.g. because the partition published
+to does not exist. The server sends no response for a message whose ack policy
+is `NONE` unless the publish fails. Every `PublishResponse` carries the
+`correlationId` of the `PublishRequest` it answers, which is how the client
+matches responses to messages.
 
-Since the `PublishAsync` RPC is a long-lived streaming endpoint, it's possible
-for the connection to be disrupted, such as in the case of a server failure.
-Therefore, it's important that this connection be re-established in the event
-of a disconnection. Note that there are two different threads of execution
-which use the `PublishAsync` connection concurrently, one for publishing
-messages and one for receiving acks. To simplify the reconnect logic, we
-recommend handling the reconnect only on the ack dispatch side. This also has
-the added benefit of avoiding duplicate deliveries in the event of a disconnect
-during publish. Thus, it's up to end users to implement retries around publish
-in order to handle these types of transient failures. The Go implementation of
-`dispatchAcks` along with a helper function for re-establishing the
-`PublishAsync` connection called `newAsyncStream` is shown below.
+Since any server accepts a publish for any partition, the client can choose
+which server to send a message to. The Go client opens a `PublishAsync` stream
+on its connection to each known server (see [Connections](#connections)) and
+picks the server for a message by consistent hashing over the stream name and
+partition number. All messages for a given partition then go over the same
+stream, in the order they were sent, and the load of different partitions is
+spread across the cluster. The Go implementation of this lookup is shown below.
 
 ```go
-func (c *client) dispatchAcks() {
-	c.mu.RLock()
-	asyncStream := c.asyncStream
-	c.mu.RUnlock()
+// GetGrpcClient returns a grpcClient based on a stream name and a partition.
+func (b *brokers) GetGrpcClient(stream string, partition int32) (*grpcClient, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	key := brokerHashringKey(stream, partition)
+	addr, ok := b.ring.GetNode(key)
+	if !ok {
+		return nil, errors.New("no brokers")
+	}
+
+	broker, ok := b.brokersMap[addr]
+	if !ok {
+		return nil, fmt.Errorf("broker not found: %v", addr)
+	}
+
+	return broker.grpcClient, nil
+}
+
+func brokerHashringKey(stream string, partition int32) string {
+	return fmt.Sprintf("%s:%d", stream, partition)
+}
+```
+
+gRPC client streams don't allow concurrent sends, so the Go client serializes
+the sends on each `PublishAsync` stream:
+
+```go
+// Send sends a publish request on the PublishAsync stream. gRPC client streams
+// don't support concurrent SendMsg calls, and concurrent publishes share the
+// stream, so sends are serialized; waiting for another send ends with ctx
+// (a send in progress can't be interrupted).
+func (g *grpcClient) Send(ctx context.Context, req *proto.PublishRequest) error {
+	select {
+	case g.sendSlot <- struct{}{}:
+	default:
+		// Another send is in progress: wait for it, or for ctx.
+		select {
+		case g.sendSlot <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	defer func() { <-g.sendSlot }()
+	return g.AsyncClient().Send(req)
+}
+```
+
+A background goroutine per stream receives the responses from the server and
+dispatches them. Since the `PublishAsync` RPC is a long-lived streaming
+endpoint, it's possible for the connection to be disrupted, such as in the
+case of a server failure. Therefore, it's important that this stream be
+re-established in the event of a disconnection. Note that there are two
+different threads of execution which use the `PublishAsync` stream
+concurrently, one for publishing messages and one for receiving acks. To
+simplify the reconnect logic, we recommend handling the reconnect only on the
+ack dispatch side. This also has the added benefit of avoiding duplicate
+deliveries in the event of a disconnect during publish. Thus, it's up to end
+users to implement retries around publish in order to handle these types of
+transient failures. The Go implementation of `dispatchAcks` is shown below. On
+an `Unavailable` error, it redials the server and opens a new `PublishAsync`
+stream.
+
+```go
+func (b *broker) dispatchAcks(ackReceived ackReceivedFunc) {
+	stream := b.grpcClient.AsyncClient()
 	for {
-		resp, err := asyncStream.Recv()
+		resp, err := stream.Recv()
 		if err == io.EOF {
 			return
 		}
 		if err != nil {
-			stream, ok := c.newAsyncStream()
-			if !ok {
+			// Check if the broker connection has been closed.
+			select {
+			case <-b.closed:
 				return
+			default:
 			}
-			asyncStream = stream
-			c.mu.Lock()
-			c.asyncStream = stream
-			c.mu.Unlock()
-			continue
-		}
-
-		var correlationID string
-		if resp.AsyncError != nil {
-			correlationID = resp.CorrelationId
-		} else if resp.Ack != nil {
-			// TODO: Use resp.CorrelationId once Ack.CorrelationId is removed.
-			correlationID = resp.Ack.CorrelationId
-		}
-		ctx := c.removeAckContext(correlationID)
-		if ctx != nil && ctx.handler != nil {
-			ctx.handler(ackFromProto(resp.Ack), asyncErrorFromProto(resp.AsyncError))
-		}
-	}
-}
-
-func (c *client) newAsyncStream() (stream proto.API_PublishAsyncClient, ok bool) {
-	for {
-		err := c.doResilientRPC(func(client proto.APIClient) error {
-			resp, err := client.PublishAsync(context.Background())
-			if err != nil {
-				return err
+			if status.Code(err) == codes.Unavailable {
+				// Attempt to reconnect.
+				if err := b.reconnect(); err == nil {
+					stream = b.grpcClient.AsyncClient()
+					continue
+				}
 			}
-			stream = resp
-			return nil
-		})
-		if err == nil {
-			return stream, true
+			return
 		}
-		if c.isClosed() {
-			return nil, false
-		}
-		time.Sleep(50 * time.Millisecond)
+		ackReceived(resp)
 	}
 }
 ```
 
-Recall that `dispatchAcks` is invoked as a long-running goroutine on client
-initialization. The client also maintains a mapping of correlation ID to
-`ackContext`, which is a struct used to store a timer and ack handler for a
-given message. When an ack is received from the server, its `ackContext` is
-removed from the map and the handler callback is invoked. The timer is used to
-implement an ack timeout, which similarly invokes the handler callback but with
-an error instead of the ack.
+The client also maintains a mapping of correlation ID to `ackContext`, which is
+a struct used to store a timer and ack handler for a given message. When a
+response is received from the server, `ackReceived` removes the `ackContext`
+for its correlation ID from the map and invokes the handler callback. The
+timer is used to implement an ack timeout, which similarly invokes the handler
+callback but with an error instead of the ack.
 
 ```go
 // ackContext tracks state for an in-flight message expecting an ack.
@@ -1642,12 +1553,19 @@ func (c *client) removeAckContext(cid string) *ackContext {
 	}
 	return ctx
 }
+
+func (c *client) ackReceived(resp *proto.PublishResponse) {
+	ctx := c.removeAckContext(resp.CorrelationId)
+	if ctx != nil && ctx.handler != nil {
+		ctx.handler(ackFromProto(resp.Ack), asyncErrorFromProto(resp.AsyncError))
+	}
+}
 ```
 
-So far, we have covered how the `PublishAsync` streaming connection is managed
-and how acks are dispatched. Now we will look at the actual publish
-implementation. Both [`Publish`](#publish-implementation) and `PublishAsync`
-rely on a private `publishAsync` helper function.
+So far, we have covered how the `PublishAsync` streams are managed and how
+acks are dispatched. Now we will look at the actual publish implementation.
+Both [`Publish`](#publish-implementation) and `PublishAsync` rely on a private
+`publishAsync` helper function.
 
 ```go
 // PublishAsync publishes a new message to the Liftbridge stream and
@@ -1656,6 +1574,12 @@ func (c *client) PublishAsync(ctx context.Context, stream string, value []byte,
 	ackHandler AckHandler, options ...MessageOption) error {
 
 	opts := &MessageOptions{Headers: make(map[string][]byte)}
+
+	// set expected offset to -1 to inicate next offset.
+	// this will keep clients that are not yet providing support for Optimistic Concurrency Control
+	// to operate normally.
+	opts.ExpectedOffset = -1
+
 	for _, opt := range options {
 		opt(opts)
 	}
@@ -1665,28 +1589,32 @@ func (c *client) PublishAsync(ctx context.Context, stream string, value []byte,
 
 This `publishAsync` helper function handles assigning a correlation ID to the
 message options (if one is not specified) and constructs a `PublishRequest` for
-sending to the server. It then sets up the `ackContext` and sends the
-`PublishRequest` to the server using the `PublishAsync` gRPC stream. There is a
-client option for configuring a global ack timeout for publishes called
-`AckWaitTime`. This can be overridden on individual publishes. In the Go
-implementation, shown below, this is done via the `Context` deadline.
+sending to the server. It then picks the `PublishAsync` stream for the
+message's stream and partition, sets up the `ackContext`, and sends the
+`PublishRequest` on that stream. There is a client option for configuring a
+global ack timeout for publishes called `AckWaitTime`. This can be overridden
+on individual publishes. In the Go implementation, shown below, this is done
+via the `Context` deadline.
 
 ```go
-func (c *client) publishAsync(ctx context.Context, stream string, value []byte,
+func (c *client) publishAsync(ctx context.Context, streamName string, value []byte,
 	ackHandler AckHandler, opts *MessageOptions) error {
 
 	if opts.CorrelationID == "" {
-		opts.CorrelationID = nuid.Next()
+		opts.CorrelationID = newID()
 	}
 
-	req, err := c.newPublishRequest(ctx, stream, value, opts)
+	req, err := c.newPublishRequest(ctx, streamName, value, opts)
 	if err != nil {
 		return err
 	}
 
-	c.mu.Lock()
-	asyncStream := c.asyncStream
+	grpcClient, err := c.brokers.GetGrpcClient(streamName, req.Partition)
+	if err != nil {
+		return fmt.Errorf("broker for stream: %w", err)
+	}
 	if ackHandler != nil {
+		c.mu.Lock()
 		// Setup ack timeout.
 		var (
 			timeout      = c.opts.AckWaitTime
@@ -1709,17 +1637,34 @@ func (c *client) publishAsync(ctx context.Context, stream string, value []byte,
 			}),
 		}
 		c.ackContexts[req.CorrelationId] = ack
-	}
-	c.mu.Unlock()
-
-	if err := asyncStream.Send(req); err != nil {
-		c.removeAckContext(req.CorrelationId)
-		return err
+		c.mu.Unlock()
 	}
 
-	return nil
+	for i := 0; i < 5; i++ {
+		if e := grpcClient.Send(ctx, req); e != nil {
+			err = e
+			if e == io.EOF {
+				// We were disconnected, so attempt to use the reconnected
+				// stream (the dispatchAcks goroutine will attempt to
+				// reconnect).
+				sleepContext(ctx, 50*time.Millisecond)
+				continue
+			}
+			if status.Code(e) == codes.FailedPrecondition {
+				e = ErrReadonlyPartition
+			}
+			c.removeAckContext(req.CorrelationId)
+			return e
+		}
+		return nil
+	}
+
+	return err
 }
 ```
+
+In this code, `newID` returns a unique string, and `sleepContext` sleeps for
+the given duration or until the context is done.
 
 `newPublishRequest` determines which stream partition to publish to using the
 `partition` helper and then constructs the `PublishRequest`.
@@ -1735,13 +1680,14 @@ func (c *client) newPublishRequest(ctx context.Context, stream string, value []b
 	}
 
 	return &proto.PublishRequest{
-		Stream:        stream,
-		Partition:     partition,
-		Key:           opts.Key,
-		Value:         value,
-		AckInbox:      opts.AckInbox,
-		CorrelationId: opts.CorrelationID,
-		AckPolicy:     opts.AckPolicy.toProto(),
+		Stream:         stream,
+		Partition:      partition,
+		Key:            opts.Key,
+		Value:          value,
+		Headers:        opts.Headers,
+		CorrelationId:  opts.CorrelationID,
+		AckPolicy:      opts.AckPolicy.toProto(),
+		ExpectedOffset: opts.ExpectedOffset,
 	}, nil
 }
 
@@ -1781,7 +1727,8 @@ Clients should provide at least two `Partitioner` implementations as described
 above: `PartitionByKey` and `PartitionByRoundRobin`. `PartitionByKey` should
 partition messages based on a hash of the message key. `PartitionByRoundRobin`
 should partition messages in a round-robin fashion, i.e. cycling through the
-partitions. The Go implementations of these are shown below:
+partitions. Both need the number of partitions of the stream, which comes from
+the cluster metadata. The Go implementations of these are shown below:
 
 ```go
 var hasher = crc32.ChecksumIEEE
@@ -1802,10 +1749,10 @@ func (k *keyPartitioner) Partition(stream string, key, value []byte, metadata *M
 		return 0
 	}
 
-	return int32(hasher(key)) % partitions
+	return int32(hasher(key) % uint32(partitions))
 }
 
-type subjectCounter struct {
+type streamCounter struct {
 	sync.Mutex
 	count int32
 }
@@ -1814,7 +1761,13 @@ type subjectCounter struct {
 // messages in a round-robin fashion.
 type roundRobinPartitioner struct {
 	sync.Mutex
-	subjectCounterMap map[string]*subjectCounter
+	streamCounterMap map[string]*streamCounter
+}
+
+func newRoundRobinPartitioner() Partitioner {
+	return &roundRobinPartitioner{
+		streamCounterMap: make(map[string]*streamCounter),
+	}
 }
 
 // Partition computes the partition number for a given message in a round-robin
@@ -1840,68 +1793,6 @@ func (r *roundRobinPartitioner) Partition(stream string, key, value []byte, meta
 }
 ```
 
-### PublishToSubject Implementation
-
-`PublishToSubject` sends a `PublishToSubjectRequest` to the `PublishToSubject`
-endpoint using the using the [resilient RPC method](#rpcs) described above.
-Unlike [`Publish`](#publish-implementation) and [`PublishAsync`](#publishasync-implementation),
-this sets the publish subject directly rather than computing a partition for a
-stream. The Go implementation of this is shown below:
-
-```go
-// PublishToSubject publishes a new message to the NATS subject. Note that
-// because this publishes directly to a subject, there may be multiple (or no)
-// streams that receive the message. As a result, MessageOptions related to
-// partitioning will be ignored. To publish at the stream/partition level, use
-// the high-level Publish API.
-//
-// If the AckPolicy is not NONE and a deadline is provided, this will
-// synchronously block until the first ack is received. If an ack is not
-// received in time, ErrAckTimeout is returned. If an AckPolicy and deadline
-// are configured, this returns the first Ack on success, otherwise it returns
-// nil.
-func (c *client) PublishToSubject(ctx context.Context, subject string, value []byte,
-	options ...MessageOption) (*Ack, error) {
-
-	opts := &MessageOptions{Headers: make(map[string][]byte)}
-	for _, opt := range options {
-		opt(opts)
-	}
-
-	req := &proto.PublishToSubjectRequest{
-		Subject:       subject,
-		Key:           opts.Key,
-		Value:         value,
-		AckInbox:      opts.AckInbox,
-		CorrelationId: opts.CorrelationID,
-		AckPolicy:     opts.AckPolicy.toProto(),
-	}
-
-	// Setup ack timeout.
-	var (
-		cancel func()
-		_, ok  = ctx.Deadline()
-	)
-	if !ok {
-		ctx, cancel = context.WithTimeout(ctx, c.opts.AckWaitTime)
-		defer cancel()
-	}
-
-	var ack *proto.Ack
-	err := c.doResilientRPC(func(client proto.APIClient) error {
-		resp, err := client.PublishToSubject(ctx, req)
-		if err == nil {
-			ack = resp.Ack
-		}
-		return err
-	})
-	if status.Code(err) == codes.DeadlineExceeded {
-		err = ErrAckTimeout
-	}
-	return ackFromProto(ack), err
-}
-```
-
 ### FetchMetadata Implementation
 
 `FetchMetadata` should return an immutable object which exposes cluster
@@ -1918,20 +1809,32 @@ func (m *Metadata) LastUpdated() time.Time {}
 // Brokers returns a list of the cluster nodes.
 func (m *Metadata) Brokers() []*BrokerInfo {}
 
+// Broker returns the broker for the given id or nil if it doesn't exist.
+func (m *Metadata) Broker(id string) *BrokerInfo {}
+
 // Addrs returns the list of known broker addresses.
 func (m *Metadata) Addrs() []string {}
 
 // GetStream returns the given stream or nil if unknown.
 func (m *Metadata) GetStream(name string) *StreamInfo {}
 
+// Streams returns the list of known streams.
+func (m *Metadata) Streams() []*StreamInfo {}
+
 // PartitionCountForStream returns the number of partitions for the given
 // stream.
 func (m *Metadata) PartitionCountForStream(stream string) int32 {}
+
+// GetConsumerGroup returns the consumer group for the given id or nil if it
+// doesn't exist.
+func (m *Metadata) GetConsumerGroup(id string) *ConsumerGroupInfo {}
 ```
 
 `BrokerInfo` is an immutable object containing server information like ID,
 host, and port. `StreamInfo` is an immutable object containing stream
-information like subject, name, and partitions.
+information: the name, the creation time, and the partitions, keyed by
+partition number. `PartitionInfo` contains the partition's ID, leader,
+replicas, ISR, high watermark, newest offset, and paused and readonly flags.
 
 To simplify client logic, we recommend building an internal abstraction for
 dealing with metadata. This internal API should include logic for fetching
@@ -1940,18 +1843,28 @@ above, converting it into the immutable metadata object, and caching it. It
 should also provide helper methods for retrieving server addresses (all
 addresses, which helps simplify logic for resilient RPCs, and the address for
 the leader of a given stream partition, which helps simplify logic for
-`Subscribe`).
+`Subscribe`). Streams are keyed by name, and partitions by number.
 
 With this internal metadata abstraction, the implementation of `FetchMetadata`
-is should be trivial, as shown in the Go implementation below. In this case,
-the logic of making the metadata RPC, converting it into an immutable metadata
-object, and caching it is handled by the `update` function.
+should be trivial, as shown in the Go implementation below. In this case, the
+logic of making the metadata RPC and converting it into an immutable metadata
+object is handled by the `update` function. The metadata options restrict the
+request to the given streams and consumer groups.
 
 ```go
 // FetchMetadata returns cluster metadata including broker and stream
 // information.
-func (c *client) FetchMetadata(ctx context.Context) (*Metadata, error) {
-	return c.metadata.update(ctx)
+func (c *client) FetchMetadata(ctx context.Context, options ...MetadataOption) (
+	*Metadata, error) {
+
+	opts := new(MetadataOptions)
+	for _, opt := range options {
+		if err := opt(opts); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.metadata.update(ctx, opts.Streams, opts.ConsumerGroups, opts.replaceCache)
 }
 ```
 
@@ -1968,7 +1881,9 @@ this.
 ### FetchPartitionMetadata Implementation
 
 `FetchPartitionMetadata` should return an immutable object which exposes
-partition metadata. 
+partition metadata. The `FetchPartitionMetadataRequest` names the `stream` and
+`partition` number, and the response contains a `PartitionMetadata` (described
+under [FetchMetadata](#fetchmetadata)).
 
 *NOTE*: *It is important to keep in mind that the
 `FetchPartitionMetadataRequest` should be sent only to the partition leader. It
@@ -1987,7 +1902,7 @@ The `SetCursor` implementation simply constructs a gRPC request and
 executes it using the [resilient leader RPC method](#rpcs) described above.
 This requires mapping the cursor to a partition in the internal `__cursors`
 stream. A cursor is mapped to a partition using its key. The cursor key
-consists of `<cursorID>.<stream>.<partition>`. This key is then hashed using
+consists of `<cursorID>,<stream>,<partition>`. This key is then hashed using
 IEEE CRC32 and modded by the number of partitions in the `__cursors` stream.
 The Go implementation of this is shown below.
 
@@ -2038,7 +1953,7 @@ The `FetchCursor` implementation simply constructs a gRPC request and
 executes it using the [resilient leader RPC method](#rpcs) described above.
 This requires mapping the cursor to a partition in the internal `__cursors`
 stream. A cursor is mapped to a partition using its key. The cursor key
-consists of `<cursorID>.<stream>.<partition>`. This key is then hashed using
+consists of `<cursorID>,<stream>,<partition>`. This key is then hashed using
 IEEE CRC32 and modded by the number of partitions in the `__cursors` stream.
 The Go implementation of this is shown below.
 
@@ -2075,27 +1990,22 @@ The `getCursorKey` and `getCursorsPartition` helper implementations are shown
 
 ### Close Implementation
 
-`Close` should be an idempotent operation which closes any gRPC connections and
-connection pools associated with the client. The Go implementation of this is
-shown below:
+`Close` should be an idempotent operation which closes any gRPC connections
+(and connection pools, if any) associated with the client. The Go
+implementation of this is shown below:
 
 ```go
 // Close the client connection.
 func (c *client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	select {
+	case <-c.closed:
 		return nil
+	default:
 	}
-	for _, pool := range c.pools {
-		if err := pool.close(); err != nil {
-			return err
-		}
-	}
-	if err := c.conn.Close(); err != nil {
-		return err
-	}
-	c.closed = true
+	c.brokers.Close()
+	close(c.closed)
 	return nil
 }
 ```

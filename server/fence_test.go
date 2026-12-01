@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
-	api "github.com/liftbridge-io/liftbridge-api/v2/go"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
+	api "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
@@ -82,7 +82,7 @@ func TestRestartedSingleReplicaLeaderLeads(t *testing.T) {
 	getMetadataLeader(t, 10*time.Second, s1)
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
 	_, err = client.Publish(context.Background(), "foo", []byte("before"), lift.AckPolicyAll())
 	require.NoError(t, err)
 	client.Close()
@@ -178,7 +178,7 @@ func TestRestartedLeaderLowersHWPastLogEnd(t *testing.T) {
 	getMetadataLeader(t, 10*time.Second, s1)
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
 	for i := 0; i < 10; i++ {
 		_, err = client.Publish(context.Background(), "foo", []byte("m"), lift.AckPolicyAll())
 		require.NoError(t, err)

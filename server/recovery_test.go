@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/stretchr/testify/require"
 
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
@@ -51,7 +51,7 @@ func TestSnapshotCoveredRestartStartsPartitions(t *testing.T) {
 	getMetadataLeader(t, 10*time.Second, s1)
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(2)))
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.Partitions(2)))
 	client.Close()
 	require.NoError(t, s1.getRaft().Snapshot().Error())
 	require.NoError(t, s1.Stop())
@@ -83,11 +83,11 @@ func TestSnapshotThenEntriesRestart(t *testing.T) {
 	getMetadataLeader(t, 10*time.Second, s1)
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
-	require.NoError(t, client.CreateStream(context.Background(), "gone", "gone"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "gone"))
 	require.NoError(t, s1.getRaft().Snapshot().Error())
 	require.NoError(t, client.DeleteStream(context.Background(), "foo"))
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
 	require.NoError(t, client.DeleteStream(context.Background(), "gone"))
 	_, err = client.Publish(context.Background(), "foo", []byte("kept"), lift.AckPolicyAll())
 	require.NoError(t, err)
@@ -126,8 +126,8 @@ func TestRuntimeSnapshotInstallStartsPartitions(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 	ctx := context.Background()
-	require.NoError(t, client.CreateStream(ctx, "gone", "gone", lift.ReplicationFactor(3)))
-	require.NoError(t, client.CreateStream(ctx, "bar", "bar", lift.ReplicationFactor(3)))
+	require.NoError(t, client.CreateStream(ctx, "gone", lift.ReplicationFactor(3)))
+	require.NoError(t, client.CreateStream(ctx, "bar", lift.ReplicationFactor(3)))
 	waitForISR(t, 10*time.Second, "gone", 0, 3, servers...)
 	waitForISR(t, 10*time.Second, "bar", 0, 3, servers...)
 	for i := 0; i < 3; i++ {
@@ -140,8 +140,8 @@ func TestRuntimeSnapshotInstallStartsPartitions(t *testing.T) {
 	// one, and compact the log past what s3 has.
 	require.NoError(t, client.DeleteStream(ctx, "gone"))
 	require.NoError(t, client.DeleteStream(ctx, "bar"))
-	require.NoError(t, client.CreateStream(ctx, "bar", "bar", lift.ReplicationFactor(3)))
-	require.NoError(t, client.CreateStream(ctx, "new", "new", lift.ReplicationFactor(3)))
+	require.NoError(t, client.CreateStream(ctx, "bar", lift.ReplicationFactor(3)))
+	require.NoError(t, client.CreateStream(ctx, "new", lift.ReplicationFactor(3)))
 	require.NotNil(t, getPartitionLeader(t, 10*time.Second, "bar", 0, s1, s2))
 	_, err = client.Publish(ctx, "bar", []byte("recreated"), lift.AckPolicyLeader())
 	require.NoError(t, err)
@@ -255,12 +255,12 @@ func TestSnapshotInstallDuringReplayKeepsRecreatedStream(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 	ctx := context.Background()
-	require.NoError(t, client.CreateStream(ctx, "bar", "bar", lift.ReplicationFactor(3)))
+	require.NoError(t, client.CreateStream(ctx, "bar", lift.ReplicationFactor(3)))
 	waitForPartition(t, 10*time.Second, "bar", 0, servers...)
 	// s3's snapshot has the first bar; its log the deletion and recreation.
 	require.NoError(t, s3.getRaft().Snapshot().Error())
 	require.NoError(t, client.DeleteStream(ctx, "bar"))
-	require.NoError(t, client.CreateStream(ctx, "bar", "bar", lift.ReplicationFactor(3)))
+	require.NoError(t, client.CreateStream(ctx, "bar", lift.ReplicationFactor(3)))
 	waitForISR(t, 10*time.Second, "bar", 0, 3, servers...)
 	require.NoError(t, s3.Stop())
 	marker := filepath.Join(s3Config.DataDir, "streams", "bar", "marker")
@@ -268,7 +268,7 @@ func TestSnapshotInstallDuringReplayKeepsRecreatedStream(t *testing.T) {
 
 	// Compact both logs past what s3 has: whichever leads when s3 returns
 	// must send a snapshot.
-	require.NoError(t, client.CreateStream(ctx, "other", "other"))
+	require.NoError(t, client.CreateStream(ctx, "other"))
 	waitForPartition(t, 10*time.Second, "other", 0, s1, s2)
 	require.NoError(t, s1.getRaft().Snapshot().Error())
 	require.NoError(t, s2.getRaft().Snapshot().Error())
@@ -342,7 +342,7 @@ func TestSnapshotInstallRetryKeepsData(t *testing.T) {
 	getMetadataLeader(t, 10*time.Second, s1)
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
 	_, err = client.Publish(context.Background(), "foo", []byte("m"), lift.AckPolicyAll())
 	require.NoError(t, err)
 	client.Close()
@@ -367,8 +367,8 @@ func TestRestartReconcilesStreamData(t *testing.T) {
 	getMetadataLeader(t, 10*time.Second, s1)
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
-	require.NoError(t, client.CreateStream(context.Background(), "keep", "keep"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "keep"))
 	for _, name := range []string{"foo", "keep"} {
 		_, err = client.Publish(context.Background(), name, []byte("m"), lift.AckPolicyAll())
 		require.NoError(t, err)
@@ -401,7 +401,7 @@ func TestRestartReconcilesStreamData(t *testing.T) {
 	client, err = lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
 	defer client.Close()
-	require.NoError(t, client.CreateStream(context.Background(), "bar", "bar"))
+	require.NoError(t, client.CreateStream(context.Background(), "bar"))
 	_, err = os.Stat(filepath.Join(streams, "bar", "junk"))
 	require.True(t, os.IsNotExist(err), "new stream reused another incarnation's data")
 }

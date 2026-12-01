@@ -11,7 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 
@@ -55,7 +55,7 @@ func (c *cursorManager) Initialize() error {
 	partitions := make([]*proto.Partition, c.config.CursorsStream.Partitions)
 	for i := int32(0); i < c.config.CursorsStream.Partitions; i++ {
 		partitions[i] = &proto.Partition{
-			Subject:           c.getCursorStreamSubject(),
+			Subject:           c.storedSubject(cursorsStream),
 			Stream:            cursorsStream,
 			ReplicationFactor: c.config.CursorsStream.ReplicationFactor,
 			Id:                i,
@@ -63,7 +63,7 @@ func (c *cursorManager) Initialize() error {
 	}
 	stream := &proto.Stream{
 		Name:       cursorsStream,
-		Subject:    c.getCursorStreamSubject(),
+		Subject:    c.storedSubject(cursorsStream),
 		Partitions: partitions,
 		Config: &proto.StreamConfig{
 			CompactEnabled:                &proto.NullableBool{Value: true},

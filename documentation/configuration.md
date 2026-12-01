@@ -195,7 +195,7 @@ the configuration file.
 | Name | Flag | Description | Type | Default | Valid Values |
 |:----|:----|:----|:----|:----|:----|
 | server.id | server-id, id | ID of the server in the cluster. | string | random id | string with no spaces or periods |
-| namespace | namespace, ns | Cluster namespace. | string | liftbridge-default | string with no spaces or periods |
+| namespace | namespace, ns | Cluster namespace. It prefixes every internal NATS subject and names the internal NATS cluster, so nodes only connect to nodes with the same namespace. | string | liftbridge-default | ASCII letters, digits, `-` and `_`, with single dots between them |
 | raft.snapshot.retain | | The number Raft log snapshots to retain on disk. | int | 2 | |
 | raft.snapshot.threshold | | Controls how many outstanding logs there must be before taking a snapshot. This prevents excessive snapshots when a small set of logs can be replayed. | int | 8192 | |
 | raft.cache.size | | The number of Raft logs to hold in memory for quick lookup. | int | 512 | |

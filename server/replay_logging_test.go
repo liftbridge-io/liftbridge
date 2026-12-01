@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +45,7 @@ func TestReplayLogsWarnings(t *testing.T) {
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
 	// No snapshot: the stream is created by an entry replayed at restart.
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
 	client.Close()
 	require.NoError(t, s1.Stop())
 

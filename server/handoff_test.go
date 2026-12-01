@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
-	api "github.com/liftbridge-io/liftbridge-api/v2/go"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
+	api "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
@@ -50,7 +50,7 @@ func TestShutdownHandsOffPartitionLeadership(t *testing.T) {
 	)
 	for i := 0; i < 10; i++ {
 		name = fmt.Sprintf("foo%d", i)
-		require.NoError(t, client.CreateStream(context.Background(), name, name, lift.ReplicationFactor(3)))
+		require.NoError(t, client.CreateStream(context.Background(), name, lift.ReplicationFactor(3)))
 		leader = getPartitionLeader(t, 10*time.Second, name, 0, servers...)
 		if leader != s1 {
 			break
@@ -89,7 +89,7 @@ func TestShutdownHandsOffPartitionLeadership(t *testing.T) {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	_, err = api.NewAPIClient(conn).Publish(ctx, &api.PublishRequest{
-		Stream: name, Value: []byte("after"), AckInbox: "handoff-test-ack", AckPolicy: api.AckPolicy_ALL,
+		Stream: name, Value: []byte("after"), AckPolicy: api.AckPolicy_ALL,
 	})
 	cancel()
 	require.NoError(t, err)
@@ -124,7 +124,7 @@ func TestShutdownHandoffNothingToHandOff(t *testing.T) {
 
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
 	client.Close()
 
 	start := time.Now()
@@ -156,7 +156,7 @@ func startHandoffCluster(t *testing.T, publish int, configure func(*Config)) ([]
 	defer client.Close()
 	for i := 0; i < 10; i++ {
 		name := fmt.Sprintf("foo%d", i)
-		require.NoError(t, client.CreateStream(context.Background(), name, name, lift.ReplicationFactor(3)))
+		require.NoError(t, client.CreateStream(context.Background(), name, lift.ReplicationFactor(3)))
 		leader := getPartitionLeader(t, 10*time.Second, name, 0, servers...)
 		if leader == servers[0] {
 			continue
@@ -181,7 +181,7 @@ func publishAckAll(t *testing.T, s *Server, name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_, err = api.NewAPIClient(conn).Publish(ctx, &api.PublishRequest{
-		Stream: name, Value: []byte("x"), AckInbox: "handoff-test-ack", AckPolicy: api.AckPolicy_ALL,
+		Stream: name, Value: []byte("x"), AckPolicy: api.AckPolicy_ALL,
 	})
 	return err
 }

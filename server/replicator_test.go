@@ -9,7 +9,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 
@@ -116,10 +116,9 @@ func TestPartitionLeaderFailover(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3), lift.Partitions(2))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3), lift.Partitions(2))
 	require.NoError(t, err)
 
 	waitForPartition(t, 10*time.Second, name, 1, servers...)
@@ -266,10 +265,9 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Kill a stream follower.
@@ -345,10 +343,9 @@ func TestAckPolicyLeader(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Kill a stream follower.
@@ -401,10 +398,9 @@ func TestCommitOnRestart(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(2))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
 	// Wait until the stream is created
@@ -552,10 +548,9 @@ func TestTruncateFastLeaderElection(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Wait until the stream is created
@@ -685,10 +680,9 @@ func TestTruncatePreventReplicaDivergence(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Wait until the stream is created.
@@ -862,10 +856,9 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(2))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
 	// Get partition leader.
@@ -955,8 +948,7 @@ func TestShrinkExpandISR(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name,
+	err = client.CreateStream(context.Background(), name,
 		lift.ReplicationFactor(3))
 	require.NoError(t, err)
 

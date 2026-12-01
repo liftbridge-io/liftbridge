@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/Workiva/go-datastructures/queue"
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/liftbridge-io/liftbridge/server/commitlog"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
@@ -83,9 +83,9 @@ func TestPartitionCommitLoopCommitNoAck(t *testing.T) {
 	nc.Flush()
 
 	// Put some messages in the queue.
-	p.commitQueue.Put(&client.Ack{Offset: 0, AckInbox: ackInbox})
-	p.commitQueue.Put(&client.Ack{Offset: 1, AckInbox: ackInbox})
-	p.commitQueue.Put(&client.Ack{Offset: 2, AckInbox: ackInbox})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 0}})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 1}})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 2}})
 
 	// Mark 0 and 1 as fully replicated.
 	p.isr["a"].offset = 1
@@ -147,9 +147,9 @@ func TestPartitionCommitLoopCommitAck(t *testing.T) {
 	nc.Flush()
 
 	// Put some messages in the queue.
-	p.commitQueue.Put(&client.Ack{Offset: 0, AckInbox: ackInbox, AckPolicy: client.AckPolicy_ALL})
-	p.commitQueue.Put(&client.Ack{Offset: 1, AckInbox: ackInbox})
-	p.commitQueue.Put(&client.Ack{Offset: 2, AckInbox: ackInbox, AckPolicy: client.AckPolicy_ALL})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 0, AckPolicy: client.AckPolicy_ALL}})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 1}})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 2, AckPolicy: client.AckPolicy_ALL}})
 
 	// Mark messages as fully replicated.
 	p.isr["a"].offset = 2
@@ -269,9 +269,9 @@ func TestPartitionCommitLoopDisposedQueue(t *testing.T) {
 	nc.Flush()
 
 	// Put some messages in the queue.
-	p.commitQueue.Put(&client.Ack{Offset: 0, AckInbox: ackInbox})
-	p.commitQueue.Put(&client.Ack{Offset: 1, AckInbox: ackInbox})
-	p.commitQueue.Put(&client.Ack{Offset: 2, AckInbox: ackInbox})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 0}})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 1}})
+	p.commitQueue.Put(&pendingAck{inbox: ackInbox, ack: &client.Ack{Offset: 2}})
 
 	// Mark 0 and 1 as fully replicated.
 	p.isr["a"].offset = 1
@@ -610,11 +610,6 @@ func TestPartitionAutoPause(t *testing.T) {
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
-	// Create NATS connection.
-	nc, err := testNATSConn(s1)
-	require.NoError(t, err)
-	defer nc.Close()
-
 	// Wait for server to elect itself leader.
 	getMetadataLeader(t, 10*time.Second, s1)
 
@@ -622,28 +617,30 @@ func TestPartitionAutoPause(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	subject := "foo"
 	name := "foo"
 
-	// Start publishing to stream subject to keep it active.
+	// Create stream
+	err = client.CreateStream(context.Background(), name)
+	require.NoError(t, err)
+
+	// Publish to the stream to keep it active.
 	stop := make(chan struct{})
+	published := make(chan struct{})
 	go func() {
+		defer close(published)
 		for {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			nc.Publish(subject, nil)
+			client.Publish(context.Background(), name, nil, lift.AckPolicyNone())
 		}
 	}()
 
-	// Create stream
-	err = client.CreateStream(context.Background(), subject, name)
-	require.NoError(t, err)
-
 	// Stop publishing to trigger a pause.
 	close(stop)
+	<-published
 	before := time.Now()
 
 	waitForPause(t, 2*time.Second, s1.metadata.GetPartition(name, 0))
@@ -663,11 +660,6 @@ func TestPartitionAutoPauseDisableIfSubscribers(t *testing.T) {
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
-	// Create NATS connection.
-	nc, err := testNATSConn(s1)
-	require.NoError(t, err)
-	defer nc.Close()
-
 	// Wait for server to elect itself leader.
 	getMetadataLeader(t, 10*time.Second, s1)
 
@@ -675,25 +667,26 @@ func TestPartitionAutoPauseDisableIfSubscribers(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	subject := "foo"
 	name := "foo"
 
-	// Start publishing to stream subject to keep it active.
+	// Create stream
+	err = client.CreateStream(context.Background(), name)
+	require.NoError(t, err)
+
+	// Publish to the stream to keep it active.
 	stop := make(chan struct{})
+	published := make(chan struct{})
 	go func() {
+		defer close(published)
 		for {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			nc.Publish(subject, nil)
+			client.Publish(context.Background(), name, nil, lift.AckPolicyNone())
 		}
 	}()
-
-	// Create stream
-	err = client.CreateStream(context.Background(), subject, name)
-	require.NoError(t, err)
 
 	// Subscribe to the stream.
 	err = client.Subscribe(context.Background(), name, func(msg *lift.Message, err error) {})
@@ -701,6 +694,7 @@ func TestPartitionAutoPauseDisableIfSubscribers(t *testing.T) {
 
 	// Stop publishing.
 	close(stop)
+	<-published
 
 	// Wait some time.
 	time.Sleep(200 * time.Millisecond)

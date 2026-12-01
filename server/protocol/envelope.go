@@ -8,14 +8,16 @@ import (
 	"hash/crc32"
 
 	pb "github.com/golang/protobuf/proto"
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 )
 
 // msgType indicates the type of message contained by an envelope.
 type msgType byte
 
 const (
-	msgTypePublish msgType = iota
+	// msgTypePublishV2 was a client Message published over NATS (before v3).
+	// It's no longer accepted: v3 nodes use msgTypePublish.
+	msgTypePublishV2 msgType = iota
 	msgTypeAck
 
 	msgTypeReplicationRequest
@@ -37,6 +39,9 @@ const (
 	msgTypePartitionStatusResponse
 
 	msgTypePartitionNotification
+
+	// msgTypePublish is a PublishedMessage, forwarded between nodes.
+	msgTypePublish
 )
 
 const (
@@ -62,9 +67,9 @@ var (
 	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 )
 
-// MarshalPublish serializes a protobuf publish message into the Liftbridge
-// envelope wire format.
-func MarshalPublish(msg *client.Message) ([]byte, error) {
+// MarshalPublish serializes a published message into the Liftbridge envelope
+// wire format.
+func MarshalPublish(msg *PublishedMessage) ([]byte, error) {
 	return marshalEnvelope(msg, msgTypePublish)
 }
 
@@ -188,11 +193,11 @@ func marshalEnvelope(msg pb.Message, msgType msgType) ([]byte, error) {
 	return buf, nil
 }
 
-// UnmarshalPublish deserializes a Liftbridge publish envelope into a protobuf
+// UnmarshalPublish deserializes a Liftbridge publish envelope into a published
 // message.
-func UnmarshalPublish(data []byte) (*client.Message, error) {
+func UnmarshalPublish(data []byte) (*PublishedMessage, error) {
 	var (
-		msg = new(client.Message)
+		msg = new(PublishedMessage)
 		err = unmarshalEnvelope(data, msg, msgTypePublish)
 	)
 	return msg, err
@@ -373,8 +378,11 @@ func checkEnvelope(data []byte, expectedType msgType) ([]byte, error) {
 		headerLen  = int(data[5])
 		flags      = data[6]
 		actualType = msgType(data[7])
-		payload    = data[headerLen:]
 	)
+	if headerLen < envelopeMinHeaderLen || headerLen > len(data) {
+		return nil, fmt.Errorf("invalid envelope header length: %d", headerLen)
+	}
+	payload := data[headerLen:]
 
 	if actualType != expectedType {
 		return nil, fmt.Errorf("MsgType mismatch: expected %v, got %v", expectedType, actualType)

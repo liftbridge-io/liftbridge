@@ -18,7 +18,7 @@ replication factor of at least 3.
 
 ```go
 // Create a stream with a replication factor of 3.
-if err := client.CreateStream(context.Background(), "foo", "foo-stream", lift.ReplicationFactor(3)); err != nil {
+if err := client.CreateStream(context.Background(), "foo-stream", lift.ReplicationFactor(3)); err != nil {
     if err != lift.ErrStreamExists {
         panic(err)
     }

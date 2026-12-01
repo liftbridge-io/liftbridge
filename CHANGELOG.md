@@ -14,6 +14,33 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 ## Unreleased
 
 ### Breaking Changes
+- **Streams are identified by name only; the API no longer exposes NATS**
+  (liftbridge-api v3, go-liftbridge v3). `CreateStream` takes no subject or
+  load-balance group; `PublishToSubject` and client ack inboxes are gone;
+  messages no longer carry a NATS subject or reply subject; acks carry the
+  partition instead of subjects. Each stream's NATS subjects are internal,
+  derived from the cluster namespace and the stream name, so a stream only
+  receives what is published to it: fan-out of one subject to several
+  streams, wildcard subjects and load-balance groups no longer exist,
+  including for streams created by earlier versions. Messages published to a
+  stream's NATS subject by anything other than a Liftbridge node are dropped.
+  The protobuf package is unchanged, so v2 clients keep working for what
+  still exists (fields v3 removed are ignored; `PublishToSubject` returns
+  Unimplemented); Go programs move to go-liftbridge v3 as a whole.
+- **Upgrading needs a full stop**: nodes of this version and earlier ones
+  can't be mixed in a cluster (they neither replicate nor forward publishes
+  to each other). Stop every server, upgrade them all, then start them.
+- **Stream names are validated** (#502): 1-249 bytes of printable characters,
+  no leading or trailing whitespace, none of `/ \ , < > : " | ? *`, not ending
+  in `.`, not `.`, `..` or a Windows device name (`CON`, `NUL`, `COM1`...), and
+  not differing from an existing stream's name only by case or Unicode
+  normalization (both would share a directory on macOS and Windows). Existing
+  streams keep working, but two existing streams whose names differ only by
+  case already share one directory there, and this can't separate them.
+- **`clustering.namespace` is validated**: ASCII letters, digits, `-` and
+  `_`, with single dots between them.
+- Messages stored by earlier versions keep the `subject` and `reply` headers
+  they were stored with; new messages don't have them.
 - **NATS runs inside every node and is no longer exposed.** Liftbridge no
   longer connects to an external NATS server or exposes one: each node runs
   NATS internally, and nodes connect to each other through routes, so no node
@@ -130,6 +157,8 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **PublishAsync counted a message that failed to publish as in flight**, so
+  closing the stream waited for an ack that couldn't come (#525).
 - **Cursors and the activity stream with authorization enabled**: the
   server's own writes went through client authorization, so the activity
   stream failed and cursors needed a `Publish` permission on `__cursors`.

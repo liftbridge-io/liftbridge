@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/serialx/hashring"
 )
 
