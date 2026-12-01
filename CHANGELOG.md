@@ -167,6 +167,26 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **`FetchMetadata` hung while a cluster member was down (#536).** It waited
+  for the down member until the caller's deadline, then failed, and served
+  a stale list for up to `metadata.cache.max.age`. It now:
+  - waits only for members the server has a route to, so it answers at once
+    when a member's process dies;
+  - when a reachable member doesn't answer, waits at most 3 s, or until
+    shortly before the caller's deadline, and returns the brokers that
+    answered;
+  - shares one broker survey between concurrent calls.
+
+  A list missing a reachable member is kept at most 5 s, and any change in
+  the members or their routes (including a restart on a new address)
+  refreshes it. Brokers that didn't answer aren't listed; partitions still
+  name them. go-liftbridge v2.4.0 panics on `ReadISRReplica` when the metadata
+  lists no ISR member of a partition (with this change and before it): use
+  the Go client in this repository.
+- **Client keepalive was rejected:** the client API now allows gRPC keepalive
+  pings every 5 s or more (the default rejected anything more frequent than 5
+  min with GOAWAY), and pings idle client connections after 1 min to close
+  dead ones.
 - **Go client:**
   - **Partial broker metadata panicked:** reading from an ISR replica that
     the metadata didn't list panicked. Unlisted replicas and ISR members are

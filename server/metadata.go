@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -76,13 +77,21 @@ type metadataAPI struct {
 	streams            map[string]*stream
 	mu                 sync.RWMutex
 	partitionFailovers map[partitionFailoverKey]*failoverStatus
-	cachedBrokers      []*client.Broker
-	cachedServerIDs    map[string]struct{}
-	lastCached         time.Time
-	consumerGroupsMu   sync.RWMutex
-	consumerGroups     map[string]*consumerGroup
-	groupFailovers     map[*consumerGroup]*failoverStatus
-	stats              struct {
+	// Broker survey state (broker_survey.go), guarded by surveyMu.
+	surveyMu          sync.Mutex
+	clusterView       *clusterView
+	survey            *brokerSurvey
+	surveySeq         uint64
+	cachedSeq         uint64
+	cachedKey         string
+	cachedBrokerAddrs map[string]brokerAddr
+	cachedMaxAge      time.Duration
+	lastCached        time.Time
+	surveysStarted    atomic.Int64 // for tests
+	consumerGroupsMu  sync.RWMutex
+	consumerGroups    map[string]*consumerGroup
+	groupFailovers    map[*consumerGroup]*failoverStatus
+	stats             struct {
 		sync.RWMutex
 		brokerLeaderLoad      map[string]int
 		brokerPartitionLoad   map[string]int
@@ -136,34 +145,14 @@ func (m *metadataAPI) FetchMetadata(ctx context.Context, req *client.FetchMetada
 
 	resp := m.createMetadataResponse(req.Streams, req.Groups)
 
-	servers, err := m.getClusterServerIDs()
+	// This server and the other members it can reach right now: a member
+	// that is down isn't listed (partitions may still name it as a replica,
+	// ISR member or leader).
+	addrs, err := m.brokerAddrs(ctx)
 	if err != nil {
 		return nil, status.New(codes.Internal, err.Error())
 	}
-
-	serverIDs := make(map[string]struct{}, len(servers))
-	for _, id := range servers {
-		serverIDs[id] = struct{}{}
-	}
-
-	// Check if we can use cached broker info.
-	if cached, ok := m.brokerCache(serverIDs); ok {
-		resp.Brokers = cached
-	} else {
-		// Query broker info from peers.
-		brokers, err := m.fetchBrokerInfo(ctx, len(servers)-1)
-		if err != nil {
-			return nil, err
-		}
-		resp.Brokers = brokers
-
-		// Update the cache.
-		m.mu.Lock()
-		m.cachedBrokers = brokers
-		m.cachedServerIDs = serverIDs
-		m.lastCached = time.Now()
-		m.mu.Unlock()
-	}
+	resp.Brokers = m.brokersResponse(addrs)
 
 	return resp, nil
 }
@@ -182,95 +171,6 @@ func (m *metadataAPI) FetchPartitionMetadata(ctx context.Context, req *client.Fe
 	}
 	metadata := getPartitionMetadata(req.Partition, partition)
 	return &client.FetchPartitionMetadataResponse{Metadata: metadata}, nil
-}
-
-// brokerCache checks if the cache of broker metadata is clean and, if it is
-// and it's not past the metadata cache max age, returns the cached broker
-// list. The bool returned indicates if the cached data is returned or not.
-func (m *metadataAPI) brokerCache(serverIDs map[string]struct{}) ([]*client.Broker, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	serversChanged := false
-	if len(serverIDs) != len(m.cachedServerIDs) {
-		serversChanged = true
-	} else {
-		for id := range serverIDs {
-			if _, ok := m.cachedServerIDs[id]; !ok {
-				serversChanged = true
-				break
-			}
-		}
-	}
-	useCache := len(m.cachedBrokers) > 0 &&
-		!serversChanged &&
-		time.Since(m.lastCached) <= m.config.MetadataCacheMaxAge
-	if useCache {
-		return m.cachedBrokers, true
-	}
-	return nil, false
-}
-
-// fetchBrokerInfo retrieves the broker metadata for the cluster. The numPeers
-// argument is the expected number of peers to get a response from.
-func (m *metadataAPI) fetchBrokerInfo(ctx context.Context, numPeers int) ([]*client.Broker, *status.Status) {
-	// Brokers load data
-	partitionCountMap := m.BrokerPartitionCounts()
-	partitionLeaderCountMap := m.BrokerLeaderCounts()
-
-	// Add ourselves.
-	connectionAddress := m.getConnectionAddress()
-	brokers := []*client.Broker{{
-		Id:             m.config.Clustering.ServerID,
-		Host:           connectionAddress.Host,
-		Port:           int32(connectionAddress.Port),
-		PartitionCount: int32(partitionCountMap[m.config.Clustering.ServerID]),
-		LeaderCount:    int32(partitionLeaderCountMap[m.config.Clustering.ServerID]),
-	}}
-
-	// Make sure there is a deadline on the request.
-	ctx, cancel := ensureTimeout(ctx, defaultFetchBrokerInfoTimeout)
-	defer cancel()
-
-	// Create subscription to receive responses on.
-	inbox := m.getMetadataReplyInbox()
-	sub, err := m.ncRaft.SubscribeSync(inbox)
-	if err != nil {
-		return nil, status.New(codes.Internal, err.Error())
-	}
-	defer sub.Unsubscribe()
-
-	// Survey the cluster.
-	queryReq, err := proto.MarshalServerInfoRequest(&proto.ServerInfoRequest{
-		Id: m.config.Clustering.ServerID,
-	})
-	if err != nil {
-		panic(err)
-	}
-	if err := m.ncRaft.PublishRequest(m.getServerInfoInbox(), inbox, queryReq); err != nil {
-		return nil, status.New(codes.Internal, err.Error())
-	}
-
-	// Gather responses.
-	for i := 0; i < numPeers; i++ {
-		msg, err := sub.NextMsgWithContext(ctx)
-		if err != nil {
-			break
-		}
-		queryResp, err := proto.UnmarshalServerInfoResponse(msg.Data)
-		if err != nil {
-			m.logger.Warnf("Received invalid server info response: %v", err)
-			continue
-		}
-		brokers = append(brokers, &client.Broker{
-			Id:             queryResp.Id,
-			Host:           queryResp.Host,
-			Port:           queryResp.Port,
-			PartitionCount: int32(partitionCountMap[queryResp.Id]),
-			LeaderCount:    int32(partitionLeaderCountMap[queryResp.Id]),
-		})
-	}
-
-	return brokers, nil
 }
 
 // createMetadataResponse creates a FetchMetadataResponse and populates it with

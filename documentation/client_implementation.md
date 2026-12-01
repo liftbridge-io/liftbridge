@@ -591,8 +591,13 @@ The `FetchMetadataRequest` has two fields: `streams`, the names of the streams
 to fetch metadata for (all streams if empty), and `groups`, the IDs of the
 consumer groups to fetch metadata for. The `FetchMetadataResponse` contains:
 
-- `brokers`: every server in the cluster, with its ID, host, port, and the
-  number of partitions it stores and leads.
+- `brokers`: the servers the answering server can currently reach (itself
+  included), with their ID, host, port, and the number of partitions each
+  stores and leads. A server that is down isn't listed, although partitions
+  may still name it as their leader, a replica or an ISR member until the
+  cluster fails it over: a client must handle IDs it has no broker for (the
+  Go client skips them, and falls back to the leader when no ISR member is
+  known).
 - `streamMetadata`: one `StreamMetadata` per requested stream, with the stream
   `name`, an `error` (`UNKNOWN_STREAM` if the stream doesn't exist), its
   `creationTimestamp`, and `partitions`, a map from partition number to
