@@ -145,15 +145,14 @@ func (m *metadataAPI) FetchMetadata(ctx context.Context, req *client.FetchMetada
 
 	resp := m.createMetadataResponse(req.Streams, req.Groups)
 
-	// The other members this server can reach right now. A member that's
-	// down isn't listed, and the ISR members are limited to the listed
-	// brokers (older clients have no address for the others).
+	// This server and the other members it can reach right now: a member
+	// that is down isn't listed (partitions may still name it as a replica,
+	// ISR member or leader).
 	addrs, err := m.brokerAddrs(ctx)
 	if err != nil {
 		return nil, status.New(codes.Internal, err.Error())
 	}
 	resp.Brokers = m.brokersResponse(addrs)
-	filterISR(resp)
 
 	return resp, nil
 }

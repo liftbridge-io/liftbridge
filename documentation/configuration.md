@@ -147,7 +147,7 @@ the setting in the configuration file and the CLI flag if it exists.
 | data.dir | data-dir, d | The directory to store data in. | string | /tmp/liftbridge/namespace | |
 | batch.max.messages | | The maximum number of messages to batch when writing to disk. | int | 1024 |
 | batch.max.time | | The maximum time to wait to batch more messages when writing to disk. | duration | 0 | |
-| metadata.cache.max.age | | The maximum age of cached broker metadata. | duration | 2m | |
+| metadata.cache.max.age | | The maximum age of the cached list of brokers `FetchMetadata` returns, when every reachable member answered. A list missing a reachable member is kept at most 5s, any change in the members or their routes refreshes the list, and an expired list for an unchanged cluster is served while it's refreshed. | duration | 2m | |
 | streams | | Write-ahead log configuration for message streams. | map | | [See below](#streams-configuration-settings) |
 | clustering | | Broker cluster configuration. | map | | [See below](#clustering-configuration-settings) |
 | activity | | Meta activity event stream configuration. | map | | [See below](#activity-configuration-settings) |

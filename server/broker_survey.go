@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
+	gnatsd "github.com/nats-io/nats-server/v2/server"
 )
 
 const (
@@ -35,10 +37,14 @@ type clusterView struct {
 	at       time.Time
 	members  []string // sorted
 	expected []string // sorted: members with a route
+	routes   []string // sorted: "<member>@<route id>" for each route to a member
 }
 
+// key identifies the view for the broker cache. Route IDs are part of it, so
+// a member that restarted (possibly on another address) gets a new key even
+// if no call saw its route down.
 func (v *clusterView) key() string {
-	return strings.Join(v.members, ",") + "|" + strings.Join(v.expected, ",")
+	return strings.Join(v.members, ",") + "|" + strings.Join(v.routes, ",")
 }
 
 // brokerAddr is a member's client API address, as it answered a survey.
@@ -47,14 +53,17 @@ type brokerAddr struct {
 	port int32
 }
 
-// brokerSurvey asks the routed members for their client API addresses. One
-// runs at a time per server; concurrent FetchMetadata calls share it and can
-// read the replies before it ends.
+// brokerSurvey asks the routed members for their client API addresses.
+// Concurrent FetchMetadata calls with the same cluster view share one and can
+// read the replies before it ends. When the view changes, a new survey starts
+// and an older one still running finishes on its own; its result can't
+// replace a newer one (seq).
 type brokerSurvey struct {
 	seq      uint64
 	key      string
 	expected map[string]bool
 	done     chan struct{}
+	failed   bool // the survey couldn't run: its (empty) result isn't cached
 
 	mu      sync.Mutex
 	replies map[string]brokerAddr
@@ -87,29 +96,34 @@ func (m *metadataAPI) getClusterView() (*clusterView, error) {
 	}
 	m.surveyMu.Unlock()
 
-	members, routed, ok := m.meshState()
-	if !ok {
-		// No Raft or no embedded NATS yet: only the Raft configuration.
-		ids, err := m.getClusterServerIDs()
-		if err != nil {
-			return nil, err
-		}
-		members, routed = make(map[string]bool), make(map[string]bool)
-		for _, id := range ids {
-			if id != m.config.Clustering.ServerID {
-				members[id] = true
+	ids, err := m.getClusterServerIDs()
+	if err != nil {
+		return nil, err
+	}
+	routes := make(map[string][]uint64)
+	if m.embeddedNATS != nil {
+		if routez, err := m.embeddedNATS.Routez(&gnatsd.RoutezOptions{}); err == nil {
+			for _, route := range routez.Routes {
+				routes[route.RemoteName] = append(routes[route.RemoteName], route.Rid)
 			}
 		}
 	}
 	v := &clusterView{at: time.Now()}
-	for id := range members {
+	for _, id := range ids {
+		if id == m.config.Clustering.ServerID {
+			continue
+		}
 		v.members = append(v.members, id)
-		if routed[id] {
+		if rids, ok := routes[id]; ok {
 			v.expected = append(v.expected, id)
+			for _, rid := range rids {
+				v.routes = append(v.routes, fmt.Sprintf("%s@%d", id, rid))
+			}
 		}
 	}
 	sort.Strings(v.members)
 	sort.Strings(v.expected)
+	sort.Strings(v.routes)
 
 	m.surveyMu.Lock()
 	m.clusterView = v
@@ -133,7 +147,8 @@ func (m *metadataAPI) brokerAddrs(ctx context.Context) (map[string]brokerAddr, e
 	key := view.key()
 
 	m.surveyMu.Lock()
-	if m.cachedBrokerAddrs != nil && m.cachedKey == key && time.Since(m.lastCached) <= m.cachedMaxAge {
+	cached := m.cachedBrokerAddrs != nil && m.cachedKey == key
+	if cached && time.Since(m.lastCached) <= m.cachedMaxAge {
 		addrs := m.cachedBrokerAddrs
 		m.surveyMu.Unlock()
 		return addrs, nil
@@ -142,31 +157,45 @@ func (m *metadataAPI) brokerAddrs(ctx context.Context) (map[string]brokerAddr, e
 	if survey == nil || survey.key != key {
 		survey = m.startSurvey(view)
 	}
+	if cached {
+		// The view hasn't changed but the result expired: serve it while the
+		// survey refreshes it. Otherwise a member that is routed but slow to
+		// answer (such as one restoring a large snapshot) would stall a
+		// caller every time a partial result expires.
+		addrs := m.cachedBrokerAddrs
+		m.surveyMu.Unlock()
+		return addrs, nil
+	}
 	m.surveyMu.Unlock()
 
-	wait := surveyWait(ctx)
-	if wait > 0 {
+	var timeout <-chan time.Time
+	if wait, ok := surveyWait(ctx); ok {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
-		select {
-		case <-survey.done:
-		case <-timer.C:
-		}
-	} else if wait < 0 {
-		<-survey.done
+		timeout = timer.C
+	}
+	select {
+	case <-survey.done:
+	case <-timeout:
+	case <-ctx.Done():
+	case <-m.shutdownCh:
 	}
 	return survey.snapshot(), nil
 }
 
-// surveyWait returns how long a caller waits for the survey: until shortly
-// before its deadline (0 if that leaves nothing), or -1 (no limit; the
-// survey's own timeout applies) without a deadline.
-func surveyWait(ctx context.Context) time.Duration {
+// surveyWait returns how long a caller with a deadline waits for the survey:
+// until shortly before its deadline, keeping 10% of its remaining time
+// (50-250ms, at most half) to receive the answer. ok is false without a
+// deadline: the survey's own timeout applies.
+func surveyWait(ctx context.Context) (wait time.Duration, ok bool) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		return -1
+		return 0, false
 	}
 	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0, true
+	}
 	margin := remaining / 10
 	if margin < minSurveyWaitMargin {
 		margin = minSurveyWaitMargin
@@ -174,10 +203,10 @@ func surveyWait(ctx context.Context) time.Duration {
 	if margin > maxSurveyWaitMargin {
 		margin = maxSurveyWaitMargin
 	}
-	if remaining <= margin {
-		return 0
+	if margin > remaining/2 {
+		margin = remaining / 2
 	}
-	return remaining - margin
+	return remaining - margin, true
 }
 
 // startSurvey starts a survey of the routed members in view. It runs on its
@@ -209,7 +238,7 @@ func (m *metadataAPI) runSurvey(survey *brokerSurvey) {
 		}
 		// Keep the newest survey's result: an older one finishing later must
 		// not replace it.
-		if survey.seq > m.cachedSeq {
+		if survey.seq > m.cachedSeq && !survey.failed {
 			m.cachedSeq = survey.seq
 			m.cachedKey = survey.key
 			m.cachedBrokerAddrs = survey.snapshot()
@@ -230,6 +259,7 @@ func (m *metadataAPI) runSurvey(survey *brokerSurvey) {
 	sub, err := m.ncRaft.SubscribeSync(inbox)
 	if err != nil {
 		m.logger.Errorf("Failed to survey cluster members: %v", err)
+		survey.failed = true
 		return
 	}
 	defer sub.Unsubscribe()
@@ -303,24 +333,4 @@ func (m *metadataAPI) brokersResponse(addrs map[string]brokerAddr) []*client.Bro
 		})
 	}
 	return brokers
-}
-
-// filterISR limits each partition's ISR in resp to the listed brokers, so a
-// client never meets an ISR member it has no address for.
-func filterISR(resp *client.FetchMetadataResponse) {
-	listed := make(map[string]bool, len(resp.Brokers))
-	for _, broker := range resp.Brokers {
-		listed[broker.Id] = true
-	}
-	for _, stream := range resp.StreamMetadata {
-		for _, partition := range stream.Partitions {
-			isr := make([]string, 0, len(partition.Isr))
-			for _, id := range partition.Isr {
-				if listed[id] {
-					isr = append(isr, id)
-				}
-			}
-			partition.Isr = isr
-		}
-	}
 }

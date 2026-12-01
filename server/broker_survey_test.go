@@ -56,7 +56,7 @@ func runSurveyCluster(t *testing.T) (*Server, *Server, *Server) {
 }
 
 // A member that is down isn't waited for (its route dropped) and isn't
-// listed, and partition ISRs only name listed brokers.
+// listed; partitions keep their real replicas and ISR.
 func TestFetchMetadataMemberDown(t *testing.T) {
 	defer cleanupStorage(t)
 	s1, s2, s3 := runSurveyCluster(t)
@@ -83,9 +83,63 @@ func TestFetchMetadataMemberDown(t *testing.T) {
 	resp, took := fetchMetadata(t, c, 30*time.Second, "foo")
 	require.Less(t, took, time.Second, "waited for a member that's down")
 	require.Equal(t, []string{"a", "b"}, brokerIDs(resp))
-	for _, id := range resp.StreamMetadata[0].Partitions[0].Isr {
-		require.NotEqual(t, "c", id, "ISR names a broker that isn't listed")
+	partition := resp.StreamMetadata[0].Partitions[0]
+	require.ElementsMatch(t, []string{"a", "b", "c"}, partition.Replicas)
+	require.Equal(t, s1.metadata.GetPartition("foo", 0).GetISR(), partition.Isr,
+		"the response's ISR must be the partition's ISR")
+}
+
+// A caller with a very short deadline still gets every member on a healthy
+// cluster (they answer in milliseconds), not just the answering node.
+func TestFetchMetadataShortDeadline(t *testing.T) {
+	defer cleanupStorage(t)
+	config := getTestConfig("a", true, 5050)
+	config.MetadataCacheMaxAge = 0 // every call surveys
+	s1 := runServerWithConfig(t, config)
+	defer s1.Stop()
+	s2 := runServerWithConfig(t, getTestConfig("b", false, 5051))
+	defer s2.Stop()
+	s3 := runServerWithConfig(t, getTestConfig("c", false, 5052))
+	defer s3.Stop()
+	getMetadataLeader(t, 10*time.Second, s1, s2, s3)
+	waitForRoutes(t, 10*time.Second, s1, "b", "c")
+
+	c := apiClient(t, 5050)
+	for _, deadline := range []time.Duration{30 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond} {
+		time.Sleep(2 * clusterViewMaxAge)
+		resp, _ := fetchMetadata(t, c, deadline)
+		require.Equal(t, []string{"a", "b", "c"}, brokerIDs(resp), "deadline %s", deadline)
 	}
+}
+
+// A member that restarts on another address with the same ID is listed at
+// its new address, even with a long cache age and no call while it was down
+// (its route is new).
+func TestFetchMetadataRestartedMemberNewAddress(t *testing.T) {
+	defer cleanupStorage(t)
+	s1, s2, s3 := runSurveyCluster(t)
+	defer s1.Stop()
+	defer s2.Stop()
+
+	c := apiClient(t, 5050)
+	resp, _ := fetchMetadata(t, c, 10*time.Second)
+	require.Equal(t, []string{"a", "b", "c"}, brokerIDs(resp))
+
+	s3.Stop()
+	s3 = runServerWithConfig(t, getTestConfig("c", false, 5053))
+	defer s3.Stop()
+	waitForRoutes(t, 10*time.Second, s1, "c")
+	time.Sleep(2 * clusterViewMaxAge)
+
+	require.Eventually(t, func() bool {
+		resp, _ := fetchMetadata(t, c, 10*time.Second)
+		for _, b := range resp.Brokers {
+			if b.Id == "c" {
+				return b.Port == 5053
+			}
+		}
+		return false
+	}, 10*time.Second, 100*time.Millisecond, "c isn't listed at its new address")
 }
 
 // A member that is reachable but doesn't answer delays a caller only until
@@ -112,6 +166,13 @@ func TestFetchMetadataSilentMember(t *testing.T) {
 	require.NoError(t, err)
 	require.Less(t, time.Since(start), defaultFetchBrokerInfoTimeout+time.Second)
 	require.Equal(t, []string{"a", "b"}, brokerIDs(resp2))
+
+	// Once the partial result expires, callers get it at once while a
+	// survey refreshes it in the background.
+	time.Sleep(partialBrokerCacheMaxAge + 500*time.Millisecond)
+	resp3, took := fetchMetadata(t, c, 10*time.Second)
+	require.Less(t, took, 500*time.Millisecond, "an expired result for the same view stalled the caller")
+	require.Equal(t, []string{"a", "b"}, brokerIDs(resp3))
 
 	s3.ignoreServerInfoRequests.Store(false)
 	require.Eventually(t, func() bool {
