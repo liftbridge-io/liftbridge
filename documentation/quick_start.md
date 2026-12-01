@@ -24,11 +24,12 @@ it):
 ```shell
 $ git clone https://github.com/liftbridge-io/liftbridge.git
 $ cd liftbridge
-$ make install
+$ go install .
 ```
-*This puts the binary in `$(go env GOPATH)/bin`. `go install
-github.com/liftbridge-io/liftbridge@...` doesn't work: Go refuses it because
-the repository builds against its own Go client module (`client/`), and
+*This puts the binary in `$(go env GOPATH)/bin` (or `GOBIN`), on Linux, macOS
+and Windows. Run it from the clone: `go install
+github.com/liftbridge-io/liftbridge@...` doesn't work, because Go refuses it for
+a repository that builds against its own Go client module (`client/`), and
 `@latest` resolves to a 2022 version.*
 
 Liftbridge runs everything it needs in one process: nodes talk over NATS,

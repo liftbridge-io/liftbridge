@@ -23,7 +23,7 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 - **`go install github.com/liftbridge-io/liftbridge@...` no longer works**: the
   server builds against `./client` through a `replace` directive, which Go
   refuses for `go install` with a version. Use the release binaries, the
-  Docker image, or `make install` in a clone.
+  Docker image, or `go install .` in a clone.
 - **Streams are identified by name only; the API no longer exposes NATS**
   (API v3, Go client `github.com/liftbridge-io/liftbridge/client/v3`). `CreateStream` takes no subject or
   load-balance group; `PublishToSubject` and client ack inboxes are gone;

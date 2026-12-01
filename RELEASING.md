@@ -42,7 +42,7 @@ again). A breaking change to the client's Go API needs a new major version
 
 `go install github.com/liftbridge-io/liftbridge@<version>` doesn't work
 (Go refuses modules with `replace` directives): install from the release
-binaries, the Docker image, or `make install` in a clone.
+binaries, the Docker image, or `go install .` in a clone.
 
 ## Regenerating the API code
 
