@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	gproto "google.golang.org/protobuf/proto"
 )
 
 // Used by both testing.B and testing.T so need to use
@@ -146,6 +147,9 @@ type mockAPI struct {
 	// delayMetadataResponse indicates the FetchMetadata call shall be delayed for few seconds
 	// This behavior simulates a server with high work load/ high latency
 	delayMetadataResponse bool
+	// breakPublishAsync, when closed, ends every PublishAsync stream open at
+	// that moment with Unavailable (the server stays up).
+	breakPublishAsync chan struct{}
 }
 
 func newMockAPI() *mockAPI {
@@ -165,6 +169,7 @@ func newMockAPI() *mockAPI {
 		fetchConsumerGroupAssignmentsRequests: []*proto.FetchConsumerGroupAssignmentsRequest{},
 		responses:                             make(map[string]interface{}),
 		autoClearError:                        false,
+		breakPublishAsync:                     make(chan struct{}),
 	}
 }
 
@@ -183,58 +188,86 @@ func (m *mockAPI) SetDelayMetadataResponse() {
 }
 
 func (m *mockAPI) SetupMockCreateStreamResponse(response interface{}) {
+	m.mu.Lock()
 	m.responses["CreateStream"] = response
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockDeleteStreamResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["DeleteStream"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockPausetreamResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["PauseStream"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockSetStreamReadonlyResponse(response interface{}) {
+	m.mu.Lock()
 	m.responses["SetStreamReadonly"] = response
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockSubscribeResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["SetSubscribe"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockFetchMetadataResponse(response interface{}) {
+	m.mu.Lock()
 	m.responses["FetchMetadata"] = response
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockFetchPartitionMetadataResponse(response interface{}) {
+	m.mu.Lock()
 	m.responses["FetchPartitionMetadata"] = response
+	m.mu.Unlock()
 }
 func (m *mockAPI) SetupMockPublishAsyncResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["PublishAsync"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockSetCursorResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["SetCursor"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockFetchCursorRequestsResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["FetchCursor"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockJoinConsumerGroupResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["JoinConsumerGroup"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockLeaveConsumerGroupResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["LeaveConsumerGroup"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockFetchConsumerGroupAssignmentsResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["FetchConsumerGroupAssignments"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockReportConsumerGroupCoordinatorResponse(responses interface{}) {
+	m.mu.Lock()
 	m.responses["ReportConsumerGroupCoordinator"] = responses
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) SetupMockCreateStreamError(err error) {
@@ -520,31 +553,70 @@ func (m *mockAPI) PublishAsync(stream proto.API_PublishAsyncServer) error {
 		m.mu.Unlock()
 		return err
 	}
+	brk := m.breakPublishAsync
 	m.mu.Unlock()
+
+	type recv struct {
+		req *proto.PublishRequest
+		err error
+	}
+	reqs := make(chan recv)
+	go func() {
+		for {
+			req, err := stream.Recv()
+			select {
+			case reqs <- recv{req, err}:
+			case <-stream.Context().Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	for {
-		req, err := stream.Recv()
-		if err != nil {
-			if err == io.EOF || status.Code(err) == codes.Canceled {
+		var r recv
+		select {
+		case r = <-reqs:
+		case <-brk:
+			return status.Error(codes.Unavailable, "publish stream broken by the test")
+		}
+		if r.err != nil {
+			if r.err == io.EOF || status.Code(r.err) == codes.Canceled {
 				return nil
 			}
-			return err
+			return r.err
 		}
+		req := r.req
 		m.mu.Lock()
 		m.publishAsyncRequests = append(m.publishAsyncRequests, req)
+		respIface := m.responses["PublishAsync"]
 		m.mu.Unlock()
 
 		if req.AckPolicy != proto.AckPolicy_NONE {
-			respIface := m.responses["PublishAsync"]
 			if respIface == nil {
 				continue
 			}
-			resp := respIface.(*proto.PublishResponse)
+			// Answer with a copy: streams run concurrently.
+			resp := gproto.Clone(respIface.(*proto.PublishResponse)).(*proto.PublishResponse)
 			if resp.Ack != nil {
 				resp.Ack.CorrelationId = req.CorrelationId
 			}
 			resp.CorrelationId = req.CorrelationId
 			stream.Send(resp)
 		}
+	}
+}
+
+// BreakPublishAsync ends every open PublishAsync stream with Unavailable;
+// streams opened afterwards work.
+func (m *mockAPI) BreakPublishAsync() {
+	m.mu.Lock()
+	brk := m.breakPublishAsync
+	m.breakPublishAsync = make(chan struct{})
+	m.mu.Unlock()
+	if brk != nil {
+		close(brk)
 	}
 }
 

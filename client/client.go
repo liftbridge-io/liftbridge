@@ -82,6 +82,9 @@ var (
 	// reached. It is also returned when attempting to publish to a readonly
 	// partition.
 	ErrReadonlyPartition = errors.New("readonly partition")
+
+	// ErrClientClosed is returned when publishing with a closed client.
+	ErrClientClosed = errors.New("client is closed")
 )
 
 // Handler is the callback invoked by Subscribe when a message is received on
@@ -664,6 +667,7 @@ func (o ClientOptions) ConnectCtx(ctx context.Context) (Client, error) {
 
 	c.metadata = newMetadataCache(o.Brokers, c.doResilientRPC)
 	if _, err := c.updateMetadata(ctx); err != nil {
+		c.Close()
 		return nil, err
 	}
 
@@ -824,14 +828,17 @@ func Connect(addrs []string, options ...ClientOption) (Client, error) {
 // Close the client connection.
 func (c *client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	select {
 	case <-c.closed:
+		c.mu.Unlock()
 		return nil
 	default:
 	}
-	c.brokers.Close()
 	close(c.closed)
+	c.mu.Unlock()
+	// Close the brokers without holding c.mu: their ack goroutines take it
+	// (removeAckContext) while delivering acks.
+	c.brokers.Close()
 	return nil
 }
 
@@ -1285,6 +1292,9 @@ func (c *client) PublishAsync(ctx context.Context, stream string, value []byte,
 func (c *client) publishAsync(ctx context.Context, streamName string, value []byte,
 	ackHandler AckHandler, opts *MessageOptions) error {
 
+	if c.isClosed() {
+		return ErrClientClosed
+	}
 	if opts.CorrelationID == "" {
 		opts.CorrelationID = newID()
 	}
@@ -1298,52 +1308,46 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 	if err != nil {
 		return fmt.Errorf("broker for stream: %w", err)
 	}
+	var timeout time.Duration
 	if ackHandler != nil {
-		c.mu.Lock()
-		// Setup ack timeout.
-		var (
-			timeout      = c.opts.AckWaitTime
-			deadline, ok = ctx.Deadline()
-		)
-		if ok {
+		timeout = c.opts.AckWaitTime
+		if deadline, ok := ctx.Deadline(); ok {
 			timeout = time.Until(deadline)
 		}
-		ack := &ackContext{
-			handler: ackHandler,
-			timer: time.AfterFunc(timeout, func() {
-				ackCtx := c.removeAckContext(req.CorrelationId)
-				// Ack was processed before timeout finished.
-				if ackCtx == nil {
-					return
-				}
-				if ackCtx.handler != nil {
-					ackCtx.handler(nil, ErrAckTimeout)
-				}
-			}),
-		}
-		c.ackContexts[req.CorrelationId] = ack
+		// Register the handler before sending (the ack may come back before
+		// Send returns), but start the ack timeout only once the message is
+		// sent: a failed send is reported by the returned error alone.
+		c.mu.Lock()
+		c.ackContexts[req.CorrelationId] = &ackContext{handler: ackHandler}
 		c.mu.Unlock()
 	}
 
 	for i := 0; i < 5; i++ {
-		if e := grpcClient.Send(ctx, req); e != nil {
-			err = e
-			if e == io.EOF {
-				// We were disconnected, so attempt to use the reconnected
-				// stream (the dispatchAcks goroutine will attempt to
-				// reconnect).
-				sleepContext(ctx, 50*time.Millisecond)
-				continue
+		e := grpcClient.Send(ctx, req)
+		if e == nil {
+			if ackHandler != nil {
+				c.startAckTimeout(req.CorrelationId, timeout)
 			}
-			if status.Code(e) == codes.FailedPrecondition {
-				e = ErrReadonlyPartition
-			}
-			c.removeAckContext(req.CorrelationId)
-			return e
+			return nil
 		}
-		return nil
+		err = e
+		if e == io.EOF {
+			// We were disconnected, so attempt to use the reconnected
+			// stream (the dispatchAcks goroutine will attempt to
+			// reconnect).
+			sleepContext(ctx, 50*time.Millisecond)
+			continue
+		}
+		if status.Code(e) == codes.FailedPrecondition {
+			e = ErrReadonlyPartition
+		}
+		c.removeAckContext(req.CorrelationId)
+		return e
 	}
 
+	// The send failed: the caller gets the error, so the handler must never
+	// be called for this message (not even by the ack timeout).
+	c.removeAckContext(req.CorrelationId)
 	return err
 }
 
@@ -1504,6 +1508,28 @@ func (c *client) getCursorsPartition(ctx context.Context, cursorKey []byte) (int
 	}
 
 	return int32(hasher(cursorKey) % uint32(len(stream.Partitions()))), nil
+}
+
+// startAckTimeout reports ErrAckTimeout to the publish's handler if its ack
+// hasn't arrived within timeout.
+func (c *client) startAckTimeout(cid string, timeout time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ack := c.ackContexts[cid]
+	if ack == nil {
+		// The ack already arrived.
+		return
+	}
+	ack.timer = time.AfterFunc(timeout, func() {
+		ackCtx := c.removeAckContext(cid)
+		// Ack was processed before timeout finished.
+		if ackCtx == nil {
+			return
+		}
+		if ackCtx.handler != nil {
+			ackCtx.handler(nil, ErrAckTimeout)
+		}
+	})
 }
 
 func (c *client) removeAckContext(cid string) *ackContext {
@@ -1688,6 +1714,12 @@ LOOP:
 		if err != nil {
 			lastError = err
 		}
+		if code == codes.Canceled && ctx.Err() == nil && !c.isClosed() {
+			// The stream was cancelled but not by the caller or Close: its
+			// connection was closed under it. Resubscribe.
+			resubscribe = true
+			break LOOP
+		}
 		if err == nil || (err != nil && code != codes.Canceled) {
 			switch code {
 			case codes.Unavailable:
@@ -1733,7 +1765,7 @@ LOOP:
 			// intentionnaly ignoring error
 			_ = StartAtOffset(lastOffset + 1)(&newOpts)
 		}
-		for time.Now().Before(deadline) && !closed {
+		for time.Now().Before(deadline) && !closed && ctx.Err() == nil {
 			newStream, err := c.subscribe(ctx, streamName, &newOpts)
 			if err == nil {
 				go c.dispatchStream(ctx, streamName, newStream, newOpts, handler)
@@ -1744,7 +1776,10 @@ LOOP:
 			closed = c.isClosed()
 			c.mu.RUnlock()
 		}
-		handler(nil, lastError)
+		// Report the failure, unless the subscription was ended on purpose.
+		if !closed && ctx.Err() == nil && !c.isClosed() {
+			handler(nil, lastError)
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	proto "github.com/liftbridge-io/liftbridge/client/v3/api"
@@ -31,6 +32,7 @@ type brokers struct {
 	ring        *hashring.HashRing
 	opts        []grpc.DialOption
 	ackReceived ackReceivedFunc
+	closed      bool
 }
 
 func newBrokers(ctx context.Context, addrs []string, opts []grpc.DialOption, ackReceived ackReceivedFunc) (*brokers, error) {
@@ -67,12 +69,19 @@ func newBrokers(ctx context.Context, addrs []string, opts []grpc.DialOption, ack
 	}, nil
 }
 
-// Close closes all connections to the brokers.
+// Close closes all connections to the brokers. The brokers are closed after
+// releasing b.mu: their ack goroutines deliver acks to handlers, which may
+// publish (GetGrpcClient takes b.mu).
 func (b *brokers) Close() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	toClose := b.brokers
+	b.brokers = nil
+	b.brokersMap = map[string]*broker{}
+	b.ring = hashring.New(nil)
+	b.closed = true
+	b.mu.Unlock()
 
-	for _, c := range b.brokers {
+	for _, c := range toClose {
 		c.Close()
 	}
 }
@@ -81,7 +90,17 @@ func (b *brokers) Close() {
 // broker that has been removed and opening connections to new brokers.
 func (b *brokers) Update(ctx context.Context, addrs []string) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	var removed []*broker
+	defer func() {
+		b.mu.Unlock()
+		// Close removed brokers after releasing b.mu (see Close).
+		for _, broker := range removed {
+			broker.Close()
+		}
+	}()
+	if b.closed {
+		return errors.New("client is closed")
+	}
 
 	// Store the new brokers in a map so we can close removed brokers.
 	newBrokersSlice := make([]*broker, 0)
@@ -102,10 +121,8 @@ func (b *brokers) Update(ctx context.Context, addrs []string) error {
 	}
 
 	for addr, broker := range b.brokersMap {
-		_, found := newBrokersMap[addr]
-		if !found {
-			// Close any removed broker.
-			broker.Close()
+		if _, found := newBrokersMap[addr]; !found {
+			removed = append(removed, broker)
 		}
 	}
 
@@ -304,6 +321,9 @@ type broker struct {
 	status     *brokerStatus
 	closed     chan struct{}
 	mu         sync.RWMutex
+	// dispatching is set while an ack is being delivered to a handler, so a
+	// Close called from the handler doesn't wait for its own goroutine.
+	dispatching atomic.Bool
 }
 
 func newBroker(ctx context.Context, addr string, opts []grpc.DialOption, ackReceived ackReceivedFunc) (*broker, error) {
@@ -325,6 +345,7 @@ func newBroker(ctx context.Context, addr string, opts []grpc.DialOption, ackRece
 	}()
 
 	if err := b.updateStatus(ctx, addr); err != nil {
+		b.Close()
 		return nil, err
 	}
 
@@ -383,6 +404,12 @@ func (b *broker) Close() {
 	}
 	b.grpcClient.close()
 	close(b.closed)
+	if b.dispatching.Load() {
+		// Called from (or concurrently with) an ack handler: don't wait for
+		// the ack goroutine, which may be the caller. It exits once the
+		// handler returns, since its stream is closed.
+		return
+	}
 	b.wg.Wait()
 }
 
@@ -409,7 +436,9 @@ func (b *broker) dispatchAcks(ackReceived ackReceivedFunc) {
 			}
 			return
 		}
+		b.dispatching.Store(true)
 		ackReceived(resp)
+		b.dispatching.Store(false)
 	}
 }
 

@@ -729,7 +729,7 @@ func TestPublish(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expectedAck.Stream, ack.Stream())
 	require.Equal(t, expectedAck.Offset, ack.Offset())
-	require.Equal(t, expectedAck.CorrelationId, ack.CorrelationID())
+	require.Equal(t, server.GetPublishAsyncRequests()[0].CorrelationId, ack.CorrelationID())
 	require.Equal(t, AckPolicy(expectedAck.AckPolicy), ack.AckPolicy())
 
 	req := server.GetPublishAsyncRequests()[0]
@@ -822,7 +822,7 @@ func TestPublishAsync(t *testing.T) {
 	case ack := <-ackC:
 		require.Equal(t, expectedAck.Stream, ack.Stream())
 		require.Equal(t, expectedAck.Offset, ack.Offset())
-		require.Equal(t, expectedAck.CorrelationId, ack.CorrelationID())
+		require.Equal(t, server.GetPublishAsyncRequests()[0].CorrelationId, ack.CorrelationID())
 		require.Equal(t, AckPolicy(expectedAck.AckPolicy), ack.AckPolicy())
 	case <-time.After(time.Second):
 		t.Fatal("Did not receive expected ack")
@@ -1060,7 +1060,7 @@ func TestPublishAsyncReconnect(t *testing.T) {
 	case ack := <-ackC:
 		require.Equal(t, expectedAck.Stream, ack.Stream())
 		require.Equal(t, expectedAck.Offset, ack.Offset())
-		require.Equal(t, expectedAck.CorrelationId, ack.CorrelationID())
+		require.Equal(t, server.GetPublishAsyncRequests()[0].CorrelationId, ack.CorrelationID())
 		require.Equal(t, AckPolicy(expectedAck.AckPolicy), ack.AckPolicy())
 	case <-time.After(time.Second):
 		t.Fatal("Did not receive expected ack")
@@ -1102,7 +1102,7 @@ func TestPublishToPartition(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expectedAck.Stream, ack.Stream())
 	require.Equal(t, expectedAck.Offset, ack.Offset())
-	require.Equal(t, expectedAck.CorrelationId, ack.CorrelationID())
+	require.Equal(t, server.GetPublishAsyncRequests()[0].CorrelationId, ack.CorrelationID())
 	require.Equal(t, AckPolicy(expectedAck.AckPolicy), ack.AckPolicy())
 
 	req := server.GetPublishAsyncRequests()[0]
