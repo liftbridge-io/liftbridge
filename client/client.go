@@ -1214,7 +1214,7 @@ func (c *client) Subscribe(ctx context.Context, streamName string, handler Handl
 		return err
 	}
 
-	go c.dispatchStream(ctx, streamName, stream, *opts, handler)
+	go c.dispatchStream(ctx, streamName, stream, *opts, handler, 0)
 	return nil
 }
 
@@ -1308,11 +1308,12 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 	if err != nil {
 		return fmt.Errorf("broker for stream: %w", err)
 	}
-	var timeout time.Duration
+	var ackDeadline time.Time
 	if ackHandler != nil {
-		timeout = c.opts.AckWaitTime
+		// The ack timeout runs from now: time spent waiting to send counts.
+		ackDeadline = time.Now().Add(c.opts.AckWaitTime)
 		if deadline, ok := ctx.Deadline(); ok {
-			timeout = time.Until(deadline)
+			ackDeadline = deadline
 		}
 		// Register the handler before sending (the ack may come back before
 		// Send returns), but start the ack timeout only once the message is
@@ -1326,7 +1327,7 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 		e := grpcClient.Send(ctx, req)
 		if e == nil {
 			if ackHandler != nil {
-				c.startAckTimeout(req.CorrelationId, timeout)
+				c.startAckTimeout(req.CorrelationId, time.Until(ackDeadline))
 			}
 			return nil
 		}
@@ -1694,13 +1695,20 @@ func (c *client) subscribe(ctx context.Context, stream string,
 	return nil, err
 }
 
+// dispatchStream delivers a subscription's messages to its handler and
+// resubscribes when the stream breaks. quickFailures counts the previous
+// streams of this subscription that broke within resubscribeQuickFailure of
+// starting; it grows the wait before resubscribing, so a stream that keeps
+// breaking right away doesn't resubscribe in a tight loop.
 func (c *client) dispatchStream(ctx context.Context, streamName string,
-	stream proto.API_SubscribeClient, initOpts SubscriptionOptions, handler Handler) {
+	stream proto.API_SubscribeClient, initOpts SubscriptionOptions, handler Handler,
+	quickFailures int) {
 	var (
 		lastOffset  int64 = -1
 		lastError   error
 		resubscribe bool
 		closed      bool
+		started     = time.Now()
 	)
 LOOP:
 	for {
@@ -1756,6 +1764,12 @@ LOOP:
 	// some time for the leader to failover.
 	if resubscribe {
 		deadline := time.Now().Add(c.opts.ResubscribeWaitTime)
+		if time.Since(started) < resubscribeQuickFailure {
+			quickFailures++
+			sleepContext(ctx, resubscribeBackoff(quickFailures))
+		} else {
+			quickFailures = 0
+		}
 
 		newOpts := initOpts
 		if lastOffset != -1 {
@@ -1768,7 +1782,7 @@ LOOP:
 		for time.Now().Before(deadline) && !closed && ctx.Err() == nil {
 			newStream, err := c.subscribe(ctx, streamName, &newOpts)
 			if err == nil {
-				go c.dispatchStream(ctx, streamName, newStream, newOpts, handler)
+				go c.dispatchStream(ctx, streamName, newStream, newOpts, handler, quickFailures)
 				return
 			}
 			sleepContext(ctx, time.Second+(time.Duration(rand.Intn(500))*time.Millisecond))
@@ -1781,6 +1795,24 @@ LOOP:
 			handler(nil, lastError)
 		}
 	}
+}
+
+// resubscribeQuickFailure is how long a subscription stream must have lived
+// for its failure not to count as a quick failure (see dispatchStream).
+const resubscribeQuickFailure = time.Second
+
+// resubscribeBackoff returns the wait before resubscribing after the given
+// number of consecutive quick failures: 100ms doubling up to 5s, plus up to
+// 50% jitter.
+func resubscribeBackoff(quickFailures int) time.Duration {
+	backoff := 100 * time.Millisecond
+	for i := 1; i < quickFailures && backoff < 5*time.Second; i++ {
+		backoff *= 2
+	}
+	if backoff > 5*time.Second {
+		backoff = 5 * time.Second
+	}
+	return backoff + time.Duration(rand.Int63n(int64(backoff)/2+1))
 }
 
 // getAPIClient returns the API client for the given partition.

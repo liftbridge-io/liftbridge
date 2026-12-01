@@ -580,6 +580,8 @@ func (m *mockAPI) PublishAsync(stream proto.API_PublishAsyncServer) error {
 		case r = <-reqs:
 		case <-brk:
 			return status.Error(codes.Unavailable, "publish stream broken by the test")
+		case <-stream.Context().Done():
+			return nil
 		}
 		if r.err != nil {
 			if r.err == io.EOF || status.Code(r.err) == codes.Canceled {

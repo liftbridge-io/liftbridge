@@ -7,12 +7,14 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	proto "github.com/liftbridge-io/liftbridge/client/v3/api"
 )
 
 // metadataFor returns metadata listing one broker per port (ids b0, b1, ...)
-// and, if partitions is set, stream "foo" with that partition.
+// and, if partition is set, stream "foo" with that partition.
 func metadataFor(partition *proto.PartitionMetadata, ports ...int) *proto.FetchMetadataResponse {
 	resp := &proto.FetchMetadataResponse{}
 	for i, p := range ports {
@@ -205,4 +207,57 @@ func TestSubscribeResubscribesWhenConnectionReplaced(t *testing.T) {
 	defer cancel()
 	_, err = c.Publish(ctx, "foo", []byte("x"), AckPolicyLeader())
 	require.NoError(t, err)
+}
+
+// The ack timeout runs from the publish call: time spent waiting to send
+// counts (a publish must not outlive its timeout by the send wait).
+func TestAckTimeoutIncludesSendWait(t *testing.T) {
+	server := newMockServer()
+	defer server.Stop(t)
+	port := server.Start(t)
+	server.SetupMockFetchMetadataResponse(metadataFor(nil, port))
+	// No PublishAsync response: the ack never comes.
+
+	c, err := Connect([]string{fmt.Sprintf("localhost:%d", port)}, AckWaitTime(400*time.Millisecond))
+	require.NoError(t, err)
+	defer c.Close()
+
+	// Hold the stream's send slot for 300ms, as a concurrent send would.
+	g, err := c.(*client).brokers.GetGrpcClient("foo", 0)
+	require.NoError(t, err)
+	g.sendSlot <- struct{}{}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		<-g.sendSlot
+	}()
+
+	start := time.Now()
+	_, err = c.Publish(context.Background(), "foo", []byte("x"), AckPolicyLeader())
+	require.Equal(t, ErrAckTimeout, err)
+	require.Less(t, time.Since(start), 600*time.Millisecond)
+}
+
+// A subscription whose connection keeps getting replaced right after it
+// resubscribes backs off instead of resubscribing in a tight loop.
+func TestResubscribeBacksOff(t *testing.T) {
+	server := newMockServer()
+	defer server.Stop(t)
+	port := server.Start(t)
+	server.SetupMockFetchMetadataResponse(metadataFor(&proto.PartitionMetadata{
+		Id: 0, Leader: "b0", Replicas: []string{"b0"}, Isr: []string{"b0"},
+	}, port))
+
+	c, err := Connect([]string{fmt.Sprintf("localhost:%d", port)})
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Subscribe(context.Background(), "foo", func(*Message, error) {}))
+
+	// Every PublishAsync stream now fails at once: the client keeps
+	// replacing the connection, which cancels the subscription each time.
+	server.SetupMockPublishAsyncError(status.Error(codes.Unavailable, "unavailable"))
+	server.BreakPublishAsync()
+
+	time.Sleep(3 * time.Second)
+	n := len(server.GetSubscribeRequests())
+	require.Less(t, n, 20, "resubscribed %d times in 3s", n)
 }

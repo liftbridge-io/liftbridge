@@ -1329,7 +1329,12 @@ of behavior to point out with the dispatching component:
   configuration, `ResubscribeWaitTime`, which is the amount of time to attempt
   to re-establish a subscription after being disconnected. A suggested default
   for this is 30 seconds. It's recommended to have some wait time with jitter
-  between resubscribe attempts. This resubscribe logic implies `Subscribe` is
+  between resubscribe attempts, growing when a new subscription breaks again
+  right away (the Go client waits 100ms, doubling up to 5s, when a stream
+  broke within a second of starting). A stream ended with `Canceled` while
+  the user's context is still live (its connection was closed under it) is
+  resubscribed the same way. After the user cancels or closes, nothing is
+  reported. This resubscribe logic implies `Subscribe` is
   tracking the last received offset from the partition in order to know where
   to start a resubscribe from. Note that the internal resubscribe logic is
   purely best effort and, at the moment, it's up to users to track their
@@ -1996,14 +2001,22 @@ implementation of this is shown below:
 // Close the client connection.
 func (c *client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	select {
 	case <-c.closed:
+		c.mu.Unlock()
 		return nil
 	default:
 	}
-	c.brokers.Close()
 	close(c.closed)
+	c.mu.Unlock()
+	// Close the brokers without holding c.mu: their ack goroutines take it
+	// (removeAckContext) while delivering acks.
+	c.brokers.Close()
 	return nil
 }
 ```
+
+Don't hold a lock that ack delivery needs while waiting for the ack
+goroutines to stop: an ack arriving during `Close` would deadlock it. For the
+same reason, a broker's close shouldn't wait for its own ack goroutine when
+`Close` is called from an ack handler.

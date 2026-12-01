@@ -99,7 +99,7 @@ func (b *brokers) Update(ctx context.Context, addrs []string) error {
 		}
 	}()
 	if b.closed {
-		return errors.New("client is closed")
+		return ErrClientClosed
 	}
 
 	// Store the new brokers in a map so we can close removed brokers.
@@ -113,6 +113,12 @@ func (b *brokers) Update(ctx context.Context, addrs []string) error {
 		} else {
 			broker, err := newBroker(ctx, addr, b.opts, b.ackReceived)
 			if err != nil {
+				// Close the brokers this call created (after unlocking).
+				for addr, broker := range newBrokersMap {
+					if _, existing := b.brokersMap[addr]; !existing {
+						removed = append(removed, broker)
+					}
+				}
 				return err
 			}
 			newBrokersMap[addr] = broker
