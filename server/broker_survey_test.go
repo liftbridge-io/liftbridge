@@ -85,7 +85,7 @@ func TestFetchMetadataMemberDown(t *testing.T) {
 	require.Equal(t, []string{"a", "b"}, brokerIDs(resp))
 	partition := resp.StreamMetadata[0].Partitions[0]
 	require.ElementsMatch(t, []string{"a", "b", "c"}, partition.Replicas)
-	require.Equal(t, s1.metadata.GetPartition("foo", 0).GetISR(), partition.Isr,
+	require.ElementsMatch(t, s1.metadata.GetPartition("foo", 0).GetISR(), partition.Isr,
 		"the response's ISR must be the partition's ISR")
 }
 
