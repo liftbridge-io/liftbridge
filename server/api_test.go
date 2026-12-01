@@ -5,9 +5,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2248,4 +2250,101 @@ func TestAuthzWithDeniedResource(t *testing.T) {
 	err = client.DeleteStream(context.Background(), stream)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "The client is not authorized to call")
+}
+
+type spyPublishAsyncStream struct {
+	grpc.ServerStream
+	ctx              context.Context
+	reqs             chan *proto.PublishRequest
+	firstAckEntered  chan struct{}
+	firstAckSignaled atomic.Bool
+	activeSends      atomic.Int32
+	concurrentSends  atomic.Bool
+	sent             []*proto.PublishResponse
+}
+
+func (s *spyPublishAsyncStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *spyPublishAsyncStream) Recv() (*proto.PublishRequest, error) {
+	req, ok := <-s.reqs
+	if !ok {
+		return nil, io.EOF
+	}
+	return req, nil
+}
+
+func (s *spyPublishAsyncStream) Send(resp *proto.PublishResponse) error {
+	if s.activeSends.Add(1) > 1 {
+		s.concurrentSends.Store(true)
+	}
+	defer s.activeSends.Add(-1)
+
+	if resp.CorrelationId == "ack-1" && s.firstAckSignaled.CompareAndSwap(false, true) {
+		close(s.firstAckEntered)
+		time.Sleep(25 * time.Millisecond)
+	}
+	s.sent = append(s.sent, resp)
+	return nil
+}
+
+// TestPublishAsyncSerializesConcurrentStreamSends verifies that NATS ack
+// callbacks in dispatchAcks and synchronous errors in publishLoop do not invoke
+// stream.Send concurrently, and that sends after session close are dropped.
+func TestPublishAsyncSerializesConcurrentStreamSends(t *testing.T) {
+	defer cleanupStorage(t)
+
+	// A running server: the session publishes through its embedded NATS.
+	srv := runServerWithConfig(t, getTestConfig("a", true, 0))
+	defer srv.Stop()
+
+	nc, err := testNATSConn(srv)
+	require.NoError(t, err)
+	defer nc.Close()
+
+	stream := &spyPublishAsyncStream{
+		ctx:             context.Background(),
+		reqs:            make(chan *proto.PublishRequest, 2),
+		firstAckEntered: make(chan struct{}),
+	}
+
+	session := srv.api.newPublishAsyncSession(stream)
+	require.NoError(t, session.dispatchAcks())
+	defer session.close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- session.publishLoop()
+	}()
+
+	// Deliver a NATS ack into dispatchAcks, then trigger a synchronous error
+	// from publishLoop while the ack Send is still executing.
+	ackBytes, err := protocol.MarshalAck(&proto.Ack{CorrelationId: "ack-1"})
+	require.NoError(t, err)
+	require.NoError(t, nc.Publish(session.ackInbox, ackBytes))
+
+	select {
+	case <-stream.firstAckEntered:
+	case <-time.After(5 * time.Second):
+		close(stream.reqs)
+		t.Fatal("timed out waiting for PublishAsync ack Send")
+	}
+
+	stream.reqs <- &proto.PublishRequest{
+		Stream:        "missing-stream",
+		Value:         []byte("boom"),
+		CorrelationId: "err-1",
+		AckPolicy:     proto.AckPolicy_LEADER,
+	}
+	close(stream.reqs)
+
+	require.NoError(t, <-errCh)
+	require.False(t, stream.concurrentSends.Load(), "stream.Send was called concurrently")
+	require.Len(t, stream.sent, 2)
+
+	// Verify sends after close are ignored.
+	session.close()
+	require.NoError(t, session.send(&proto.PublishResponse{CorrelationId: "after-close"}))
+	require.Len(t, stream.sent, 2)
 }

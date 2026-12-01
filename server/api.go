@@ -1148,6 +1148,8 @@ type publishAsyncSession struct {
 	*apiServer
 	mu       sync.Mutex
 	inflight int32
+	sendMu   sync.Mutex
+	closed   bool
 	stream   client.API_PublishAsyncServer
 	ackInbox string
 	sub      *nats.Subscription
@@ -1183,7 +1185,7 @@ func (p *publishAsyncSession) dispatchAcks() error {
 			return
 		}
 
-		if err := p.stream.Send(&client.PublishResponse{CorrelationId: ack.CorrelationId, Ack: ack}); err != nil {
+		if err := p.send(&client.PublishResponse{CorrelationId: ack.CorrelationId, Ack: ack}); err != nil {
 			p.logger.Errorf("api: Failed to send PublishAsync response: %v", err)
 		}
 	})
@@ -1281,6 +1283,17 @@ func (p *publishAsyncSession) publishLoop() error {
 	}
 }
 
+// send serializes responses written to the gRPC server stream and skips
+// sending after the session closes.
+func (p *publishAsyncSession) send(resp *client.PublishResponse) error {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed {
+		return nil
+	}
+	return p.stream.Send(resp)
+}
+
 // sendPublishAsyncError sends a PublishResponse containing an error back to
 // the client.
 func (p *publishAsyncSession) sendPublishAsyncError(correlationID string, err *client.PublishAsyncError) {
@@ -1291,7 +1304,7 @@ func (p *publishAsyncSession) sendPublishAsyncError(correlationID string, err *c
 		Ack:        &client.Ack{CorrelationId: ""},
 		AsyncError: err,
 	}
-	if err := p.stream.Send(resp); err != nil {
+	if err := p.send(resp); err != nil {
 		p.logger.Errorf("api: Failed to send PublishAsync error response: %v", err)
 	}
 }
@@ -1315,6 +1328,15 @@ func (p *publishAsyncSession) close() {
 	if p.sub != nil {
 		p.sub.Unsubscribe()
 	}
+	// Wait for any in-flight stream.Send before returning from PublishAsync so
+	// Send is never called after the RPC handler finishes. If a custom client
+	// half-closes without reading acks, a flow-control-blocked Send can hold
+	// sendMu until the client reads or drops the connection; the Go client
+	// (client/) closes the connection instead of half-closing, so this
+	// trade-off is safe.
+	p.sendMu.Lock()
+	p.closed = true
+	p.sendMu.Unlock()
 }
 
 // isReservedStream indicates if the provided stream name is a reserved stream.
