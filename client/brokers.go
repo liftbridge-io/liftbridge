@@ -35,8 +35,9 @@ type brokerStatus struct {
 // ringState is an immutable view of the brokers: published atomically, read
 // without locks. changed is closed when a newer view replaces it.
 type ringState struct {
-	ring    *hashring.HashRing // up brokers, by address
-	up      []*broker          // sorted by address
+	ring    *hashring.HashRing // up publish brokers (see rebuildLocked), by address
+	up      []*broker          // the brokers on the ring, sorted by address
+	live    []*broker          // every up broker, for RPCs (bootstrap aliases included)
 	byAddr  map[string]*broker // every broker, up or not
 	changed chan struct{}
 }
@@ -168,6 +169,7 @@ func (b *brokers) rebuildLocked() {
 		if !broker.up.Load() {
 			continue
 		}
+		state.live = append(state.live, broker)
 		if b.metaAddrs[addr] {
 			listed = append(listed, broker)
 		} else {
@@ -183,6 +185,7 @@ func (b *brokers) rebuildLocked() {
 		weights[broker.addr] = ringPoints
 	}
 	sort.Slice(state.up, func(i, j int) bool { return state.up[i].addr < state.up[j].addr })
+	sort.Slice(state.live, func(i, j int) bool { return state.live[i].addr < state.live[j].addr })
 	state.ring = hashring.NewWithWeights(weights)
 	old := b.state.Swap(state)
 	close(old.changed)
@@ -193,7 +196,7 @@ func (b *brokers) rebuildLocked() {
 func (b *brokers) waitUp(ctx context.Context) error {
 	for {
 		state := b.state.Load()
-		if len(state.up) > 0 {
+		if len(state.live) > 0 {
 			return nil
 		}
 		select {
@@ -271,12 +274,28 @@ func (b *brokers) isUp(addr string) bool {
 	return ok && broker.up.Load()
 }
 
+// waitMeasured waits, within ctx, until an up broker's latency is measured, so
+// the Latency selection criteria has something to compare right after
+// Connect.
+func (b *brokers) waitMeasured(ctx context.Context) {
+	for {
+		for _, broker := range b.state.Load().live {
+			if broker.Status().LastKnownLatency != time.Duration(math.MaxInt64) {
+				return
+			}
+		}
+		if !sleepUntilDone(ctx, 10*time.Millisecond) {
+			return
+		}
+	}
+}
+
 // measureLatencies measures the up brokers' latency again (Latency selection).
 func (b *brokers) measureLatencies() {
 	if !b.probeLatency {
 		return
 	}
-	for _, broker := range b.state.Load().up {
+	for _, broker := range b.state.Load().live {
 		go broker.measureLatency()
 	}
 }
@@ -295,7 +314,7 @@ func (b *brokers) FromAddr(addr string) (proto.APIClient, error) {
 
 // ChooseBroker returns an API client to an up broker, chosen by the criteria.
 func (b *brokers) ChooseBroker(selectionCriteria SelectionCriteria) (proto.APIClient, error) {
-	up := b.state.Load().up
+	up := b.state.Load().live
 	if len(up) == 0 {
 		return nil, ErrNoBrokers
 	}

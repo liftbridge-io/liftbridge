@@ -758,6 +758,9 @@ func (o ClientOptions) ConnectCtx(ctx context.Context) (Client, error) {
 		c.Close()
 		return nil, err
 	}
+	if c.brokers.probeLatency {
+		c.brokers.waitMeasured(waitCtx)
+	}
 
 	go c.refreshLoop()
 	return c, nil
