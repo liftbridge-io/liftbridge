@@ -508,6 +508,11 @@ func (p *partition) Subscribe(ctx context.Context, req *client.SubscribeRequest)
 	}
 
 	if stopOffset != waitForNewMessages && stopOffset < startOffset {
+		if req.StopPosition == client.StopPosition_STOP_ON_CANCEL {
+			// Only a readonly partition has a stop offset here: starting
+			// past its end means it was read to the end.
+			return nil, status.New(codes.ResourceExhausted, "End of readonly partition")
+		}
 		return nil, status.New(
 			codes.InvalidArgument, fmt.Sprintf("Stop offset is before start offset: %d < %d",
 				stopOffset, startOffset))

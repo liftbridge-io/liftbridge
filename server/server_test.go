@@ -1814,6 +1814,33 @@ func TestSetStreamReadonlySubscription(t *testing.T) {
 	}
 }
 
+// Ensure subscribing to a readonly partition past its end reports the end of
+// the partition (not an invalid start), so a consumer that read it all can tell.
+func TestSetStreamReadonlySubscribePastEnd(t *testing.T) {
+	defer cleanupStorage(t)
+
+	s1Config := getTestConfig("a", true, 5050)
+	s1 := runServerWithConfig(t, s1Config)
+	defer s1.Stop()
+	getMetadataLeader(t, 10*time.Second, s1)
+
+	client, err := lift.Connect([]string{"localhost:5050"})
+	require.NoError(t, err)
+	defer client.Close()
+
+	name := "foo"
+	require.NoError(t, client.CreateStream(context.Background(), name))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = client.Publish(ctx, name, []byte("hello"))
+	require.NoError(t, err)
+	require.NoError(t, client.SetStreamReadonly(context.Background(), name))
+
+	err = client.Subscribe(context.Background(), name, func(*lift.Message, error) {},
+		lift.StartAtOffset(1))
+	require.ErrorIs(t, err, lift.ErrReadonlyPartition)
+}
+
 // Ensure setting a stream readonly works when we send the request to the
 // metadata follower and removing the readonly flag on the stream works when
 // the SetReadonly call is sent to the follower.

@@ -179,10 +179,18 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   - **Cancelled `Subscribe`:** a consumer whose `Subscribe` context was
     cancelled stayed half alive and couldn't subscribe again. Cancelling now
     leaves the group (one rebalance) and allows a new `Subscribe`.
-  - **Stalled partitions:** a partition whose subscription ended (paused,
-    readonly, or no leader for longer than `ResubscribeWaitTime`) was never
-    consumed again until the group changed. It's now subscribed to again at
-    the next assignment check.
+  - **Stalled partitions:** a partition whose subscription ended (paused, or
+    no leader for longer than `ResubscribeWaitTime`) was never consumed again
+    until the group changed. It's now subscribed to again at the next
+    assignment check, starting after the last message consumed.
+  - **Readonly partitions:** a readonly partition read to its end isn't
+    subscribed to again, and its last position is committed. The server now
+    answers a subscription that starts past a readonly partition's end with
+    `ErrReadonlyPartition` instead of an invalid-argument error.
+  - **Reassigned partitions:** when the group reassigned a partition to the
+    same consumer, the new subscription restarted from the last committed
+    position, redelivering what was consumed since. It now continues after
+    the last message consumed.
 - **`FetchMetadata` hung while a cluster member was down (#536).** It waited
   for the down member until the caller's deadline, then failed, and served
   a stale list for up to `metadata.cache.max.age`. It now:

@@ -52,11 +52,22 @@ when it's closed or when the context passed to its `Subscribe` is cancelled:
   and rejoin. After `Close`, it can't.
 - **Calling `Close` from a handler** is allowed.
 - **If leaving fails** (the coordinator is unreachable), `Close` still closes
-  the consumer and returns the error. The coordinator then removes the
-  consumer once it stops hearing from it.
+  the consumer and returns the error. If leaving failed at a cancel, `Close`
+  tries again. The coordinator removes a consumer it stops hearing from
+  anyway.
 
-A partition whose subscription ends with an error (the partition was paused,
-for example) is subscribed to again at the consumer's next assignment check.
+## Subscriptions That End
+
+The rules depend on why a partition's subscription ended:
+
+- **With an error** (the partition was paused, or had no leader for longer
+  than the resubscribe wait): the consumer subscribes to the partition again
+  at its next assignment check. The new subscription starts after the last
+  message consumed, even if that position wasn't committed yet. The position
+  is still committed by the next checkpoint.
+- **A readonly partition read to its end:** the consumer doesn't subscribe to
+  it again, and commits its last position. If the group's assignments change,
+  the partition is tried once more and the server reports its end again.
 
 ## Use Cases
 

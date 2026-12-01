@@ -155,6 +155,14 @@ type mockAPI struct {
 	// breakPublishAsync, when closed, ends every PublishAsync stream open at
 	// that moment with Unavailable (the server stays up).
 	breakPublishAsync chan struct{}
+	// subscribeTrailingErr ends each Subscribe with this error after the
+	// messages (e.g. the end of a readonly partition).
+	subscribeTrailingErr error
+	// statefulCursor makes FetchCursor return the last cursor set.
+	statefulCursor bool
+	lastCursor     *int64
+	// leaveDelay delays LeaveConsumerGroup responses.
+	leaveDelay time.Duration
 }
 
 func newMockAPI() *mockAPI {
@@ -507,9 +515,36 @@ func (m *mockAPI) Subscribe(in *proto.SubscribeRequest, server proto.API_Subscri
 	for _, msg := range m.messages {
 		server.Send(msg)
 	}
+	if m.subscribeTrailingErr != nil {
+		err := m.subscribeTrailingErr
+		m.mu.Unlock()
+		return err
+	}
 	m.mu.Unlock()
 	<-server.Context().Done()
 	return nil
+}
+
+// SetupMockSubscribeTrailingError ends each Subscribe with err after the
+// messages.
+func (m *mockAPI) SetupMockSubscribeTrailingError(err error) {
+	m.mu.Lock()
+	m.subscribeTrailingErr = err
+	m.mu.Unlock()
+}
+
+// SetStatefulCursor makes FetchCursor return the last cursor set.
+func (m *mockAPI) SetStatefulCursor() {
+	m.mu.Lock()
+	m.statefulCursor = true
+	m.mu.Unlock()
+}
+
+// SetLeaveDelay delays LeaveConsumerGroup responses.
+func (m *mockAPI) SetLeaveDelay(d time.Duration) {
+	m.mu.Lock()
+	m.leaveDelay = d
+	m.mu.Unlock()
 }
 
 func (m *mockAPI) FetchMetadata(ctx context.Context, in *proto.FetchMetadataRequest) (*proto.FetchMetadataResponse, error) {
@@ -640,6 +675,10 @@ func (m *mockAPI) SetCursor(ctx context.Context, in *proto.SetCursorRequest) (*p
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.setCursorRequests = append(m.setCursorRequests, in)
+	if m.statefulCursor {
+		offset := in.Offset
+		m.lastCursor = &offset
+	}
 	if m.setCursorErr != nil {
 		err := m.setCursorErr
 		if m.autoClearError {
@@ -661,6 +700,9 @@ func (m *mockAPI) FetchCursor(ctx context.Context, in *proto.FetchCursorRequest)
 			m.fetchCursorErr = nil
 		}
 		return nil, err
+	}
+	if m.statefulCursor && m.lastCursor != nil {
+		return &proto.FetchCursorResponse{Offset: *m.lastCursor}, nil
 	}
 	resp := m.responses["FetchCursor"]
 	return resp.(*proto.FetchCursorResponse), nil
@@ -686,6 +728,10 @@ func (m *mockAPI) JoinConsumerGroup(ctx context.Context, in *proto.JoinConsumerG
 func (m *mockAPI) LeaveConsumerGroup(ctx context.Context, in *proto.LeaveConsumerGroupRequest) (
 	*proto.LeaveConsumerGroupResponse, error) {
 
+	m.mu.Lock()
+	delay := m.leaveDelay
+	m.mu.Unlock()
+	time.Sleep(delay)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.leaveConsumerGroupRequests = append(m.leaveConsumerGroupRequests, in)
