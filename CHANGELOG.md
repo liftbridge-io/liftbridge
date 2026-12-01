@@ -173,6 +173,10 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   code (#526).
 - **PublishAsync counted a message that failed to publish as in flight**, so
   closing the stream waited for an ack that couldn't come (#525).
+- **A malformed authorization policy row crashed the server** (#528): a row
+  with an empty first field panicked inside casbin's policy loader, at startup
+  or on SIGHUP. Now the server refuses to start, or on SIGHUP keeps the
+  previous policy, and logs the file and line of the bad row.
 - **Cursors and the activity stream with authorization enabled**: the
   server's own writes went through client authorization, so the activity
   stream failed and cursors needed a `Publish` permission on `__cursors`.
