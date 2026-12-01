@@ -7,7 +7,7 @@ single binary.
 This directory is its own Go module, `github.com/liftbridge-io/liftbridge/client/v3`,
 so using the client doesn't pull in the server's dependencies. It also holds
 the generated Go code for the gRPC API (`client/api`, package `proto`), from
-[`api/api.proto`](../api/api.proto), for programs that talk to the API
+[`api/api.proto`](https://github.com/liftbridge-io/liftbridge/blob/master/api/api.proto), for programs that talk to the API
 directly.
 
 ## Versions
@@ -24,7 +24,7 @@ directly.
 - Import `github.com/liftbridge-io/liftbridge/client/v3` instead of
   `github.com/liftbridge-io/go-liftbridge/v2`, and
   `github.com/liftbridge-io/liftbridge/client/v3/api` instead of
-  `github.com/liftbridge-io/liftbridge-api/go`.
+  `github.com/liftbridge-io/liftbridge-api/v2/go`.
 - `CreateStream(ctx, name, ...)` takes no subject; the `Group` option is gone.
 - `PublishToSubject` and the `AckInbox` option are gone: publish with
   `Publish` or `PublishAsync`, and acks come back through them.
@@ -34,7 +34,11 @@ directly.
 - The helpers for publishing over NATS directly (`NewMessage`,
   `UnmarshalAck`, `UnmarshalMessage`) are gone: Liftbridge doesn't expose
   NATS.
-- A program uses v2 or v3, not both (they register the same protobuf types).
+- A program uses v2 or v3, not both: they register the same protobuf types,
+  and linking both panics at startup (`proto: file "api.proto" is already
+  registered`). If a dependency you can't change pulls in v2,
+  `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` turns the panic into a warning;
+  don't mix messages between the two.
 
 ## Installation
 

@@ -90,9 +90,10 @@ func ProcessCPUSeconds() float64 {
 }
 
 // Routing computes, for each partition of the stream, the broker the Go client
-// routes publishes to and the partition leader. It reproduces go-liftbridge
-// v2.4.0's choice: a hashring over the metadata's broker addresses plus the
-// bootstrap addresses, keyed by "stream:partition" (brokers.go, metadata.go).
+// routes publishes to and the partition leader. It reproduces the Go client's
+// choice (client/, unchanged since go-liftbridge v2.4.0): a hashring over the
+// metadata's broker addresses plus the bootstrap addresses, keyed by
+// "stream:partition" (brokers.go, metadata.go).
 func Routing(ctx context.Context, client lift.Client, bootstrap []string, stream string) ([]RoutingEntry, error) {
 	var (
 		md  *lift.Metadata

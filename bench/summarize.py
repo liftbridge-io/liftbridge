@@ -36,7 +36,7 @@ def main(out):
     env = json.load(open(os.path.join(out, "env.json")))
     print(f"# Benchmark {env['bin_label']} (binary {env['bin_sha256']}, {env['date']})\n")
     print(f"{env['cpu']}, {env['ncpu']} CPUs, {env['os']}, {env['go']}, "
-          f"go-liftbridge {env['go_liftbridge']}, power: {env['power']}; "
+          f"client {env.get('client') or env.get('go_liftbridge')}, power: {env['power']}; "
           f"{env['duration']} per scenario; harness {env['harness_sha']}"
           f"{' (dirty)' if env.get('harness_dirty') else ''}; open-loop rates S4 {env.get('s4_rates')}, "
           f"E1 {env.get('e1_rate')} msg/s.\n")

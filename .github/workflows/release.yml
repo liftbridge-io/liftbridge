@@ -59,6 +59,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+        with:
+          # The pin check compares client/ with its release tag.
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -773,6 +776,9 @@ jobs:
           draft: true
           prerelease: false
           tag_name: v${{ needs.prepare.outputs.version }}
+          # Tag the commit that was built (the release branch, with its client
+          # pin), not the default branch.
+          target_commitish: ${{ github.sha }}
           name: Liftbridge ${{ needs.prepare.outputs.version }}
           body_path: release-notes.md
           files: |

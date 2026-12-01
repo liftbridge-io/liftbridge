@@ -25,7 +25,7 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   refuses for `go install` with a version. Use the release binaries, the
   Docker image, or `make install` in a clone.
 - **Streams are identified by name only; the API no longer exposes NATS**
-  (liftbridge-api v3, go-liftbridge v3). `CreateStream` takes no subject or
+  (API v3, Go client `github.com/liftbridge-io/liftbridge/client/v3`). `CreateStream` takes no subject or
   load-balance group; `PublishToSubject` and client ack inboxes are gone;
   messages no longer carry a NATS subject or reply subject; acks carry the
   partition instead of subjects. Each stream's NATS subjects are internal,
@@ -36,7 +36,7 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   stream's NATS subject by anything other than a Liftbridge node are dropped.
   The protobuf package is unchanged, so v2 clients keep working for what
   still exists (fields v3 removed are ignored; `PublishToSubject` returns
-  Unimplemented); Go programs move to go-liftbridge v3 as a whole.
+  Unimplemented); Go programs move to the v3 client as a whole.
 - **Upgrading needs a full stop**: nodes of this version and earlier ones
   can't be mixed in a cluster (they neither replicate nor forward publishes
   to each other). Stop every server, upgrade them all, then start them.

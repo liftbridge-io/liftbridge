@@ -1,5 +1,9 @@
 # Feasibility Analysis: Reverse Subscription (Issue #298)
 
+> **Note (2026-11):** historical analysis. The API now lives in this
+> repository ([`api/api.proto`](../api/api.proto)), so a proto change no longer
+> needs a separate pull request in liftbridge-api.
+
 ## Summary
 
 **Feature**: Add `reverse` boolean to `SubscribeRequest` to read messages in reverse chronological order (newest to oldest).
