@@ -75,15 +75,17 @@ wait_leader() {
 if [ "$SCENARIO" = standalone ]; then
   node_cfg a 0
   SERVERS=localhost:39292
+  RF=1
   start a --raft-bootstrap-seed
 else
   node_cfg a 0; node_cfg b 1; node_cfg c 2
   SERVERS=localhost:39292,localhost:39293,localhost:39294
+  RF=3
   start a --raft-bootstrap-seed; sleep 2; start b; start c
 fi
 wait_leader
 sleep 2
-"$FO" -mode create -servers "$SERVERS"
+"$FO" -mode create -servers "$SERVERS" -rf "$RF"
 LEADER=$("$FO" -mode leader -servers "$SERVERS")
 echo "[setup] scenario=$SCENARIO partition leader=$LEADER"
 

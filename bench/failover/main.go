@@ -4,7 +4,7 @@
 //
 // Modes:
 //
-//	create   create the stream (RF 3) and wait until its partition has a leader
+//	create   create the stream (-rf, default 3) and wait for a partition leader
 //	leader   print the partition leader's server ID
 //	client   publish with the Go client (client/), one Connect for the run
 //	raw      publish with raw gRPC, trying each server in turn on failure
@@ -45,13 +45,14 @@ func main() {
 		out      = flag.String("out", "", "attempt log (CSV) to write")
 		event    = flag.Int64("event", 0, "report: event time (unix nanos)")
 		logs     = flag.String("logs", "", "report: comma-separated label=path attempt logs")
+		rf       = flag.Int("rf", 3, "create: replication factor")
 	)
 	flag.Parse()
 	addrs := strings.Split(*servers, ",")
 	var err error
 	switch *mode {
 	case "create":
-		err = create(addrs, *stream)
+		err = create(addrs, *stream, int32(*rf))
 	case "leader":
 		err = leader(addrs, *stream)
 	case "client":
@@ -107,7 +108,7 @@ func partitionLeader(resp *api.FetchMetadataResponse) string {
 	return ""
 }
 
-func create(addrs []string, stream string) error {
+func create(addrs []string, stream string, rf int32) error {
 	c, conn, err := dial(addrs[0])
 	if err != nil {
 		return err
@@ -115,7 +116,7 @@ func create(addrs []string, stream string) error {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := c.CreateStream(ctx, &api.CreateStreamRequest{Name: stream, ReplicationFactor: 3, Partitions: 1}); err != nil {
+	if _, err := c.CreateStream(ctx, &api.CreateStreamRequest{Name: stream, ReplicationFactor: rf, Partitions: 1}); err != nil {
 		return err
 	}
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
