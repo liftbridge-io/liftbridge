@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [master]
 
+# Every job only reads the repository.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -27,3 +31,99 @@ jobs:
 
       - name: Show coverage
         run: go tool cover -func=coverage.txt
+
+  # The Go client and the generated API code are their own module (client/),
+  # which the root ./... doesn't include.
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'client/go.mod'
+          cache-dependency-path: 'client/go.sum'
+
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install buf
+        run: |
+          curl -sSL -o buf \
+            "https://github.com/bufbuild/buf/releases/download/v1.47.2/buf-Linux-x86_64"
+          echo "3a0c4da8d46eea8136affa63db202c76a44f8112384160b73c3fffb1cf14b5d8  buf" | sha256sum -c -
+          sudo install -m 0755 buf /usr/local/bin/buf
+          rm buf
+
+      - name: Lint
+        run: buf lint api
+
+      # Wire compatibility (buf WIRE rules): clients built on earlier API
+      # versions must keep working. Compared against the base branch, or
+      # against the liftbridge-api repository where api/ doesn't exist yet.
+      - name: Breaking changes
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base="origin/${GITHUB_BASE_REF:-master}"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then base="$BEFORE"; fi
+          if git cat-file -e "$base:api/api.proto" 2>/dev/null; then
+            buf breaking api --against ".git#ref=$base,subdir=api"
+          else
+            # Before api/ existed here (remove once master has it).
+            buf breaking api --against "https://github.com/liftbridge-io/liftbridge-api.git#branch=master"
+          fi
+
+  # The committed Go and Python code must be what api/api.proto generates with
+  # the pinned generators (api/Makefile).
+  api-generated:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'client/go.mod'
+          cache-dependency-path: 'client/go.sum'
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install generators
+        run: |
+          curl -sSLf -o protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v33.2/protoc-33.2-linux-x86_64.zip"
+          echo "b24b53f87c151bfd48b112fe4c3a6e6574e5198874f38036aff41df3456b8caf  protoc.zip" | sha256sum -c -
+          sudo unzip -q -o protoc.zip bin/protoc -d /usr/local
+          rm protoc.zip
+          make -C api install-tools
+          python -m pip install grpcio-tools==1.86.0
+
+      - name: Regenerate
+        run: make api PYTHON=python
+
+      - name: Generated code is up to date
+        run: |
+          git status --porcelain -- client/api api/py
+          git diff --exit-code -- client/api api/py
+          test -z "$(git status --porcelain -- client/api api/py)"

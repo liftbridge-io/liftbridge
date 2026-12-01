@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/Workiva/go-datastructures/queue"
-	client "github.com/liftbridge-io/liftbridge-api/v3/go"
+	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/nats-io/nats.go"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"

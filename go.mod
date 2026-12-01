@@ -14,8 +14,7 @@ require (
 	github.com/hashicorp/golang-lru v0.5.4
 	github.com/hashicorp/raft v1.7.3
 	github.com/hashicorp/raft-boltdb/v2 v2.2.0
-	github.com/liftbridge-io/go-liftbridge/v3 v3.0.0-20261201011236-bc2dad12f47c
-	github.com/liftbridge-io/liftbridge-api/v3 v3.0.0-20261201010958-7ce09ea7bb65
+	github.com/liftbridge-io/liftbridge/client/v3 v3.0.0-00010101000000-000000000000
 	github.com/liftbridge-io/nats-on-a-log v0.0.0-20251217012616-0e8aa238b3d9
 	github.com/natefinch/atomic v1.0.1
 	github.com/nats-io/nats-server/v2 v2.15.3
@@ -76,3 +75,5 @@ require (
 	google.golang.org/genproto v0.0.0-20230410155749-daa745c078e1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/liftbridge-io/liftbridge/client/v3 => ./client

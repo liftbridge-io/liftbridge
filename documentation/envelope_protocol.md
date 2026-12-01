@@ -7,7 +7,7 @@ Liftbridge nodes talk to each other over NATS, which runs inside every node
 (see [Clustering](./embedded_nats.md)). Every message they exchange over NATS
 is prefixed with the envelope header described here. This is an internal
 format: clients use the gRPC API
-([api.proto](https://github.com/liftbridge-io/liftbridge-api/blob/master/api.proto))
+([api.proto](https://github.com/liftbridge-io/liftbridge/blob/master/api/api.proto))
 and never see it, and Liftbridge no longer accepts messages published to NATS
 by anything other than a Liftbridge node.
 

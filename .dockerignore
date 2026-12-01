@@ -1,1 +1,7 @@
 dev/data
+.git
+/liftbridge
+/liftbridge-dev
+docs/progress
+docker/dev-cluster/data
+**/*.test

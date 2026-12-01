@@ -1,0 +1,20 @@
+version: v1
+lint:
+  use:
+    - STANDARD
+  except:
+    - ENUM_VALUE_PREFIX
+    - ENUM_ZERO_VALUE_SUFFIX
+    - FIELD_LOWER_SNAKE_CASE
+    - PACKAGE_DIRECTORY_MATCH
+    - PACKAGE_VERSION_SUFFIX
+    - RPC_REQUEST_RESPONSE_UNIQUE
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+    - SERVICE_SUFFIX
+breaking:
+  # Wire compatibility: v2 clients must keep working against a v3 server.
+  # Source-level breaks (removed RPCs and fields, the Go module path) are
+  # allowed in a major version.
+  use:
+    - WIRE

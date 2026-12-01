@@ -20,7 +20,7 @@ published to.
 > they are resumed.
 
 Pause functionality is exposed through the Liftbridge [gRPC
-API](https://github.com/liftbridge-io/liftbridge-api/blob/master/api.proto).
+API](https://github.com/liftbridge-io/liftbridge/blob/master/api/api.proto).
 The `PauseStream` endpoint takes a `PauseStreamRequest` which specifies the
 stream and set of partitions to pause. If no partitions are specified, the
 operation will pause _all_ of the stream's partitions. Additionally, the

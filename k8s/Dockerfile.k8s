@@ -3,9 +3,12 @@ RUN apk update && apk upgrade && \
     apk add --no-cache bash git openssh make wget
 WORKDIR /workspace
 
-# Copy the Go Modules manifests
+# Copy the Go Modules manifests (the server builds against the in-repo Go
+# client and API code in client/, through a replace in go.mod)
 COPY go.mod go.mod
 COPY go.sum go.sum
+COPY client/go.mod client/go.mod
+COPY client/go.sum client/go.sum
 # cache deps before building and copying source so that we don't need to re-download as much
 # and so that source changes don't invalidate our downloaded layer
 RUN go mod download
@@ -13,6 +16,7 @@ RUN go mod download
 # Copy the go source
 COPY main.go main.go
 COPY server/ server/
+COPY client/ client/
 
 # Build
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -o liftbridge

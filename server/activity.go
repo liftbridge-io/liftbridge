@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	client "github.com/liftbridge-io/liftbridge-api/v3/go"
+	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"
 	pb "google.golang.org/protobuf/proto"

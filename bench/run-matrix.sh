@@ -70,7 +70,7 @@ if [ ! -f "$OUT/env.json" ]; then
 cat > "$OUT/env.json" <<EOF
 {"bin_label":"$BIN_LABEL","bin_sha256":"$BIN_SHA","harness_sha":"$SHA","harness_dirty":$DIRTY,
  "date":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","go":"$(go version | cut -d' ' -f3)",
- "go_liftbridge":"$(cd "$ROOT" && go list -m -f '{{.Version}}' github.com/liftbridge-io/go-liftbridge/v2)",
+ "client":"$(cd "$ROOT" && git log -1 --format=%h -- client)",
  "os":"$(uname -sr)","cpu":"$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)",
  "ncpu":$(sysctl -n hw.ncpu 2>/dev/null || nproc),
  "power":"$(pmset -g batt 2>/dev/null | head -1 | sed "s/.*'\(.*\)'.*/\1/")",

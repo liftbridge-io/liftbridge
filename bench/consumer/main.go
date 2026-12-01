@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v3"
+	lift "github.com/liftbridge-io/liftbridge/client/v3"
 	"github.com/urfave/cli"
 
 	"github.com/liftbridge-io/liftbridge/bench/common"

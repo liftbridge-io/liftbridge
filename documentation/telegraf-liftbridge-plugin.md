@@ -7,7 +7,8 @@ This document outlines a proposed contribution to extend Telegraf's existing NAT
 > Liftbridge nodes connect to it (see [Clustering](./embedded_nats.md)), and
 > streams have no NATS subject. The raw-NATS parts below don't apply, and the
 > code uses go-liftbridge v2 (`msg.Subject()` no longer exists). A Telegraf
-> input for Liftbridge would use the gRPC API through go-liftbridge v3.
+> input for Liftbridge would use the gRPC API through the Go client
+> (`github.com/liftbridge-io/liftbridge/client/v3`).
 
 ## Background
 

@@ -32,7 +32,7 @@ after), each topology session fresh data directories.
 | E1 | cluster3 | open loop, publish→consume latency | end-to-end latency |
 
 Every producer result records per partition the leader and the broker the Go
-client routes to (`routing`): go-liftbridge routes by a hashring over
+client routes to (`routing`): the Go client routes by a hashring over
 `stream:partition`, not to the leader. The producer serializes sends per
 broker to work around go-liftbridge#129 (concurrent sends on one gRPC stream
 deadlock). Open-loop latency is measured from the intended send time.

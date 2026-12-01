@@ -9,6 +9,7 @@ RUN apk update && apk upgrade && \
 
 WORKDIR /workspace
 COPY go.mod go.sum ./
+COPY client/go.mod client/go.sum ./client/
 RUN go mod download
 
 COPY . .

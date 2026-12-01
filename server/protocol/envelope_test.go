@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	client "github.com/liftbridge-io/liftbridge-api/v3/go"
+	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )

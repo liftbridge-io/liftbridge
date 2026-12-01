@@ -10,17 +10,16 @@ inaccurate, feel free to make a PR fixing it.
 ## Generating gRPC API
 
 Liftbridge relies on gRPC and Protocol Buffers (protobufs) for its API. Clients
-talk to Liftbridge through this API only. These definitions are stored in the
-[liftbridge-api](https://github.com/liftbridge-io/liftbridge-api) repository,
-in `api.proto`. Refer to the [gRPC documentation](https://grpc.io/docs/) for
+talk to Liftbridge through this API only. The definitions are in
+[`api/api.proto`](https://github.com/liftbridge-io/liftbridge/blob/master/api/api.proto) in the Liftbridge
+repository. Refer to the [gRPC documentation](https://grpc.io/docs/) for
 guidance on generating the gRPC code from the protobuf definitions for your
-particular programming language. The liftbridge-api repository also contains
-generated code for some languages which you can use in your client library.
-For example, the official Go client (`github.com/liftbridge-io/go-liftbridge/v3`)
-relies on the generated Go code in liftbridge-api
-(`github.com/liftbridge-io/liftbridge-api/v3/go`). If there is no generated
-code for your language, feel free to make a PR adding it. Otherwise, you can
-simply vendor the generated code alongside your client library.
+particular programming language. The repository also contains generated code:
+Go in `client/api` (`github.com/liftbridge-io/liftbridge/client/v3/api`, used
+by the official Go client, `github.com/liftbridge-io/liftbridge/client/v3`) and
+Python in `api/py` (it needs `protobuf` 7.35.1 or later). For other languages,
+generate the code from `api/api.proto` and vendor it alongside your client
+library.
 
 Generating the gRPC API results in a low-level client that can be used to talk
 to Liftbridge. However, it's useful to implement a higher-level client that
@@ -29,8 +28,7 @@ to implementing a high-level client.
 
 ### API Version 3
 
-This guide describes version 3 of the API (the liftbridge-api module
-`github.com/liftbridge-io/liftbridge-api/v3`). Version 3 identifies streams by
+This guide describes version 3 of the API. Version 3 identifies streams by
 name only and has no NATS concepts. Compared to version 2, it removes:
 
 - the `PublishToSubject` RPC;

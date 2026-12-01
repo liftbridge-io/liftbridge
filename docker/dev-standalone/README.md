@@ -3,7 +3,8 @@
 > **WARNING**: This container is intended for testing and/or development
 > purposes!
 
-A single Liftbridge node built from `master`. NATS runs inside Liftbridge and
+A single Liftbridge node built from your checkout (run the build from the
+repository root). NATS runs inside Liftbridge and
 isn't exposed: clients use the Liftbridge API on port 9292.
 
 ## Usage

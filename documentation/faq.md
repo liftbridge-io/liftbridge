@@ -22,7 +22,7 @@ Liftbridge was created by Tyler Treat to provide a "Kafka-lite" solution
 designed with the [Go](https://go.dev) community first in mind. Unlike Kafka,
 which is built on the JVM and whose canonical client library is Java (or the
 C-based librdkafka), Liftbridge and its canonical client,
-[go-liftbridge](https://github.com/liftbridge-io/go-liftbridge), are
+[Go client](https://github.com/liftbridge-io/liftbridge/tree/master/client), are
 implemented in Go. The ultimate goal of Liftbridge is to provide a lightweight
 message-streaming solution with a focus on simplicity and usability.
 
