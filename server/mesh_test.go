@@ -180,6 +180,21 @@ func rogueRouteServer(t *testing.T, target string, routeUser *url.Userinfo, tlsC
 	return rogue
 }
 
+// requireRouteRejected checks, for a second, that a rogue server's route into
+// s is never accepted: s keeps its routes (wantRoutes) at every sample. The
+// rogue's own count isn't checked at every sample: a server that dials a route
+// registers it when the other side greets it, before that side checks its
+// credentials, and drops it right after the refusal; the rogue retries about
+// once a second, so its count can read 1 for a few milliseconds.
+func requireRouteRejected(t *testing.T, s *Server, rogue *gnatsd.Server, wantRoutes int) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		require.Equal(t, wantRoutes, s.embeddedNATS.NumRoutes())
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool { return rogue.NumRoutes() == 0 }, time.Second, 10*time.Millisecond)
+}
+
 // Routes need clustering.secret: a server without it (or with the wrong one)
 // can't join the mesh.
 func TestRouteSecretRejectsRogueServer(t *testing.T) {
@@ -192,9 +207,7 @@ func TestRouteSecretRejectsRogueServer(t *testing.T) {
 
 	for _, user := range []*url.Userinfo{nil, url.UserPassword(routeUser, "wrong")} {
 		rogue := rogueRouteServer(t, target, user, nil)
-		time.Sleep(time.Second)
-		require.Equal(t, 0, rogue.NumRoutes())
-		require.Equal(t, 0, s.embeddedNATS.NumRoutes())
+		requireRouteRejected(t, s, rogue, 0)
 		rogue.Shutdown()
 	}
 
@@ -264,11 +277,12 @@ func TestRouteTLS(t *testing.T) {
 		InsecureSkipVerify: true, // nolint: gosec
 		ClientAuth:         tls.RequireAnyClientCert,
 	}
+	routes := s1.embeddedNATS.NumRoutes()
 	rogue := rogueRouteServer(t, s1.embeddedNATS.ClusterAddr().String(),
 		url.UserPassword(routeUser, "s3cret"), rogueTLS)
 	defer rogue.Shutdown()
-	time.Sleep(2 * time.Second)
-	require.Equal(t, 0, rogue.NumRoutes())
+	time.Sleep(time.Second)
+	requireRouteRejected(t, s1, rogue, routes)
 }
 
 // A route listener that can't bind fails startup with an error instead of
@@ -355,9 +369,7 @@ func TestDefaultRoutePortAcceptsNoRoutes(t *testing.T) {
 
 	for _, user := range []*url.Userinfo{nil, url.User(routeUser), url.UserPassword(routeUser, "")} {
 		rogue := rogueRouteServer(t, s.embeddedNATS.ClusterAddr().String(), user, nil)
-		time.Sleep(time.Second)
-		require.Equal(t, 0, rogue.NumRoutes())
-		require.Equal(t, 0, s.embeddedNATS.NumRoutes())
+		requireRouteRejected(t, s, rogue, 0)
 		rogue.Shutdown()
 	}
 }
