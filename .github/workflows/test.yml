@@ -62,9 +62,11 @@ jobs:
 
       - name: Install buf
         run: |
-          curl -sSL -o /usr/local/bin/buf \
+          curl -sSL -o buf \
             "https://github.com/bufbuild/buf/releases/download/v1.47.2/buf-Linux-x86_64"
-          chmod +x /usr/local/bin/buf
+          echo "3a0c4da8d46eea8136affa63db202c76a44f8112384160b73c3fffb1cf14b5d8  buf" | sha256sum -c -
+          sudo install -m 0755 buf /usr/local/bin/buf
+          rm buf
 
       - name: Lint
         run: buf lint api
