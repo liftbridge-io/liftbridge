@@ -2293,18 +2293,15 @@ func (s *spyPublishAsyncStream) Send(resp *proto.PublishResponse) error {
 // callbacks in dispatchAcks and synchronous errors in publishLoop do not invoke
 // stream.Send concurrently, and that sends after session close are dropped.
 func TestPublishAsyncSerializesConcurrentStreamSends(t *testing.T) {
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
+	defer cleanupStorage(t)
 
-	nc, err := nats.Connect(ns.ClientURL())
+	// A running server: the session publishes through its embedded NATS.
+	srv := runServerWithConfig(t, getTestConfig("a", true, 0))
+	defer srv.Stop()
+
+	nc, err := testNATSConn(srv)
 	require.NoError(t, err)
 	defer nc.Close()
-
-	cfg := NewDefaultConfig()
-	cfg.DataDir = t.TempDir()
-	cfg.LogSilent = true
-	srv := New(cfg)
-	srv.ncPublishes = nc
 
 	stream := &spyPublishAsyncStream{
 		ctx:             context.Background(),

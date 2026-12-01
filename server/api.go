@@ -1331,8 +1331,9 @@ func (p *publishAsyncSession) close() {
 	// Wait for any in-flight stream.Send before returning from PublishAsync so
 	// Send is never called after the RPC handler finishes. If a custom client
 	// half-closes without reading acks, a flow-control-blocked Send can hold
-	// sendMu until the client reads or drops the connection; go-liftbridge
-	// closes the connection instead of half-closing, so this trade-off is safe.
+	// sendMu until the client reads or drops the connection; the Go client
+	// (client/) closes the connection instead of half-closing, so this
+	// trade-off is safe.
 	p.sendMu.Lock()
 	p.closed = true
 	p.sendMu.Unlock()
