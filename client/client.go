@@ -1508,6 +1508,25 @@ func (c *client) streamFailed(broker *broker, gen uint64) {
 	}
 }
 
+// refreshKnownMetadata refreshes the brokers and the streams the client
+// already knows (all streams if it knows none), for the background refresher:
+// a cluster with many streams isn't sent in full every interval. Lookups of a
+// stream the client doesn't know refresh everything (updateMetadata).
+func (c *client) refreshKnownMetadata(ctx context.Context) {
+	var streams []string
+	for _, stream := range c.metadata.get().Streams() {
+		streams = append(streams, stream.Name())
+	}
+	metadata, err := c.metadata.update(ctx, streams, nil, true)
+	if err != nil {
+		return
+	}
+	if err := c.brokers.Update(c.metadata.getAddrs()); err != nil {
+		return
+	}
+	c.brokers.setPartitionCounts(metadata)
+}
+
 // requestRefresh asks the refresher for a metadata refresh (a broker went up
 // or down).
 func (c *client) requestRefresh() {
@@ -1543,7 +1562,7 @@ func (c *client) refreshLoop() {
 		}
 		last = time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
-		c.updateMetadata(ctx)
+		c.refreshKnownMetadata(ctx)
 		cancel()
 	}
 }
@@ -2043,12 +2062,7 @@ func (c *client) updateMetadata(ctx context.Context) (*Metadata, error) {
 		metadata *Metadata
 		err      error
 	)
-	// Refresh the streams the client knows (all of them the first time).
-	var streams []string
-	for _, stream := range c.metadata.get().Streams() {
-		streams = append(streams, stream.Name())
-	}
-	if metadata, err = c.metadata.update(ctx, streams, nil, true); err != nil {
+	if metadata, err = c.metadata.update(ctx, nil, nil, true); err != nil {
 		return nil, err
 	}
 	if err = c.brokers.Update(c.metadata.getAddrs()); err != nil {
