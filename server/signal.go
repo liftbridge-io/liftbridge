@@ -42,17 +42,10 @@ func (s *Server) handleSignals() {
 					s.logger.Warn("Received SIGHUP but authorization is not enabled, nothing to reload")
 					continue
 				}
-				// Reload authz permissions from storage
-				s.authzEnforcer.authzLock.Lock()
-				// LoadPolicy, if fails, will likely throw panic
-				// Casbin raise a panic if it fails to load the policy, i.e: policy file is corrupted,
-				// Refer to issue: https://github.com/casbin/casbin/issues/640
-				if err := s.authzEnforcer.enforcer.LoadPolicy(); err != nil {
+				if err := s.authzEnforcer.reload(); err != nil {
 					s.logger.Errorf("Error occurred while reloading authorization permissions from storage: %v", err)
-					s.authzEnforcer.authzLock.Unlock()
 					continue
 				}
-				s.authzEnforcer.authzLock.Unlock()
 				s.logger.Info("Reloaded authorization permissions successfully")
 			}
 		}

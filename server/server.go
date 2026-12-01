@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/casbin/casbin/v2"
 	"github.com/hashicorp/raft"
 	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	gnatsd "github.com/nats-io/nats-server/v2/server"
@@ -56,12 +55,6 @@ type RaftLog struct {
 // RaftLogListener is a listener for Raft logs.
 type RaftLogListener interface {
 	Receive(*RaftLog)
-}
-
-// authzEnforcer contains a casbin enforcer and a lock, which is used to reload permissions safely
-type authzEnforcer struct {
-	enforcer  *casbin.Enforcer
-	authzLock sync.RWMutex
 }
 
 // Server is the main Liftbridge object. Create it by calling New or
@@ -665,17 +658,11 @@ func (s *Server) startAPIServer() error {
 		// Configure authorization
 		if s.config.TLSClientAuthz && s.config.TLSClientAuthzModel != "" && s.config.TLSClientAuthzPolicy != "" {
 			opts = append(opts, grpc.UnaryInterceptor(AuthzUnaryInterceptor), grpc.StreamInterceptor(AuthzStreamInterceptor))
-			policyEnforcer, err := casbin.NewEnforcer(s.config.TLSClientAuthzModel, s.config.TLSClientAuthzPolicy)
+			enforcer, err := newAuthzEnforcer(s.config.TLSClientAuthzModel, s.config.TLSClientAuthzPolicy)
 			if err != nil {
-				return errors.Wrap(err, "failed to initialize authorization policy enforcer")
+				return err
 			}
-			err = policyEnforcer.LoadPolicy()
-
-			if err != nil {
-				return errors.Wrap(err, "failed to load authorization permissions")
-			}
-
-			s.authzEnforcer = &authzEnforcer{enforcer: policyEnforcer}
+			s.authzEnforcer = enforcer
 		}
 
 		creds := credentials.NewTLS(&config)
