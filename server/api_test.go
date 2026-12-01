@@ -709,6 +709,31 @@ func TestLegacyPublish(t *testing.T) {
 	require.Error(t, err)
 }
 
+// Ensure a publish whose ack doesn't arrive before the context's deadline
+// fails with DeadlineExceeded, and one whose context is canceled fails with
+// Canceled, rather than with a non-status error.
+func TestPublishSyncContextErrors(t *testing.T) {
+	defer cleanupStorage(t)
+
+	server := runServerWithConfig(t, getTestConfig("a", true, 0))
+	defer server.Stop()
+
+	// Nothing consumes this subject, so no ack is ever sent.
+	subject := server.getAckInbox()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := server.api.publishSync(ctx, subject, server.getAckInbox(), []byte("hello"))
+	require.Error(t, err)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	_, err = server.api.publishSync(ctx, subject, server.getAckInbox(), []byte("hello"))
+	require.Error(t, err)
+	require.Equal(t, codes.Canceled, status.Code(err))
+}
+
 // Ensure subscribe sends a NotFound error when the partition is deleted.
 func TestSubscribePartitionDeleted(t *testing.T) {
 	defer cleanupStorage(t)

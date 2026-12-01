@@ -167,6 +167,10 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **A Publish whose ack didn't arrive before the deadline failed with an
+  unknown error** instead of `DeadlineExceeded` (and `Canceled` when the
+  client canceled), because the context's error wasn't mapped to a status
+  code (#526).
 - **PublishAsync counted a message that failed to publish as in flight**, so
   closing the stream waited for an ack that couldn't come (#525).
 - **Cursors and the activity stream with authorization enabled**: the

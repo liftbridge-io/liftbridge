@@ -1008,8 +1008,9 @@ func (a *apiServer) publishSync(ctx context.Context, subject,
 
 	ackMsg, err := sub.NextMsgWithContext(ctx)
 	if err != nil {
-		if err == nats.ErrTimeout {
-			err = status.Error(codes.DeadlineExceeded, err.Error())
+		// NextMsgWithContext returns the context's error when it expires.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, status.FromContextError(err).Err()
 		}
 		return nil, err
 	}
