@@ -25,6 +25,7 @@ import (
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/liftbridge-io/liftbridge/server/health"
 	"github.com/liftbridge-io/liftbridge/server/logger"
@@ -110,6 +111,9 @@ type Server struct {
 	authzEnforcerMu    sync.RWMutex
 	authzEnforcer      *authzEnforcer // Guarded by authzEnforcerMu
 	telemetry          *telemetry.Collector
+	// ignoreServerInfoRequests makes the server stop answering broker
+	// surveys (tests: a member that is reachable but doesn't answer).
+	ignoreServerInfoRequests atomic.Bool
 }
 
 // RunServerWithConfig creates and starts a new Server with the given
@@ -632,9 +636,31 @@ func (s *Server) closeNATSConns() {
 	}
 }
 
+// Keepalive settings of the client API (gRPC) server.
+var (
+	// clientKeepaliveMinTime is the shortest ping interval allowed to clients.
+	clientKeepaliveMinTime = 5 * time.Second
+	// serverKeepaliveTime and serverKeepaliveTimeout: the server pings a
+	// connection idle this long and closes it if the ping isn't answered.
+	serverKeepaliveTime    = time.Minute
+	serverKeepaliveTimeout = 20 * time.Second
+)
+
 // startAPIServer configures and starts the gRPC API server.
 func (s *Server) startAPIServer() error {
-	opts := []grpc.ServerOption{}
+	opts := []grpc.ServerOption{
+		// Let clients ping to detect a broker that stopped answering (gRPC
+		// otherwise answers pings more frequent than every 5 minutes with
+		// GOAWAY), and ping idle clients to close sessions to dead ones.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             clientKeepaliveMinTime,
+			PermitWithoutStream: true,
+		}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    serverKeepaliveTime,
+			Timeout: serverKeepaliveTimeout,
+		}),
+	}
 
 	// Setup TLS if key/cert is set.
 	if s.config.TLSKey != "" && s.config.TLSCert != "" {
@@ -975,6 +1001,9 @@ func (s *Server) handleServerInfoRequest(m *nats.Msg) {
 
 	// Ignore requests from ourself.
 	if req.Id == s.config.Clustering.ServerID {
+		return
+	}
+	if s.ignoreServerInfoRequests.Load() {
 		return
 	}
 
