@@ -37,12 +37,14 @@ func (s *Server) handleSignals() {
 				}()
 
 			case syscall.SIGHUP:
-				// Authorization is only set up with TLS client authorization.
-				if s.authzEnforcer == nil {
+				// Authorization is only set up with TLS client authorization,
+				// and not yet while the server is still starting.
+				enforcer := s.getAuthzEnforcer()
+				if enforcer == nil {
 					s.logger.Warn("Received SIGHUP but authorization is not enabled, nothing to reload")
 					continue
 				}
-				if err := s.authzEnforcer.reload(); err != nil {
+				if err := enforcer.reload(); err != nil {
 					s.logger.Errorf("Error occurred while reloading authorization permissions from storage: %v", err)
 					continue
 				}

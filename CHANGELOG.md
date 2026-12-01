@@ -177,6 +177,9 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   with an empty first field panicked inside casbin's policy loader, at startup
   or on SIGHUP. Now the server refuses to start, or on SIGHUP keeps the
   previous policy, and logs the file and line of the bad row.
+- **SIGHUP during startup raced with the authorization enforcer being set**:
+  signal handling starts before the API server, and the SIGHUP handler read
+  the enforcer the API server assigns without synchronization (#527).
 - **Cursors and the activity stream with authorization enabled**: the
   server's own writes went through client authorization, so the activity
   stream failed and cursors needed a `Publish` permission on `__cursors`.

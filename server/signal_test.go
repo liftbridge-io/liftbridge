@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -195,4 +196,43 @@ func TestSignalHandlingDisabled(t *testing.T) {
 	state := h.waitExit(t, 10*time.Second)
 	require.False(t, state.Exited(), "server handled SIGTERM despite DisableSignalHandling:\n%s", h.output.String())
 	require.NotContains(t, h.output.String(), "shutting down gracefully")
+}
+
+// Ensure SIGHUPs delivered while the server starts, and right after, don't
+// race with the authorization enforcer being set up (run with -race). The
+// handler reads Server.authzEnforcer, which startAPIServer assigns.
+func TestSignalHUPDuringStartupWithAuthorization(t *testing.T) {
+	defer cleanupStorage(t)
+
+	// SIGHUP terminates the process unless something is subscribed to it, so
+	// subscribe before sending any, whenever the server's own handler is
+	// installed.
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGHUP)
+	defer signal.Stop(guard)
+
+	s := New(authzTestConfig(t))
+	t.Cleanup(func() { s.Stop() })
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			syscall.Kill(os.Getpid(), syscall.SIGHUP)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	err := s.Start()
+	// Keep signalling after Start so the handler runs at least once.
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	<-done
+	require.NoError(t, err)
 }
