@@ -22,10 +22,10 @@ A Liftbridge binary can be built and installed from source using
 source.
 
 ```shell
-$ go get github.com/liftbridge-io/liftbridge
+$ go install github.com/liftbridge-io/liftbridge@master
 ```
-*Liftbridge uses [Go modules](https://github.com/golang/go/wiki/Modules), so
-ensure this is enabled, e.g. `export GO111MODULE=on`.*
+*This needs Go 1.27.4 or later (an older `go` downloads it), and puts the
+binary in `$(go env GOPATH)/bin`.*
 
 Liftbridge runs everything it needs in one process: nodes talk over NATS,
 which runs inside each of them (see [Clustering](./embedded_nats.md)), so

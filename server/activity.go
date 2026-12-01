@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"
 	pb "google.golang.org/protobuf/proto"
@@ -237,11 +237,11 @@ func (a *activityManager) createActivityStream() error {
 	status := a.metadata.CreateStream(context.Background(), &proto.CreateStreamOp{
 		Stream: &proto.Stream{
 			Name:    activityStream,
-			Subject: a.getActivityStreamSubject(),
+			Subject: a.storedSubject(activityStream),
 			Partitions: []*proto.Partition{
 				{
 					Stream:            activityStream,
-					Subject:           a.getActivityStreamSubject(),
+					Subject:           a.storedSubject(activityStream),
 					ReplicationFactor: -1,
 					Id:                0,
 				},

@@ -14,8 +14,8 @@ require (
 	github.com/hashicorp/golang-lru v0.5.4
 	github.com/hashicorp/raft v1.7.3
 	github.com/hashicorp/raft-boltdb/v2 v2.2.0
-	github.com/liftbridge-io/go-liftbridge/v2 v2.4.0
-	github.com/liftbridge-io/liftbridge-api/v2 v2.0.0
+	github.com/liftbridge-io/go-liftbridge/v3 v3.0.0-20261201011236-bc2dad12f47c
+	github.com/liftbridge-io/liftbridge-api/v3 v3.0.0-20261201010958-7ce09ea7bb65
 	github.com/liftbridge-io/nats-on-a-log v0.0.0-20251217012616-0e8aa238b3d9
 	github.com/natefinch/atomic v1.0.1
 	github.com/nats-io/nats-server/v2 v2.15.3
@@ -29,6 +29,7 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/tysonmote/gommap v0.0.2-0.20220314171410-078b7adc9d18
 	github.com/urfave/cli v1.22.4
+	golang.org/x/text v0.44.0
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
@@ -71,7 +72,6 @@ require (
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/genproto v0.0.0-20230410155749-daa745c078e1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect

@@ -15,7 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
@@ -30,6 +30,11 @@ var (
 	// ErrStreamExists is returned by CreateStream when attempting to create a
 	// stream that already exists.
 	ErrStreamExists = errors.New("stream already exists")
+
+	// ErrStreamNameConflict is returned by CreateStream when a stream exists
+	// whose name only differs by case or Unicode normalization: both would
+	// use one directory on case-insensitive filesystems.
+	ErrStreamNameConflict = errors.New("a stream exists whose name only differs by case or Unicode normalization")
 
 	// ErrStreamNotFound is returned by DeleteStream/PauseStream when
 	// attempting to delete/pause a stream that does not exist.
@@ -297,7 +302,6 @@ func (m *metadataAPI) createMetadataResponse(streams, groups []string) *client.F
 			}
 			streamMetadata[i] = &client.StreamMetadata{
 				Name:              name,
-				Subject:           stream.GetSubject(),
 				Partitions:        partitions,
 				CreationTimestamp: stream.GetCreationTime().UnixNano(),
 			}
@@ -2148,8 +2152,15 @@ func (m *metadataAPI) waitForPartitionLeader(ctx context.Context, partition *pro
 // exists. If it does, it returns ErrStreamExists. Otherwise, it returns nil.
 func (m *metadataAPI) checkCreateStreamPreconditions(op *proto.RaftLog) error {
 	partitions := op.CreateStreamOp.Stream.Partitions
-	if stream := m.GetStream(partitions[0].Stream); stream != nil {
+	name := partitions[0].Stream
+	if stream := m.GetStream(name); stream != nil {
 		return ErrStreamExists
+	}
+	folded := foldStreamName(name)
+	for _, stream := range m.GetStreams() {
+		if foldStreamName(stream.GetName()) == folded {
+			return ErrStreamNameConflict
+		}
 	}
 	return nil
 }

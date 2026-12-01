@@ -38,11 +38,7 @@ Liftbridge has several mechanisms for horizontal scaling of message consumption.
 Brokers can be added to the cluster and additional streams can be created which
 are then distributed among the cluster. In effect, this splits out message
 routing from storage and consumption, which allows Liftbridge to scale
-independently and eschew subject partitioning.
-
-Streams can also join a load-balance group, which effectively load balances a
-NATS subject among the streams in the group without affecting delivery to
-other streams.
+independently.
 
 Additionally, streams can be partitioned, allowing messages to be divided up
 among the brokers in a cluster. In fact, all streams are partitioned with the

@@ -307,3 +307,17 @@ message Cursor {
     string cursorId  = 3;
     int64  offset    = 4;
 }
+
+// PublishedMessage is a message published to a stream partition, sent over
+// NATS from the server that received it to the partition's leader.
+message PublishedMessage {
+    bytes              key            = 1;
+    bytes              value          = 2;
+    string             stream         = 3;
+    int32              partition      = 4;
+    map<string, bytes> headers        = 5;
+    string             ackInbox       = 6; // NATS subject the leader sends the ack to
+    string             correlationId  = 7; // Client value to correlate the ack
+    int32              ackPolicy      = 8; // Client API AckPolicy value
+    int64              expectedOffset = 9; // Optimistic concurrency control; -1 for none
+}

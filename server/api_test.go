@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
-	proto "github.com/liftbridge-io/liftbridge-api/v2/go"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
+	proto "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -49,15 +49,15 @@ func TestCreateStream(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "bar")
+	err = client.CreateStream(context.Background(), "bar")
 	require.NoError(t, err)
 
 	// Creating the same stream returns ErrStreamExists.
-	err = client.CreateStream(context.Background(), "foo", "bar")
+	err = client.CreateStream(context.Background(), "bar")
 	require.Equal(t, lift.ErrStreamExists, err)
 
 	// Creating a reserved stream fails.
-	err = client.CreateStream(context.Background(), "foo", cursorsStream)
+	err = client.CreateStream(context.Background(), cursorsStream)
 	require.Error(t, err)
 }
 
@@ -83,11 +83,11 @@ func TestCreateStreamPropagate(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, "foo", "foo")
+	err = client.CreateStream(ctx, "foo")
 	require.NoError(t, err)
 
 	// Creating the same stream returns ErrStreamExists.
-	err = client.CreateStream(context.Background(), "foo", "foo")
+	err = client.CreateStream(context.Background(), "foo")
 	require.Equal(t, lift.ErrStreamExists, err)
 }
 
@@ -116,7 +116,7 @@ func TestCreateStreamNoMetadataLeader(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "foo")
+	err = client.CreateStream(context.Background(), "foo")
 	require.Error(t, err)
 	st := status.Convert(err)
 	require.Equal(t, "no known metadata leader", st.Message())
@@ -139,7 +139,7 @@ func TestCreateStreamInsufficientReplicas(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "foo",
+	err = client.CreateStream(context.Background(), "foo",
 		lift.ReplicationFactor(2))
 	require.Error(t, err)
 }
@@ -160,7 +160,7 @@ func TestCreateStreamPartitioned(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(3))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(3))
 	require.NoError(t, err)
 
 	stream := s1.metadata.GetStream("foo")
@@ -174,28 +174,6 @@ func TestCreateStreamPartitioned(t *testing.T) {
 	leaderCounts := s1.metadata.BrokerLeaderCounts()
 	require.Len(t, leaderCounts, 1)
 	require.Equal(t, 3, leaderCounts[s1.config.Clustering.ServerID])
-}
-
-// Ensure creating a stream with an invalid NATS subject fails.
-func TestCreateStreamInvalidSubject(t *testing.T) {
-	defer cleanupStorage(t)
-
-	// Configure server.
-	s1Config := getTestConfig("a", true, 5050)
-	s1 := runServerWithConfig(t, s1Config)
-	defer s1.Stop()
-
-	getMetadataLeader(t, 10*time.Second, s1)
-
-	client, err := lift.Connect([]string{"localhost:5050"})
-	require.NoError(t, err)
-	defer client.Close()
-
-	err = client.CreateStream(context.Background(), "foo bar", "bar")
-	require.Error(t, err)
-
-	err = client.CreateStream(context.Background(), "", "bar")
-	require.Error(t, err)
 }
 
 // Ensure subscribing to a non-existent stream returns an error.
@@ -241,7 +219,7 @@ func TestDeleteStream(t *testing.T) {
 	err = client.DeleteStream(context.Background(), "foo")
 	require.Error(t, err)
 
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(3))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(3))
 	require.NoError(t, err)
 
 	_, err = os.Stat(filepath.Join(s1Config.DataDir, "streams", "foo"))
@@ -275,7 +253,7 @@ func TestDeleteStream(t *testing.T) {
 	require.Len(t, leaderCounts, 1)
 	require.Equal(t, 0, leaderCounts[s1.config.Clustering.ServerID])
 
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(3))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(3))
 	require.NoError(t, err)
 
 	// Deleting a reserved stream fails.
@@ -305,7 +283,7 @@ func TestDeleteStreamPropagate(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, "foo", "foo")
+	err = client.CreateStream(ctx, "foo")
 	require.NoError(t, err)
 
 	err = client.DeleteStream(context.Background(), "foo")
@@ -335,8 +313,7 @@ func TestSubscribeStreamNotLeader(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name,
+	err = client.CreateStream(context.Background(), name,
 		lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
@@ -390,8 +367,7 @@ func TestSubscribeStreamNotLeaderDefaultBehavior(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name,
+	err = client.CreateStream(context.Background(), name,
 		lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
@@ -445,8 +421,7 @@ func TestStreamReceiveMsgFromReplica(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.ReplicationFactor(2))
+	err = client.CreateStream(context.Background(), name, lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
 	num := 5
@@ -568,8 +543,7 @@ func TestStreamPublishSubscribe(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	num := 5
@@ -682,8 +656,7 @@ func TestLegacyPublish(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Partitions(2))
+	err = client.CreateStream(context.Background(), name, lift.Partitions(2))
 	require.NoError(t, err)
 
 	conn, err := grpc.Dial("localhost:5050", grpc.WithInsecure())
@@ -732,43 +705,6 @@ func TestLegacyPublish(t *testing.T) {
 		Value:     make([]byte, 1024+1),
 	})
 	require.Error(t, err)
-}
-
-// Ensure publishing to a NATS subject works.
-func TestPublishToSubject(t *testing.T) {
-	defer cleanupStorage(t)
-
-	// Configure server.
-	s1Config := getTestConfig("a", true, 5050)
-	s1 := runServerWithConfig(t, s1Config)
-	defer s1.Stop()
-
-	getMetadataLeader(t, 10*time.Second, s1)
-
-	client, err := lift.Connect([]string{"localhost:5050"})
-	require.NoError(t, err)
-	defer client.Close()
-
-	// Create NATS connection.
-	nc, err := testNATSConn(s1)
-	require.NoError(t, err)
-	defer nc.Close()
-
-	sub, err := nc.SubscribeSync("foo.bar")
-	require.NoError(t, err)
-	require.NoError(t, nc.Flush()) // The server has the subscription before we publish
-
-	// Publish message to subject.
-	_, err = client.PublishToSubject(context.Background(), "foo.bar", []byte("hello"),
-		lift.Key([]byte("key")), lift.AckPolicyNone())
-	require.NoError(t, err)
-
-	msg, err := sub.NextMsg(5 * time.Second)
-	require.NoError(t, err)
-	liftMsg, err := lift.UnmarshalMessage(msg.Data)
-	require.NoError(t, err)
-	require.Equal(t, []byte("hello"), liftMsg.Value())
-	require.Equal(t, []byte("key"), liftMsg.Key())
 }
 
 // Ensure subscribe sends a NotFound error when the partition is deleted.
@@ -888,7 +824,7 @@ func TestSubscribeStopPosition(t *testing.T) {
 
 	stream := "foo"
 	ctx := context.Background()
-	err = client.CreateStream(ctx, "foo", stream)
+	err = client.CreateStream(ctx, stream)
 	require.NoError(t, err)
 
 	// subscription to empty stream errors
@@ -1019,7 +955,7 @@ func TestSetFetchCursor(t *testing.T) {
 	partition := int32(2)
 	cursorID := "abc"
 
-	err = client.CreateStream(context.Background(), "foo", stream, lift.Partitions(5))
+	err = client.CreateStream(context.Background(), stream, lift.Partitions(5))
 	require.NoError(t, err)
 
 	// Fetching cursor that doesn't exist returns -1.
@@ -1073,7 +1009,7 @@ func TestFetchCursorEmpty(t *testing.T) {
 	partition := int32(0)
 	cursorID := "abc"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Override cursors HW to simulate cursors being committed and then the
@@ -1109,7 +1045,7 @@ func TestSetFetchCursorNoCache(t *testing.T) {
 	partition := int32(2)
 	cursorID := "abc"
 
-	err = client.CreateStream(context.Background(), "foo", stream, lift.Partitions(5))
+	err = client.CreateStream(context.Background(), stream, lift.Partitions(5))
 	require.NoError(t, err)
 
 	err = client.SetCursor(context.Background(), "foo", stream, partition, 2)
@@ -1182,7 +1118,7 @@ func TestFetchPartitionMetadataMessagesReceivedTimestamps(t *testing.T) {
 
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	metadata, err := client.FetchPartitionMetadata(context.Background(), stream, 0)
@@ -1234,7 +1170,7 @@ func TestFetchPartitionMetadataPauseTimestamps(t *testing.T) {
 
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	metadata, err := client.FetchPartitionMetadata(context.Background(), stream, 0)
@@ -1286,7 +1222,7 @@ func TestFetchPartitionMetadataReadonlyTimestamps(t *testing.T) {
 
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	metadata, err := client.FetchPartitionMetadata(context.Background(), stream, 0)
@@ -1340,7 +1276,7 @@ func TestPublishAsync(t *testing.T) {
 	defer client.Close()
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1383,7 +1319,7 @@ func TestPublishAsyncWithConcurrencyNoAckPolicy(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1431,7 +1367,7 @@ func TestPublishAsyncWithConcurrencyErrorWrongOffset(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1479,7 +1415,7 @@ func TestPublishAsyncWithConcurrencyIgnoreOffset(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1525,7 +1461,7 @@ func TestPublishAsyncWithConcurrencyCorrectOffset(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1596,7 +1532,7 @@ func TestMultiplePublishAsyncWithConcurrency(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client1.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client1.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1691,7 +1627,7 @@ func TestMultiplePublishAsyncWithConcurrencyRetryWithFetchMetadata(t *testing.T)
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client1.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client1.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1812,8 +1748,7 @@ func TestDataEncryptionStream(t *testing.T) {
 
 	// Create stream, enable encryption-at-rest
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Encryption(true))
+	err = client.CreateStream(context.Background(), name, lift.Encryption(true))
 	require.NoError(t, err)
 
 	num := 5
@@ -1937,17 +1872,13 @@ func TestEncryptionALongwithNoEncryptionStreams(t *testing.T) {
 
 	// Create stream, enable encryption-at-rest
 	encryptedStreamName := "foo_encrypted"
-	encryptedSubjectName := "foo_encrypted"
-	err = clientForEncryptedStream.CreateStream(context.Background(),
-		encryptedSubjectName, encryptedStreamName,
+	err = clientForEncryptedStream.CreateStream(context.Background(), encryptedStreamName,
 		lift.Encryption(true))
 	require.NoError(t, err)
 
 	// Create stream, disable encryption-at-rest
 	nonEncryptedStreamName := "fo"
-	nonEncryptedSubject := "fo"
-	err = clientForNonEncryptedStream.CreateStream(context.Background(),
-		nonEncryptedSubject, nonEncryptedStreamName)
+	err = clientForNonEncryptedStream.CreateStream(context.Background(), nonEncryptedStreamName)
 	require.NoError(t, err)
 
 	// Prepare message
@@ -2090,8 +2021,7 @@ func TestDataEncryptionStreamOnError(t *testing.T) {
 
 	// Create stream, enable encryption-at-rest
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Encryption(true))
+	err = client.CreateStream(context.Background(), name, lift.Encryption(true))
 
 	st := status.Convert(err)
 	require.Contains(t, st.Message(), "invalid AES key size")
@@ -2117,7 +2047,7 @@ func TestFetchMetadata(t *testing.T) {
 	defer client.Close()
 
 	// Create a stream with 5 partitions
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(5))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(5))
 	require.NoError(t, err)
 
 	resp, err := client.FetchMetadata(context.Background())
@@ -2183,7 +2113,7 @@ func TestAuthzWithGrantedResource(t *testing.T) {
 
 	stream := "foo"
 	// Create Stream Success
-	err = client.CreateStream(context.Background(), stream, stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Delete Stream Success
@@ -2191,7 +2121,7 @@ func TestAuthzWithGrantedResource(t *testing.T) {
 	require.NoError(t, err)
 
 	// Re-create Stream Success
-	err = client.CreateStream(context.Background(), stream, stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Pause the stream.
@@ -2200,11 +2130,6 @@ func TestAuthzWithGrantedResource(t *testing.T) {
 
 	// Publish a message.
 	_, err = client.Publish(context.Background(), stream, []byte("hello"))
-	require.NoError(t, err)
-
-	// Publish a message using legacy method PublishToSubject
-	_, err = client.PublishToSubject(context.Background(), stream, []byte("hello"),
-		lift.Key([]byte("key")), lift.AckPolicyNone())
 	require.NoError(t, err)
 
 	// Subscribe for message
@@ -2269,7 +2194,7 @@ func TestAuthzWithDeniedResource(t *testing.T) {
 
 	stream := "bar"
 	// Create Stream Success
-	err = client.CreateStream(context.Background(), stream, stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Pause the stream Failed
@@ -2284,11 +2209,6 @@ func TestAuthzWithDeniedResource(t *testing.T) {
 	// And nothing was published.
 	time.Sleep(200 * time.Millisecond)
 	require.Equal(t, int64(-1), s1.metadata.GetPartition(stream, 0).log.NewestOffset())
-
-	// PublishToSubject (legacy) should fail
-	_, err = client.PublishToSubject(context.Background(), stream, []byte("hello"),
-		lift.Key([]byte("key")), lift.AckPolicyNone())
-	require.Contains(t, err.Error(), "The client is not authorized to call")
 
 	// Subscribe failed
 	err = client.Subscribe(context.Background(), stream,

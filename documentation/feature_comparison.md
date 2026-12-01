@@ -25,7 +25,7 @@ a few of these systems.
 | External Coordination |  |  | Apache ZooKeeper | Apache ZooKeeper |
 | Message Replay | ✓ | ✓ | ✓ | ✓ |
 | Message Queueing |  | ✓ |  | ✓ |
-| Wildcard Topic Matching | ✓ | |  | |
+| Wildcard Topic Matching | | |  | |
 | Topic Pausing | ✓ | |  | |
 | Rate Limiting |  | opt-in rate matching | quotas | publish rate limiting |
 | Log Retention | ✓ | ✓ | ✓ | ✓ |

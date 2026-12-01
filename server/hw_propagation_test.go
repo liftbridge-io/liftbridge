@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,7 +48,7 @@ func TestFollowerLearnsHWAdvances(t *testing.T) {
 	client, err := lift.Connect([]string{"localhost:5050"})
 	require.NoError(t, err)
 	defer client.Close()
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo", lift.ReplicationFactor(2)))
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(2)))
 	leader := getPartitionLeader(t, 10*time.Second, "foo", 0, s1, s2)
 	follower := s1
 	if leader == s1 {

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,8 +29,8 @@ func TestFSMSnapshotRestore(t *testing.T) {
 	defer client.Close()
 
 	// Create some streams.
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
-	require.NoError(t, client.CreateStream(context.Background(), "bar", "bar", lift.Partitions(3)))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "bar", lift.Partitions(3)))
 
 	// Force a snapshot.
 	future := s1.getRaft().Snapshot()
@@ -67,15 +67,15 @@ func TestTombstoneStreamsOnRestart(t *testing.T) {
 	defer client.Close()
 
 	// Create some streams.
-	require.NoError(t, client.CreateStream(context.Background(), "foo", "foo"))
-	require.NoError(t, client.CreateStream(context.Background(), "bar", "bar"))
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
+	require.NoError(t, client.CreateStream(context.Background(), "bar"))
 
 	// Delete stream foo.
 	require.NoError(t, client.DeleteStream(context.Background(), "foo"))
 
 	// Delete and then recreate stream bar.
 	require.NoError(t, client.DeleteStream(context.Background(), "bar"))
-	require.NoError(t, client.CreateStream(context.Background(), "bar", "bar"))
+	require.NoError(t, client.CreateStream(context.Background(), "bar"))
 
 	// Publish some messages to bar.
 	for i := 0; i < 2; i++ {

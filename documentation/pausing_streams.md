@@ -28,9 +28,9 @@ request includes a `ResumeAll` flag which indicates if all partitions should be
 resumed when one is published to or only the partition that was published to.
 
 When a partition is paused, the server will step down as leader or follower,
-unsubscribe from the NATS subject, and close the commit log. This means
-replication will stop, messages will not be received on the NATS subject, and
-any file handles associated with the partition will be closed.
+stop receiving published messages for it, and close the commit log. This means
+replication will stop, messages will not be received, and any file handles
+associated with the partition will be closed.
 
 Pausing is maintained across server restarts.
 

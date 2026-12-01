@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -77,7 +77,7 @@ func TestStopWaitsForRaftBeforeClosingStreams(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		client.CreateStream(ctx, "foo", "foo")
+		client.CreateStream(ctx, "foo")
 	}()
 	select {
 	case <-listener.blocked:
@@ -137,7 +137,7 @@ func TestStartStopWithActivityStream(t *testing.T) {
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			// The data dir persists across iterations, so it may exist.
-			if err := client.CreateStream(ctx, "foo", "foo"); err != lift.ErrStreamExists {
+			if err := client.CreateStream(ctx, "foo"); err != lift.ErrStreamExists {
 				require.NoError(t, err)
 			}
 			cancel()
@@ -191,7 +191,7 @@ func TestStopDuringRecovery(t *testing.T) {
 	require.NoError(t, err)
 	for i := 0; i < 30; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		require.NoError(t, client.CreateStream(ctx, "foo", fmt.Sprintf("s%d", i)))
+		require.NoError(t, client.CreateStream(ctx, fmt.Sprintf("s%d", i)))
 		cancel()
 	}
 	client.Close()

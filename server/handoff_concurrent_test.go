@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -26,7 +26,7 @@ func startManyPartitionsCluster(t *testing.T, timeout time.Duration, rf int32) (
 	defer client.Close()
 	for i := 0; i < 18; i++ {
 		name := fmt.Sprintf("many%d", i)
-		require.NoError(t, client.CreateStream(context.Background(), name, name, lift.ReplicationFactor(rf)))
+		require.NoError(t, client.CreateStream(context.Background(), name, lift.ReplicationFactor(rf)))
 		waitForISR(t, 10*time.Second, name, 0, int(rf), servers...)
 	}
 	victim := servers[1]

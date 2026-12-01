@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
-	liftApi "github.com/liftbridge-io/liftbridge-api/v2/go"
+	lift "github.com/liftbridge-io/go-liftbridge/v3"
+	liftApi "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -77,7 +77,7 @@ func TestActivityStreamDeleteStream(t *testing.T) {
 
 	// Create stream.
 	stream := "foo-stream"
-	require.NoError(t, client.CreateStream(context.Background(), "foo", stream))
+	require.NoError(t, client.CreateStream(context.Background(), stream))
 
 	// Delete stream.
 	require.NoError(t, client.DeleteStream(context.Background(), stream))
@@ -137,7 +137,7 @@ func TestActivityStreamPauseStream(t *testing.T) {
 
 	// Create stream.
 	stream := "foo-stream"
-	require.NoError(t, client.CreateStream(context.Background(), "foo", stream))
+	require.NoError(t, client.CreateStream(context.Background(), stream))
 
 	// Pause stream.
 	require.NoError(t, client.PauseStream(context.Background(), stream))
@@ -199,7 +199,7 @@ func TestActivityStreamResumeStream(t *testing.T) {
 
 	// Create stream.
 	stream := "foo-stream"
-	require.NoError(t, client.CreateStream(context.Background(), "foo", stream))
+	require.NoError(t, client.CreateStream(context.Background(), stream))
 
 	// Pause stream.
 	require.NoError(t, client.PauseStream(context.Background(), stream))
@@ -265,7 +265,7 @@ func TestActivityStreamSetStreamReadonly(t *testing.T) {
 
 	// Create stream.
 	stream := "foo-stream"
-	require.NoError(t, client.CreateStream(context.Background(), "foo", stream))
+	require.NoError(t, client.CreateStream(context.Background(), stream))
 
 	// Set stream readonly.
 	require.NoError(t, client.SetStreamReadonly(context.Background(), stream))
@@ -327,7 +327,7 @@ func TestActivityStreamSetStreamReadwrite(t *testing.T) {
 
 	// Create stream.
 	stream := "foo-stream"
-	require.NoError(t, client.CreateStream(context.Background(), "foo", stream))
+	require.NoError(t, client.CreateStream(context.Background(), stream))
 
 	// Set stream readonly.
 	require.NoError(t, client.SetStreamReadonly(context.Background(), stream))
@@ -393,7 +393,7 @@ func TestActivityStreamJoinLeaveConsumerGroup(t *testing.T) {
 
 	// Create stream.
 	stream := "foo-stream"
-	require.NoError(t, client.CreateStream(context.Background(), "foo", stream))
+	require.NoError(t, client.CreateStream(context.Background(), stream))
 
 	var (
 		group     = "my-group"

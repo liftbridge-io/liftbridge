@@ -3,29 +3,23 @@ id: concepts
 title: Concepts
 ---
 
-Liftbridge is a durable stream augmentation for NATS, so it's important to
-have a good grasp of the [key concepts in
-NATS](https://nats-io.github.io/docs/developer/concepts/intro.html). NATS is a
-pub/sub messaging system that centers around the concept of *subjects*. Clients
-publish messages to subjects and receive messages from *subscriptions* to
-subjects.
+Liftbridge is a durable, replicated message log. Clients publish messages to
+*streams* and read them back through *subscriptions*, using the Liftbridge
+gRPC API. This page describes the concepts behind streams, replication, and
+consumption.
 
-> **Note:** NATS now runs inside every Liftbridge node and isn't exposed (see
-> [Clustering](./embedded_nats.md)). Streams still have NATS subjects
-> internally, as described below, but other applications can no longer publish
-> to them, or have Liftbridge capture an existing NATS subject, over NATS
-> directly: everything goes through the Liftbridge API. The subject-based
-> features on this page are being revised accordingly.
+> **Note:** Liftbridge uses NATS internally, as the network layer between its
+> nodes. NATS runs inside every Liftbridge node and clients can't reach it (see
+> [Clustering](./embedded_nats.md)). Clients use the gRPC API only, and streams
+> are identified by name.
 
 ## Streams and Partitions
 
-Fundamentally, Liftbridge is just a consumer of NATS subjects. It receives
-messages received from NATS subjects and records them in a durable log which
-is then exposed to subscribers. Specifically, Liftbridge centers around the
-concept of a *stream*, which is a durable message stream attached to a NATS
-subject. A stream consists of one or more *partitions*, which are ordered,
-replicated, and durably stored on disk and serve as the unit of storage and
-parallelism in Liftbridge.
+A *stream* is a named, durable message log. A stream consists of one or more
+*partitions*, which are ordered, replicated, and durably stored on disk and
+serve as the unit of storage and parallelism in Liftbridge. Clients publish
+messages to a stream partition and subscribe to a stream partition to read
+them.
 
 Liftbridge relies heavily on the filesystem for storing and caching stream
 messages. While disks are generally perceived as slow, they are actually quite
@@ -44,40 +38,39 @@ default namespace is `liftbridge-default`. It can be changed with the
 configuration. Additionally, the full data directory can be overridden with the
 [`data.dir`](./configuration.md#configuration-settings) configuration.
 
-Streams have a few key properties: a subject, which is the corresponding NATS
-subject, a name, which is a human-readable identifier for the stream, and a
-replication factor, which is the number of nodes the stream's partitions should
-be replicated to for redundancy. Optionally, there is a group which is the name
-of a load-balance group for the stream to join. When there are multiple streams
-in the same group, messages will be balanced among them. 
+Streams have a few key properties: a name, which identifies the stream, a
+number of partitions, and a replication factor, which is the number of nodes
+the stream's partitions should be replicated to for redundancy. Streams can
+also override server defaults such as retention, compaction, and encryption
+when they are created.
+
+Stream names are unique within a cluster, ignoring case and Unicode
+normalization (`Orders` can't be created next to `orders`). A name is 1 to 249 bytes of printable characters, with no leading or trailing
+whitespace, and can't contain `/`, `\`, `,`, `<`, `>`, `:`, `"`, `|`, `?`, or
+`*`, end with `.`, be `.` or `..`, or be a Windows device name such as `CON`
+or `NUL` (stream names are directory names on every replica).
 
 > **Use Case Note**
 >
-> The common use case is as follows. A typical subject is the command subject
-> (comparable to a Kafka topic) of the CQRS pattern. The corresponding log
-> created by this subject is the implementation of the event-sourcing pattern.
-> The response of a command being put on a subject is a microservice worker
-> reading that command off the subject and executing the command. Subsequently,
-> the result of this activity is then posted to another subject, perhaps for
-> downstream analytical reporting purposes. This enables the Query in the CQRS
-> pattern. A careful reader saw the above remarks on partitioning, replication
-> factor, redundancy, load-balance groups. These choices will impact this
-> example with microservice workers, since the order of messages and guarantees
-> on replication will be affected by them.
+> A common use case is a command stream (comparable to a topic in other
+> systems) in the CQRS pattern. The log of the command stream is the
+> implementation of the event-sourcing pattern. A microservice worker reads
+> each command from the stream and executes it. The result of this activity is
+> then published to another stream, perhaps for downstream analytical
+> reporting purposes. This enables the Query in the CQRS pattern. The choices
+> of partitioning and replication factor described on this page affect this
+> example, since they determine the order of messages the workers see and the
+> replication guarantees.
 >
 > Refer to these references for further information on
 > [CQRS](https://martinfowler.com/bliki/CQRS.html) and [event
 > sourcing](https://martinfowler.com/eaaDev/EventSourcing.html).
 
-There can be multiple streams attached to the same NATS subject, but stream
-names must be unique within a cluster. 
-
-By default, streams have a single partition. This partition maps directly to
-the stream's NATS subject. If a stream has multiple partitions, each one maps
-to a different NATS subject derived from the stream subject. For example, if a
-stream with three partitions is attached to the subject "foo", the partitions
-will map to the subjects "foo", "foo.1", and "foo.2", respectively. Please note
-the naming convention on these subjects linked to partitions.
+By default, streams have a single partition. A stream with N partitions has
+partitions numbered 0 through N-1. Publishers choose the partition for each
+message, either explicitly or with a partitioning strategy (see
+[Scalability](#scalability)), and subscribers name the stream and partition
+they want to read.
 
 Each partition has its own message log, leader, and set of followers. To reduce
 resource consumption, partitions can be [paused](./pausing_streams.md). Paused
@@ -122,7 +115,7 @@ to the log.
 > one have consumers with different and independent purposes. For example, a
 > reporting consumer could have lower priority when loads are high and an
 > operational consumer have higher priority, resulting in different offsets on
-> the same subject.
+> the same stream.
 >
 > Consequently, different consumers are able to process at their own speed.
 > Also, a paused or starved consumer, potentially a Pod in Kubernetes, like the
@@ -142,40 +135,13 @@ stream's replication factor and replicates the partition to the cluster.
 Once this replication completes, the partition has been created and the
 leader begins processing messages.
 
-As mentioned above, there can exist multiple streams attached to the same NATS
-subject or even subjects that are semantically equivalent e.g. "foo.bar" and
-"foo.*". Each of these streams will receive a copy of the message as NATS
-handles this fan-out.
-
-> **Use Case Note**
->
-> Since multiple streams can be attached to the same subject or overlapping
-> subjects, this lends itself to creating streams on the same data for
-> different purposes or use cases where there might be different operational
-> concerns.
->
-> An example of this might be creating a stream attached to the subject
-> `request.*` which acts as an audit log of all operations. Other streams would
-> then be attached to more granular subjects used to perform the actual
-> operations, such as `request.temperature`, `request.humidity`, and
-> `request.precipitation`.
-
-With this in mind, we can scale linearly by adding more nodes to the Liftbridge
-cluster and creating more streams which will be distributed amongst the
-cluster members. This has the advantage that we don't need to worry about
-partitioning so long as NATS is able to withstand the load. The downside of
-this is that it results in redundant processing of messages. Consumers of each
-stream are all processing the same set of messages. The other issue is because
-each stream is independent of each other, they have separate guarantees.
-Separate leaders/followers, separate ISRs, and separate acking means the logs
-for each stream are not guaranteed to be identical, even though they are bound
-to the same NATS subject.
-
-To accommodate this, streams are partitioned. By default, a stream consists of
-just a single partition, but multiple partitions can be created for increased
-parallelism. Messages can then be delivered to partitions based on their key,
-in a round-robin fashion, randomly, or with some other partitioning strategy
-on the client. 
+Streams are partitioned to scale. By default, a stream consists of just a
+single partition, but multiple partitions can be created for increased
+parallelism. Since partitions are distributed among the cluster members, we can
+scale by adding more nodes to the Liftbridge cluster and creating more streams
+and partitions. Publishers map each message to a partition by a hash of its
+key, in a round-robin fashion, by choosing the partition explicitly, or with
+another partitioning strategy implemented in the client.
 
 > **Architect's Note**
 >
@@ -199,24 +165,6 @@ on the client.
 > of clickstream events for a website. To scale this system, we could partition
 > the stream by user id which would allow us to distribute load across the
 > cluster while retaining event ordering per user.
-
-Additionally, streams can join a named load-balance group, which load balances
-messages on a NATS subject amongst the streams in the group. Load-balance
-groups do not affect message delivery to other streams not participating in
-the group. Load-balance groups are for distributing messages from a subject
-amongst a group of streams.
-
-> **Architect's Note**
->
-> Note that the intent of load-balance groups could also be achieved using a
-> partitioned stream with a random or round-robin partitioning strategy.
-> However, partitioning assumes a user has already "bought in" to Liftbridge
-> streams as an architectural component. But imagine a case where there is a
-> pre-existing NATS subject that Liftbridge-agnostic services are already
-> publishing to, and we want to turn that NATS subject into a durable log that
-> Liftbridge-aware services can consume. We could attach a single stream to the
-> subject, but if it's high volume, we might need a load-balance group to
-> distribute the load across a set of streams.
 
 Partition replicas in Liftbridge primarily serve as a mechanism for high
 availability by providing redundancy of stream data. By default, reads go
@@ -262,31 +210,33 @@ shrinks too far, there is a risk of being unable to elect a new leader.
 
 ### Acknowledgement
 
-Acknowledgements are an opt-in mechanism to guarantee message delivery. If a
-[message envelope](#message-envelope) has an `AckInbox`, Liftbridge will send
-an ack to this NATS inbox once the message has been committed. This is used to
-ensure at-least-once delivery.
+Acknowledgements (acks) are how a publisher learns that a message was stored.
+Each published message carries an *ack policy*:
 
-Messages can also have an optional `CorrelationId`, which is a user-defined
-value which is also set on the server ack to correlate it to a published
-message.
+- `LEADER` (the default): the ack is sent once the partition leader has
+  written the message to its log.
+- `ALL`: the ack is sent once the message has been committed, i.e. written by
+  all members of the partition's ISR.
+- `NONE`: no ack is sent.
 
-There are a couple of things to be aware of with message acknowledgements.
-First, if the publisher doesn't care about ensuring its message is stored, it
-need not set an `AckInbox`. Second, because there are potentially multiple
-(or no) streams attached to a NATS subject (and creation of streams is
-dynamic), it's not possible for the publisher to know how many acks to expect.
-This is a trade-off we make for enabling subject fan-out and wildcards while
-remaining scalable and fast. We make the assertion that if guaranteed delivery
-is important, the publisher should be responsible for determining the
-destination streams a priori. This allows attaching streams to a subject for
-use cases that do not require strong guarantees without the publisher having to
-be aware. Note that this might be an area for future improvement to increase
-usability. However, this is akin to other similar systems, like Kafka, where
-you must first create a topic and then you publish to that topic.
+See [Ack Policy](./ha_and_consistency_configuration.md#ack-policy) for how the
+ack policy interacts with replication. The ack comes back on the same gRPC call that published the message: the
+response to a `Publish` request, or a response on the `PublishAsync` stream.
+An ack identifies the stream, partition, and offset the message was written
+to, along with the reception and commit timestamps. Waiting for acks is how a
+publisher gets at-least-once delivery.
 
+A publish request can also carry an optional correlation ID, a user-defined
+value that the server returns in the response, and in its ack, to correlate it
+with the published message. This matters with `PublishAsync`, where many
+messages are in flight on one connection and responses can't be matched by
+order alone.
 
-> **Use Case Note** 
+Because a message is always published to one stream partition, there is at
+most one ack per message. A publish to a stream or partition that doesn't exist
+fails with an error instead of being dropped.
+
+> **Use Case Note**
 >
 > A common use case for a producer not caring if the ack is returned or not
 > is an IoT device or sensor. This means that for the sensor, it is not
@@ -298,11 +248,18 @@ you must first create a topic and then you publish to that topic.
 ### Subscription
 
 Subscriptions are how Liftbridge streams are consumed. A client subscribes to a
-stream partition and specifies a starting offset to begin consuming from. At
-this point, the server creates an ephemeral data stream for the client and
-begins sending messages to it. Once it consumes up to the end of the log, the
-server will wait for more messages to be published until the subscription is
-closed by the client.
+stream partition, identified by the stream name and partition number, and
+specifies where to begin consuming: new messages only, the earliest or latest
+message, a given offset, or a given timestamp. At this point, the server
+creates an ephemeral data stream for the client and begins sending messages to
+it. Once it consumes up to the end of the log, the server will wait for more
+messages to be published until the subscription is closed by the client. A
+subscription can instead stop at a given offset, timestamp, or the latest
+message.
+
+By default, a subscription is served by the partition leader. A client can opt
+in to reading from a random member of the partition's ISR instead. Either way,
+only committed messages are sent to subscribers.
 
 Subscriptions are not stateful objects. When a subscription is created, there
 is no bookkeeping done by the server, aside from the in-memory objects tied to
@@ -329,7 +286,7 @@ size-based. This, for example, allows semantics like "retain messages for 24
 hours", "retain 100GB worth of messages", or "retain 1,000,000 messages".
 
 Additionally, Liftbridge supports log *compaction*. Publishers can, optionally,
-set a *key* on a [message envelope](#message-envelope). A stream can be
+set a *key* on a message when they publish it. A stream can be
 configured to compact by key. In this case, it retains only the last message
 for each unique key. Messages that do not have a key are always retained.
 
@@ -410,14 +367,16 @@ partitions](#streams-and-partitions).
 > [Configuring for Scalability](./scalability_configuration.md#scaling-the-control-plane) for
 > more information.
 
-## Message Envelope
+## Messages
 
-Liftbridge extends NATS by allowing regular NATS messages to flow into durable
-streams. This can be completely transparent to publishers. However, it also
-allows publishers to *enhance* messages by providing additional metadata and
-serializing their messages into [*envelopes*](./envelope_protocol.md). An
-envelope allows publishers to set things like the `AckInbox`, `Key`, `Headers`,
-and other pieces of metadata.
+A message consists of an opaque value (the payload) and, optionally, a key and
+a set of headers (key-value pairs with opaque values). Publishers set these on
+the publish request. The key is used for partitioning by key and for
+[compaction](#stream-retention-and-compaction).
+
+When a message is read from a stream, the server also returns its offset in the
+partition, the time the server received it, and the stream and partition it
+was read from.
 
 ## Concurrency Control
 Streams support control concurrency publishes. This is achieved by sending `ExpectedOffset`

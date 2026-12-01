@@ -19,7 +19,7 @@ import (
 
 	"github.com/casbin/casbin/v2"
 	"github.com/hashicorp/raft"
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	gnatsd "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
@@ -1081,18 +1081,6 @@ func (s *Server) getPartitionNotificationInbox(id string) string {
 // the cluster namespace.
 func (s *Server) getAckInbox() string {
 	return fmt.Sprintf("%s.ack.%s", s.config.Clustering.Namespace, nuid.Next())
-}
-
-// getActivityStreamSubject returns the NATS subject used for publishing
-// activity stream events.
-func (s *Server) getActivityStreamSubject() string {
-	return fmt.Sprintf("%s.activity", s.config.Clustering.Namespace)
-}
-
-// getCursorStreamSubject returns the NATS subject used for storing consumer
-// partition cursors.
-func (s *Server) getCursorStreamSubject() string {
-	return fmt.Sprintf("%s.cursors", s.config.Clustering.Namespace)
 }
 
 // startGoroutine starts a goroutine which is managed by the server. This adds

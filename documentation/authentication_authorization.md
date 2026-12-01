@@ -118,7 +118,6 @@ p, client1, foo, CreateStream
 p, client1, foo, DeleteStream
 p, client1, foo, PauseStream
 p, client1, foo, Subscribe
-p, client1, foo, PublishToSubject
 p, client1, foo, Publish
 p, client1, foo, SetStreamReadonly
 p, client1, foo, FetchPartitionMetadata
@@ -142,20 +141,17 @@ In this example, `client1` is authorized to perform a set of actions on stream
 - A denied call returns the gRPC status `PermissionDenied`; a certificate with
   an empty common name gets `Unauthenticated`.
 - Every client needs `FetchMetadata` on `*`, which lists all streams, their
-  subjects and partitions, and any group's coordinator: names aren't secret.
+  partitions, and any group's coordinator: names aren't secret.
   Subscribing to `__cursors` shows every group's committed positions, and
   `__activity` shows stream and group events; grant `Subscribe` on them only
   to clients that should see that.
 
-### Stream subjects
+### Streams and NATS
 
-Each stream is attached to a NATS subject. Subjects in the cluster's internal
-namespace (`<clustering.namespace>.`, `liftbridge-default.` by default) are
-reserved: no stream, `PublishToSubject` call or ack inbox may use them. With
-authorization enabled, a stream's subject must also be literal (no `*` or `>`
-wildcards) and not used by another stream, and a client-chosen ack inbox may
-not be another stream's subject: permissions are granted per stream name, and
-a stream sharing another's subject would read and write its messages.
+Streams are identified by name only, and permissions are granted per stream
+name. NATS is internal to Liftbridge: clients can't publish to it or choose
+the subjects streams use, so the only way to read or write a stream is
+through the permissions above.
 - `policy.csv` is the local file to store authorization policy. A corrupted file may result in API fails to server requests (due to policy configuration errors), or API crashes ( if the `policy.csv` is totally corrupted).
 
 ### Consumer groups

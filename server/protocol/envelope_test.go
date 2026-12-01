@@ -4,29 +4,27 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
-	"time"
 
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge-api/v3/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
 // Ensure we can marshal a message and then unmarshal it.
 func TestMarshalUnmarshalPublish(t *testing.T) {
-	msg := &client.Message{
-		Offset:       42,
-		Key:          []byte("foo"),
-		Value:        []byte("hello"),
-		Timestamp:    time.Now().UnixNano(),
-		Stream:       "foo",
-		Subject:      "foo",
-		ReplySubject: "reply",
+	msg := &PublishedMessage{
+		Key:       []byte("foo"),
+		Value:     []byte("hello"),
+		Stream:    "foo",
+		Partition: 2,
 		Headers: map[string][]byte{
 			"foo": []byte("bar"),
 			"baz": []byte("qux"),
 		},
-		AckInbox:      "ack",
-		CorrelationId: "123",
+		AckInbox:       "ack",
+		CorrelationId:  "123",
+		AckPolicy:      int32(client.AckPolicy_ALL),
+		ExpectedOffset: 42,
 	}
 
 	envelope, err := MarshalPublish(msg)
@@ -35,7 +33,15 @@ func TestMarshalUnmarshalPublish(t *testing.T) {
 	unmarshaled, err := UnmarshalPublish(envelope)
 	require.NoError(t, err)
 
-	require.True(t, proto.Equal(msg, unmarshaled))
+	require.Equal(t, msg.Key, unmarshaled.Key)
+	require.Equal(t, msg.Value, unmarshaled.Value)
+	require.Equal(t, msg.Stream, unmarshaled.Stream)
+	require.Equal(t, msg.Partition, unmarshaled.Partition)
+	require.Equal(t, msg.Headers, unmarshaled.Headers)
+	require.Equal(t, msg.AckInbox, unmarshaled.AckInbox)
+	require.Equal(t, msg.CorrelationId, unmarshaled.CorrelationId)
+	require.Equal(t, msg.AckPolicy, unmarshaled.AckPolicy)
+	require.Equal(t, msg.ExpectedOffset, unmarshaled.ExpectedOffset)
 }
 
 // Ensure we can marshal an ack and then unmarshal it.
@@ -43,10 +49,8 @@ func TestMarshalUnmarshalAck(t *testing.T) {
 	ack := &client.Ack{
 		Offset:             42,
 		Stream:             "foo",
-		MsgSubject:         "foo",
-		AckInbox:           "ack",
+		Partition:          1,
 		CorrelationId:      "123",
-		PartitionSubject:   "foo.1",
 		ReceptionTimestamp: 43,
 		CommitTimestamp:    44,
 	}
@@ -283,7 +287,7 @@ func TestUnmarshalEnvelopeUnexpectedMagicNumber(t *testing.T) {
 // Ensure unmarshalEnvelope returns an error if the protocol version is
 // unknown.
 func TestUnmarshalEnvelopeUnexpectedProtoVersion(t *testing.T) {
-	msg, err := MarshalPublish(new(client.Message))
+	msg, err := MarshalPublish(new(PublishedMessage))
 	require.NoError(t, err)
 	msg[4] = 0x01
 	_, err = UnmarshalPublish(msg)
@@ -293,7 +297,7 @@ func TestUnmarshalEnvelopeUnexpectedProtoVersion(t *testing.T) {
 // Ensure unmarshalEnvelope returns an error if the CRC flag is set but no CRC
 // is present.
 func TestUnmarshalEnvelopeMissingCRC(t *testing.T) {
-	msg, err := MarshalPublish(new(client.Message))
+	msg, err := MarshalPublish(new(PublishedMessage))
 	require.NoError(t, err)
 	msg[6] = setBit(msg[6], 0)
 	_, err = UnmarshalPublish(msg)
@@ -303,7 +307,7 @@ func TestUnmarshalEnvelopeMissingCRC(t *testing.T) {
 // Ensure unmarshalEnvelope returns an error if the CRC flag is set but the CRC
 // doesn't match the expected CRC.
 func TestUnmarshalEnvelopeMismatchedCRC(t *testing.T) {
-	msg, err := MarshalPublish(new(client.Message))
+	msg, err := MarshalPublish(new(PublishedMessage))
 	require.NoError(t, err)
 	msg[6] = setBit(msg[6], 0)
 	buf := make([]byte, len(msg)+4)
@@ -318,7 +322,7 @@ func TestUnmarshalEnvelopeMismatchedCRC(t *testing.T) {
 // Ensure unmarshalEnvelope returns an error if the envelope's MsgType doesn't
 // match the expected type.
 func TestUnmarshalEnvelopeMismatchedType(t *testing.T) {
-	msg, err := MarshalPublish(new(client.Message))
+	msg, err := MarshalPublish(new(PublishedMessage))
 	require.NoError(t, err)
 	_, err = UnmarshalAck(msg)
 	require.Error(t, err)
@@ -400,4 +404,30 @@ func TestWriteReplicationResponseHeader(t *testing.T) {
 	require.Equal(t, byte(0x00), data[6])
 	// Check message type (msgTypeReplicationResponse = 3)
 	require.Equal(t, byte(3), data[7])
+}
+
+// A header length past the end of the data is an error, not a panic.
+func TestUnmarshalEnvelopeBadHeaderLen(t *testing.T) {
+	msg, err := MarshalPublish(new(PublishedMessage))
+	require.NoError(t, err)
+	for _, headerLen := range []byte{0, 7, 200} {
+		buf := append([]byte(nil), msg[:envelopeMinHeaderLen]...)
+		buf[5] = headerLen
+		_, err = UnmarshalPublish(buf)
+		require.Error(t, err, headerLen)
+	}
+}
+
+// Publishes from pre-v3 nodes (MsgType 0, a client Message) are rejected, and
+// v3 publishes use a MsgType pre-v3 nodes don't parse as a publish.
+func TestUnmarshalPublishRejectsV2(t *testing.T) {
+	v2, err := marshalEnvelope(&PublishedMessage{Stream: "foo", Value: []byte("v")}, msgTypePublishV2)
+	require.NoError(t, err)
+	_, err = UnmarshalPublish(v2)
+	require.Error(t, err)
+
+	v3, err := MarshalPublish(&PublishedMessage{Stream: "foo"})
+	require.NoError(t, err)
+	require.NotEqual(t, byte(msgTypePublishV2), v3[7])
+	require.Equal(t, byte(15), v3[7])
 }

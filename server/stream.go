@@ -57,8 +57,7 @@ func applyReservedStreamOverrides(s *stream, config *Config) {
 func (s *stream) String() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return fmt.Sprintf("[name=%s, subject=%s, partitions=%d]",
-		s.name, s.subject, len(s.partitions))
+	return fmt.Sprintf("[name=%s, partitions=%d]", s.name, len(s.partitions))
 }
 
 // GetName returns the stream's globally unique name.

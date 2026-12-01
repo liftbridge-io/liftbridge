@@ -26,7 +26,7 @@ follows:
    `LeaderEpoch` and the offset of the first message for the epoch used for
    recovery purposes described below.
 1. The nodes participating in the partition initialize it, and the leader
-   subscribes to the NATS subject.
+   subscribes to the partition's internal NATS subject.
 1. The leader initializes the high watermark (`HW`) to -1. This is the offset of
    the last committed message in the partition (-1 meaning, initially, no
    messages are committed).
@@ -122,8 +122,9 @@ by the maintainers of Kafka.
 ## Replication RPC Protocol
 
 Replication RPCs are made over internal NATS subjects. Replication requests for
-a partition are sent to `<namespace>.<stream>.<partition>.replicate` which is a
-subject the partition leader subscribes to. Request and response payloads are
+a partition are sent to `<namespace>.repl.<stream token>.<partition>` which is a
+subject the partition leader subscribes to. (The stream token is the stream
+name encoded as a single NATS subject token: lowercase base32, no padding.) Request and response payloads are
 prefixed with the [Liftbridge envelope header](./envelope_protocol.md). The
 request data is a [protobuf](https://github.com/liftbridge-io/liftbridge/blob/8bee0478da97711dc2a8e1fdae8b2d2e3086c756/server/proto/internal.proto#L87-L90)
 containing the ID of the follower and the offset they want to begin fetching
@@ -148,7 +149,7 @@ envelope header.
 
 The `LeaderEpoch` offset requests also use internal NATS subjects similar to
 replication RPCs. These requests are sent to
-`<namespace>.<stream>.<partition>.offset`. The request and response both use a
+`<namespace>.offset.<stream token>.<partition>`. The request and response both use a
 [protobuf](https://github.com/liftbridge-io/liftbridge/blob/8bee0478da97711dc2a8e1fdae8b2d2e3086c756/server/proto/internal.proto#L92-L98)
 containing the `LeaderEpoch` and offset, respectively. Like replication,
 responses are sent to a random reply subject included on the NATS request
