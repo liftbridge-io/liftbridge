@@ -328,6 +328,12 @@ func (m *mockAPI) SetupMockPublishAsyncError(err error) {
 	m.publishAsyncErr = err
 }
 
+func (m *mockAPI) SetupMockLeaveConsumerGroupError(err error) {
+	m.mu.Lock()
+	m.leaveConsumerGroupErr = err
+	m.mu.Unlock()
+}
+
 func (m *mockAPI) SetupMockSubscribeError(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

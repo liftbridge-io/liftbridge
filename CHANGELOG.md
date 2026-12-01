@@ -167,6 +167,22 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **Go client consumer groups (#539).**
+  - **Lost offsets:** a message delivered just as a subscription started
+    could have its offset dropped, and a replaced subscription's stream could
+    move the new one's offset back. Offsets are now recorded on the
+    subscription itself, which is stored before its stream starts.
+  - **`Close` hung:** calling `Close` from a handler, or when leaving the
+    group failed, could hang or leave the consumer open. Now `Close` doesn't
+    wait for handler calls, admits none once it starts, and closes the
+    consumer even if leaving fails (returning the error).
+  - **Cancelled `Subscribe`:** a consumer whose `Subscribe` context was
+    cancelled stayed half alive and couldn't subscribe again. Cancelling now
+    leaves the group (one rebalance) and allows a new `Subscribe`.
+  - **Stalled partitions:** a partition whose subscription ended (paused,
+    readonly, or no leader for longer than `ResubscribeWaitTime`) was never
+    consumed again until the group changed. It's now subscribed to again at
+    the next assignment check.
 - **`FetchMetadata` hung while a cluster member was down (#536).** It waited
   for the down member until the caller's deadline, then failed, and served
   a stale list for up to `metadata.cache.max.age`. It now:

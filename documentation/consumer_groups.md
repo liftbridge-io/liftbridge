@@ -37,6 +37,27 @@ partition is assigned to only one consumer in the group such that partitions
 are balanced amongst the group members. In order to have multiple consumers
 consuming the same partitions, separate groups should be used.
 
+## Leaving a Group
+
+A consumer leaves its group, and the coordinator reassigns its partitions,
+when it's closed or when the context passed to its `Subscribe` is cancelled:
+
+- **What happens on leaving.** No handler call is admitted after that point,
+  though a call already running may finish. The consumer then stops
+  consuming, commits the positions it has consumed (with automatic
+  checkpointing), and leaves.
+- **Redelivery.** A message whose handler call was still running is delivered
+  again to the group.
+- **Subscribing again.** After a cancel, the consumer can call `Subscribe` again
+  and rejoin. After `Close`, it can't.
+- **Calling `Close` from a handler** is allowed.
+- **If leaving fails** (the coordinator is unreachable), `Close` still closes
+  the consumer and returns the error. The coordinator then removes the
+  consumer once it stops hearing from it.
+
+A partition whose subscription ends with an error (the partition was paused,
+for example) is subscribed to again at the consumer's next assignment check.
+
 ## Use Cases
 
 Below are a few patterns that can be implemented using consumer groups.
