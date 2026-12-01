@@ -169,6 +169,9 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 ### Bug Fixes
 - **PublishAsync counted a message that failed to publish as in flight**, so
   closing the stream waited for an ack that couldn't come (#525).
+- **SIGHUP during startup raced with the authorization enforcer being set**:
+  signal handling starts before the API server, and the SIGHUP handler read
+  the enforcer the API server assigns without synchronization (#527).
 - **Cursors and the activity stream with authorization enabled**: the
   server's own writes went through client authorization, so the activity
   stream failed and cursors needed a `Publish` permission on `__cursors`.

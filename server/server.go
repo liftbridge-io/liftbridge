@@ -64,6 +64,15 @@ type authzEnforcer struct {
 	authzLock sync.RWMutex
 }
 
+// getAuthzEnforcer returns the authorization enforcer, or nil if authorization
+// is not enabled or the API server has not set it up yet. Signal handling
+// starts before the API server, so the SIGHUP handler must use this.
+func (s *Server) getAuthzEnforcer() *authzEnforcer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.authzEnforcer
+}
+
 // Server is the main Liftbridge object. Create it by calling New or
 // RunServerWithConfig.
 type Server struct {
@@ -103,7 +112,7 @@ type Server struct {
 	cursors            *cursorManager
 	raftLogListenersMu sync.RWMutex
 	raftLogListeners   []RaftLogListener
-	authzEnforcer      *authzEnforcer
+	authzEnforcer      *authzEnforcer // Guarded by mu
 	telemetry          *telemetry.Collector
 }
 
@@ -675,7 +684,9 @@ func (s *Server) startAPIServer() error {
 				return errors.Wrap(err, "failed to load authorization permissions")
 			}
 
+			s.mu.Lock()
 			s.authzEnforcer = &authzEnforcer{enforcer: policyEnforcer}
+			s.mu.Unlock()
 		}
 
 		creds := credentials.NewTLS(&config)
