@@ -976,7 +976,21 @@ func (c *client) doResilientRPC(ctx context.Context, rpc func(client proto.APICl
 	for i := 0; i < 10; i++ {
 		client, err = c.brokers.ChooseBroker(c.opts.ServerSelection)
 		if err != nil {
-			return
+			// No server is up: wait for one, within ctx (at most
+			// defaultConnectTimeout when ctx has no deadline).
+			waitCtx := ctx
+			if _, ok := ctx.Deadline(); !ok {
+				var cancel context.CancelFunc
+				waitCtx, cancel = context.WithTimeout(ctx, defaultConnectTimeout)
+				err = c.brokers.waitUp(waitCtx)
+				cancel()
+			} else {
+				err = c.brokers.waitUp(waitCtx)
+			}
+			if err != nil {
+				return
+			}
+			continue
 		}
 		if err = rpc(client); status.Code(err) == codes.Unavailable {
 			sleepContext(ctx, 50*time.Millisecond)
@@ -1475,11 +1489,20 @@ another language should provide the same behavior:
   default, `KeepaliveInterval`) and is dropped if a ping isn't answered within
   5s. That's how a frozen server, or one behind a broken network, is detected.
   Servers accept pings every 5 seconds or more.
-- **The client refreshes its metadata on its own.** It refreshes every 30s
-  (`MetadataRefreshInterval`) and, at most once a second, when a server goes
-  down or comes back. Servers the metadata no longer lists are closed; new
-  ones are connected. The metadata only lists servers the answering server
-  can reach. The bootstrap addresses are always kept.
+- **The client refreshes its list of servers on its own.** It refreshes every
+  30s (`MetadataRefreshInterval`) and, at most once a second, when a known
+  server goes down or comes back.
+  - Servers the metadata no longer lists are closed and new ones are
+    connected.
+  - The metadata only lists servers the answering server can reach, so a
+    server that was down drops off the list. It's used again after the next
+    periodic refresh once it's back; with the periodic refresh off, only
+    after a lookup refreshes the metadata.
+  - The bootstrap addresses are always kept connected. They're used for
+    publishes only when none of the listed servers is up.
+  - Refreshes are serialized, so an older one can't overwrite a newer one.
+  - The periodic refresh fetches only the servers; streams are fetched when
+    a lookup needs them.
 - **Locking.** Never hold a lock that ack delivery needs while waiting for an
   owner goroutine to stop (see [Close Implementation](#close-implementation)).
   Publish to a hashring snapshot that's read without locks, and rebuild it
@@ -1708,10 +1731,9 @@ While metadata should be cached internally to minimize RPCs, the public
 Implementations may choose to provide an option for using the cached metadata.
 Internally, calls such as `Subscribe` should attempt to use the cached metadata
 and refresh it if it appears to be stale, e.g. because the server is no longer
-the partition leader. It may also be prudent for clients to periodically
-refresh metadata irrespective of these types of errors, perhaps with a
-configurable interval. However, the Go client does not currently implement
-this.
+the partition leader. Clients should also refresh the list of servers
+periodically, irrespective of these types of errors: the Go client does every
+`MetadataRefreshInterval` (30s by default), fetching only the servers.
 
 ### FetchPartitionMetadata Implementation
 

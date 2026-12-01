@@ -209,8 +209,9 @@ The client keeps publishing when a server goes away:
 - **Connections:** they reconnect on their own.
 - **Keepalive:** pings (every 10s, `KeepaliveInterval`) detect a server that
   stops answering without closing its connection.
-- **Metadata:** refreshed every 30s (`MetadataRefreshInterval`) and when a
-  server goes down or comes back.
+- **Server list:** refreshed every 30s (`MetadataRefreshInterval`) and when a
+  known server goes down or comes back. A server that dropped off the list
+  while down is used again after the next refresh.
 
 A publish can still fail during a failure, and the caller decides whether to
 retry:

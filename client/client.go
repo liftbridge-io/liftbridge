@@ -593,6 +593,7 @@ type client struct {
 	dialOpts    []grpc.DialOption
 	closed      chan struct{}
 	refresh     chan struct{} // asks the refresher for a metadata refresh
+	refreshMu   sync.Mutex    // serializes metadata refreshes (applied in order)
 }
 
 // Configuration to let the client knows which server it should connect to
@@ -657,14 +658,16 @@ type ClientOptions struct {
 	// KeepaliveInterval is how often the client pings a connection with no
 	// activity, to detect a broker that stopped answering (a frozen process,
 	// a network partition): it's dropped if a ping isn't answered within 5
-	// seconds. 0 disables it. Defaults to 10 seconds, the minimum gRPC
-	// allows; servers accept pings every 5 seconds or more.
+	// seconds. 0 disables it. Defaults to 10 seconds, the minimum gRPC allows
+	// (smaller values are raised to 10 seconds); servers accept pings every 5
+	// seconds or more.
 	KeepaliveInterval time.Duration
 
-	// MetadataRefreshInterval is how often the client refreshes its cluster
-	// metadata (brokers and the streams it knows) on its own. 0 disables
-	// it. It also refreshes, at most once a second, when a broker goes down
-	// or comes back. Defaults to 30 seconds.
+	// MetadataRefreshInterval is how often the client refreshes its list of
+	// brokers on its own, which is how a broker that left the list (it was
+	// down) is used again once it's back. 0 disables it. It also refreshes,
+	// at most once a second, when a known broker goes down or comes back.
+	// Defaults to 30 seconds.
 	MetadataRefreshInterval time.Duration
 }
 
@@ -723,13 +726,13 @@ func (o ClientOptions) ConnectCtx(ctx context.Context) (Client, error) {
 		closed:      make(chan struct{}),
 		refresh:     make(chan struct{}, 1),
 	}
-	c.brokers = newBrokers(opts, c.ackReceived, c.streamFailed, c.requestRefresh)
+	c.brokers = newBrokers(opts, o.Brokers, c.ackReceived, c.streamFailed, c.requestRefresh)
 	c.brokers.probeLatency = o.ServerSelection == Latency
 	c.metadata = newMetadataCache(o.Brokers, c.doResilientRPC)
 
 	// Connections are made in the background and outlive ctx: it only bounds
 	// the wait for the first broker and the first metadata.
-	if err := c.brokers.Update(o.Brokers); err != nil {
+	if err := c.brokers.Update(nil); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -740,11 +743,12 @@ func (o ClientOptions) ConnectCtx(ctx context.Context) (Client, error) {
 		defer cancel()
 	}
 	if err := c.brokers.waitUp(waitCtx); err != nil {
-		connErr := c.brokers.connectError()
-		c.Close()
 		if ctx.Err() != nil {
+			c.Close()
 			return nil, ctx.Err()
 		}
+		connErr := c.brokers.connectError()
+		c.Close()
 		if connErr != nil {
 			return nil, connErr
 		}
@@ -1427,28 +1431,25 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 	}
 
 	// Send through the broker the stream partition hashes to; if it's down,
-	// through the next one (any broker accepts any publish). Waiting for a
-	// broker to be up is bounded by AckWaitTime when ctx has no deadline.
-	pickCtx := ctx
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		pickCtx, cancel = context.WithTimeout(ctx, c.opts.AckWaitTime)
-		defer cancel()
-	}
-	var exclude map[string]bool
+	// through the next one (any broker accepts any publish). With none up,
+	// wait within ctx, or AckWaitTime if ctx has no deadline.
+	var exclude map[*broker]uint64
 	for i := 0; i < 5; i++ {
-		broker, e := c.brokers.pick(pickCtx, streamName, req.Partition, exclude)
+		b, e := c.brokers.pick(ctx, streamName, req.Partition, exclude, c.opts.AckWaitTime)
 		if e != nil {
 			err = e
 			break
 		}
-		var tag func(uint64)
-		if ackHandler != nil {
-			tag = func(gen uint64) { c.tagAckContext(req.CorrelationId, broker, gen) }
-		}
-		e = broker.send(ctx, req, tag)
+		gen, e := b.send(ctx, req)
 		if e == nil {
 			if ackHandler != nil {
+				// Tag only once sent: a send that fails must not be failed
+				// again by its stream's end. If the stream already ended,
+				// its failure may have missed this publish: fail it now.
+				c.tagAckContext(req.CorrelationId, b, gen)
+				if !b.isCurrent(gen) {
+					go c.streamFailed(b, gen)
+				}
 				c.startAckTimeout(req.CorrelationId, time.Until(ackDeadline))
 			}
 			return nil
@@ -1456,9 +1457,9 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 		err = e
 		if e == errBrokerDown || e == io.EOF || status.Code(e) == codes.Unavailable {
 			if exclude == nil {
-				exclude = make(map[string]bool)
+				exclude = make(map[*broker]uint64)
 			}
-			exclude[broker.addr] = true
+			exclude[b] = gen
 			continue
 		}
 		if status.Code(e) == codes.FailedPrecondition {
@@ -1470,7 +1471,7 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 	// The send failed: the caller gets the error, so the handler must never
 	// be called for this message (not even by the ack timeout).
 	c.removeAckContext(req.CorrelationId)
-	if err == errBrokerDown {
+	if err == errBrokerDown || err == io.EOF {
 		err = ErrNoBrokers
 	}
 	return err
@@ -1508,23 +1509,21 @@ func (c *client) streamFailed(broker *broker, gen uint64) {
 	}
 }
 
-// refreshKnownMetadata refreshes the brokers and the streams the client
-// already knows (all streams if it knows none), for the background refresher:
-// a cluster with many streams isn't sent in full every interval. Lookups of a
-// stream the client doesn't know refresh everything (updateMetadata).
-func (c *client) refreshKnownMetadata(ctx context.Context) {
-	var streams []string
-	for _, stream := range c.metadata.get().Streams() {
-		streams = append(streams, stream.Name())
-	}
-	metadata, err := c.metadata.update(ctx, streams, nil, true)
+// refreshBrokers refreshes the set of brokers only, for the background
+// refresher: the streams are refreshed when a lookup needs them
+// (updateMetadata), so a cluster with many streams isn't sent every interval.
+func (c *client) refreshBrokers(ctx context.Context) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	metadata, err := c.metadata.updateBrokers(ctx)
 	if err != nil {
 		return
 	}
-	if err := c.brokers.Update(c.metadata.getAddrs()); err != nil {
+	if err := c.brokers.Update(c.metadata.getMetadataAddrs()); err != nil {
 		return
 	}
 	c.brokers.setPartitionCounts(metadata)
+	c.brokers.measureLatencies()
 }
 
 // requestRefresh asks the refresher for a metadata refresh (a broker went up
@@ -1545,7 +1544,13 @@ func (c *client) refreshLoop() {
 		defer ticker.Stop()
 		tick = ticker.C
 	}
-	var last time.Time
+	// Connect just fetched the metadata: drop refresh requests made while
+	// connecting (brokers coming up).
+	select {
+	case <-c.refresh:
+	default:
+	}
+	last := time.Now()
 	for {
 		select {
 		case <-c.closed:
@@ -1562,7 +1567,7 @@ func (c *client) refreshLoop() {
 		}
 		last = time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
-		c.refreshKnownMetadata(ctx)
+		c.refreshBrokers(ctx)
 		cancel()
 	}
 }
@@ -2032,7 +2037,7 @@ func resubscribeBackoff(quickFailures int) time.Duration {
 
 // getAPIClient returns the API client for the given partition.
 func (c *client) getAPIClientForPartition(stream string, partition int32, readISRReplica bool) (proto.APIClient, error) {
-	addr, err := c.metadata.getAddrForPartition(stream, partition, readISRReplica)
+	addr, err := c.metadata.getAddrForPartition(stream, partition, readISRReplica, c.brokers.isUp)
 	if err != nil {
 		return nil, err
 	}
@@ -2062,10 +2067,12 @@ func (c *client) updateMetadata(ctx context.Context) (*Metadata, error) {
 		metadata *Metadata
 		err      error
 	)
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
 	if metadata, err = c.metadata.update(ctx, nil, nil, true); err != nil {
 		return nil, err
 	}
-	if err = c.brokers.Update(c.metadata.getAddrs()); err != nil {
+	if err = c.brokers.Update(c.metadata.getMetadataAddrs()); err != nil {
 		return nil, err
 	}
 	c.brokers.setPartitionCounts(metadata)

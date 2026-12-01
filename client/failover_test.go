@@ -48,7 +48,7 @@ func TestMetadataWithUnlistedBrokers(t *testing.T) {
 	cl := c.(*client)
 
 	for i := 0; i < 50; i++ {
-		addr, err := cl.metadata.getAddrForPartition("foo", 0, true)
+		addr, err := cl.metadata.getAddrForPartition("foo", 0, true, nil)
 		require.NoError(t, err)
 		require.Equal(t, fmt.Sprintf("localhost:%d", port), addr)
 	}
@@ -62,7 +62,7 @@ func TestMetadataWithUnlistedBrokers(t *testing.T) {
 	}, port))
 	_, err = cl.updateMetadata(context.Background())
 	require.NoError(t, err)
-	addr, err := cl.metadata.getAddrForPartition("foo", 0, true)
+	addr, err := cl.metadata.getAddrForPartition("foo", 0, true, nil)
 	require.NoError(t, err)
 	require.Equal(t, fmt.Sprintf("localhost:%d", port), addr)
 }
@@ -232,7 +232,7 @@ func TestAckTimeoutIncludesSendWait(t *testing.T) {
 	defer c.Close()
 
 	// Hold the stream's send slot for 300ms, as a concurrent send would.
-	b, err := c.(*client).brokers.pick(context.Background(), "foo", 0, nil)
+	b, err := c.(*client).brokers.pick(context.Background(), "foo", 0, nil, time.Second)
 	require.NoError(t, err)
 	b.sendSlot <- struct{}{}
 	go func() {

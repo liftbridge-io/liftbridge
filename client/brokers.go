@@ -52,18 +52,22 @@ type brokers struct {
 	onChange     func()                      // a broker went up or down
 	probeLatency bool                        // measure each broker's latency when it comes up
 
-	mu     sync.Mutex // serializes set changes and ring rebuilds; never held while waiting on a broker
-	all    map[string]*broker
-	closed bool
-	state  atomic.Pointer[ringState]
-	done   chan struct{} // closed by Close
+	mu        sync.Mutex // serializes set changes and ring rebuilds; never held while waiting on a broker
+	all       map[string]*broker
+	seeds     []string        // bootstrap addresses: always connected
+	metaAddrs map[string]bool // addresses the latest metadata lists
+	closed    bool
+	state     atomic.Pointer[ringState]
+	done      chan struct{} // closed by Close
 }
 
-func newBrokers(opts []grpc.DialOption, ackReceived ackReceivedFunc,
+func newBrokers(opts []grpc.DialOption, seeds []string, ackReceived ackReceivedFunc,
 	streamFailed func(*broker, uint64), onChange func()) *brokers {
 
 	b := &brokers{
 		opts:         opts,
+		seeds:        seeds,
+		metaAddrs:    map[string]bool{},
 		ackReceived:  ackReceived,
 		streamFailed: streamFailed,
 		onChange:     onChange,
@@ -74,16 +78,22 @@ func newBrokers(opts []grpc.DialOption, ackReceived ackReceivedFunc,
 	return b
 }
 
-// Update makes the set of brokers match addrs: connections to new addresses
-// are created (connecting happens in the background), and brokers no longer
-// listed are closed. Unreachable brokers don't make it fail.
-func (b *brokers) Update(addrs []string) error {
+// Update makes the set of brokers match the addresses the metadata lists,
+// plus the bootstrap addresses: connections to new addresses are created
+// (connecting happens in the background), and brokers no longer listed are
+// closed. Unreachable brokers don't make it fail.
+func (b *brokers) Update(metadataAddrs []string) error {
 	var removed []*broker
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return ErrClientClosed
 	}
+	b.metaAddrs = make(map[string]bool, len(metadataAddrs))
+	for _, addr := range metadataAddrs {
+		b.metaAddrs[addr] = true
+	}
+	addrs := append(append([]string{}, metadataAddrs...), b.seeds...)
 	keep := make(map[string]bool, len(addrs))
 	for _, addr := range addrs {
 		if keep[addr] {
@@ -147,16 +157,30 @@ func (b *brokers) rebuild() {
 
 // rebuildLocked reads every broker's state now, so the last rebuild after any
 // state change reflects it (a state change always triggers a rebuild after
-// the change is visible). Must be called with b.mu held.
+// the change is visible). The ring holds the up brokers the metadata lists;
+// bootstrap addresses the metadata doesn't list (aliases, load balancers)
+// only when none of those is up. Must be called with b.mu held.
 func (b *brokers) rebuildLocked() {
 	state := &ringState{byAddr: make(map[string]*broker, len(b.all)), changed: make(chan struct{})}
-	weights := make(map[string]int)
+	var listed, seedsOnly []*broker
 	for addr, broker := range b.all {
 		state.byAddr[addr] = broker
-		if broker.up.Load() {
-			state.up = append(state.up, broker)
-			weights[addr] = ringPoints
+		if !broker.up.Load() {
+			continue
 		}
+		if b.metaAddrs[addr] {
+			listed = append(listed, broker)
+		} else {
+			seedsOnly = append(seedsOnly, broker)
+		}
+	}
+	state.up = listed
+	if len(listed) == 0 {
+		state.up = seedsOnly
+	}
+	weights := make(map[string]int, len(state.up))
+	for _, broker := range state.up {
+		weights[broker.addr] = ringPoints
 	}
 	sort.Slice(state.up, func(i, j int) bool { return state.up[i].addr < state.up[j].addr })
 	state.ring = hashring.NewWithWeights(weights)
@@ -182,26 +206,25 @@ func (b *brokers) waitUp(ctx context.Context) error {
 	}
 }
 
-// pick returns the up broker a publish to the stream partition goes to,
-// skipping the excluded addresses. It waits within ctx for a broker to be up.
+// pick returns the up broker a publish to the stream partition goes to. A
+// broker in exclude (the stream generation a send failed on) is skipped until
+// it has a new stream. When no eligible broker is up, pick waits for one
+// within ctx, or within wait if ctx has no deadline (then ErrNoBrokers).
 func (b *brokers) pick(ctx context.Context, stream string, partition int32,
-	exclude map[string]bool) (*broker, error) {
+	exclude map[*broker]uint64, wait time.Duration) (*broker, error) {
 
+	var timeout <-chan time.Time
 	for {
 		state := b.state.Load()
-		if len(state.up) > len(exclude) {
-			key := brokerHashringKey(stream, partition)
-			if addrs, ok := state.ring.GetNodes(key, len(state.up)); ok {
-				for _, addr := range addrs {
-					if !exclude[addr] {
-						return state.byAddr[addr], nil
-					}
-				}
-			}
+		if broker := state.pick(stream, partition, exclude); broker != nil {
+			return broker, nil
 		}
-		if len(state.up) > 0 && len(exclude) > 0 {
-			// Every up broker was tried.
-			return nil, errBrokerDown
+		if timeout == nil {
+			if _, ok := ctx.Deadline(); !ok && wait > 0 {
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				timeout = timer.C
+			}
 		}
 		select {
 		case <-state.changed:
@@ -209,7 +232,52 @@ func (b *brokers) pick(ctx context.Context, stream string, partition int32,
 			return nil, ErrClientClosed
 		case <-ctx.Done():
 			return nil, ErrNoBrokers
+		case <-timeout:
+			return nil, ErrNoBrokers
 		}
+	}
+}
+
+// pick returns the first eligible up broker in the ring order for the stream
+// partition, or nil.
+func (s *ringState) pick(stream string, partition int32, exclude map[*broker]uint64) *broker {
+	if len(s.up) == 0 {
+		return nil
+	}
+	key := brokerHashringKey(stream, partition)
+	if len(exclude) == 0 {
+		addr, ok := s.ring.GetNode(key)
+		if !ok {
+			return nil
+		}
+		return s.byAddr[addr]
+	}
+	addrs, ok := s.ring.GetNodes(key, len(s.up))
+	if !ok {
+		return nil
+	}
+	for _, addr := range addrs {
+		broker := s.byAddr[addr]
+		if gen, excluded := exclude[broker]; !excluded || broker.generation() != gen {
+			return broker
+		}
+	}
+	return nil
+}
+
+// isUp reports whether the broker at addr is up.
+func (b *brokers) isUp(addr string) bool {
+	broker, ok := b.state.Load().byAddr[addr]
+	return ok && broker.up.Load()
+}
+
+// measureLatencies measures the up brokers' latency again (Latency selection).
+func (b *brokers) measureLatencies() {
+	if !b.probeLatency {
+		return
+	}
+	for _, broker := range b.state.Load().up {
+		go broker.measureLatency()
 	}
 }
 
@@ -369,11 +437,13 @@ func (b *broker) run() {
 			b.mu.Lock()
 			b.stream = nil
 			b.mu.Unlock()
+			// The stream's pending publishes won't be acked (also when the
+			// broker was removed or closed).
+			go b.brokers.streamFailed(b, gen)
 			if b.ctx.Err() != nil {
 				return
 			}
 			b.setUp(false)
-			go b.brokers.streamFailed(b, gen)
 		}
 		// A stream that fails right away (the server rejects it, or the
 		// connection is flapping) backs off before the next one.
@@ -418,9 +488,23 @@ func (b *broker) Status() *brokerStatus {
 	return b.status.Load()
 }
 
-// send sends a publish request on the broker's stream. tag, if set, is given
-// the generation of the stream used, before sending.
-func (b *broker) send(ctx context.Context, req *proto.PublishRequest, tag func(gen uint64)) error {
+// generation returns the broker's current stream generation.
+func (b *broker) generation() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gen
+}
+
+// isCurrent reports whether gen is the broker's current, working stream.
+func (b *broker) isCurrent(gen uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.stream != nil && b.gen == gen
+}
+
+// send sends a publish request on the broker's stream and returns the
+// generation of the stream used (on failure, the one that failed).
+func (b *broker) send(ctx context.Context, req *proto.PublishRequest) (uint64, error) {
 	select {
 	case b.sendSlot <- struct{}{}:
 	default:
@@ -428,7 +512,7 @@ func (b *broker) send(ctx context.Context, req *proto.PublishRequest, tag func(g
 		select {
 		case b.sendSlot <- struct{}{}:
 		case <-ctx.Done():
-			return ctx.Err()
+			return b.generation(), ctx.Err()
 		}
 	}
 	defer func() { <-b.sendSlot }()
@@ -437,12 +521,9 @@ func (b *broker) send(ctx context.Context, req *proto.PublishRequest, tag func(g
 	stream, gen := b.stream, b.gen
 	b.mu.Unlock()
 	if stream == nil {
-		return errBrokerDown
+		return gen, errBrokerDown
 	}
-	if tag != nil {
-		tag(gen)
-	}
-	return stream.Send(req)
+	return gen, stream.Send(req)
 }
 
 // Close closes the connection and stops the owner goroutine.

@@ -385,23 +385,46 @@ func (m *metadataCache) update(ctx context.Context, streamNames, groupNames []st
 	return metadata, nil
 }
 
-// getAddrs returns a list of all broker addresses.
-func (m *metadataCache) getAddrs() []string {
-	m.mu.RLock()
-	var (
-		metadata       = m.metadata
-		bootstrapAddrs = m.bootstrapAddrs
-	)
-	m.mu.RUnlock()
-	addrs := metadata.Addrs()
-	for _, addr := range bootstrapAddrs {
-		addrs = append(addrs, addr)
+// updateBrokers refreshes only the brokers, keeping the cached streams and
+// groups (for the background refresher: it doesn't fetch every stream).
+func (m *metadataCache) updateBrokers(ctx context.Context) (*Metadata, error) {
+	var resp *proto.FetchMetadataResponse
+	if err := m.doRPC(ctx, func(client proto.APIClient) (err error) {
+		// Ask for one stream that can't exist (names can't contain NUL): an
+		// empty list would return every stream.
+		resp, err = client.FetchMetadata(ctx, &proto.FetchMetadataRequest{Streams: []string{"\x00"}})
+		return err
+	}); err != nil {
+		return nil, err
 	}
-	return addrs
+	brokers := make(map[string]*BrokerInfo, len(resp.Brokers))
+	for _, broker := range resp.Brokers {
+		brokers[broker.Id] = &BrokerInfo{
+			id:             broker.Id,
+			host:           broker.Host,
+			port:           broker.Port,
+			leaderCount:    broker.LeaderCount,
+			partitionCount: broker.PartitionCount,
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.metadata = newMetadata(brokers, m.metadata.streams, m.metadata.groups)
+	return m.metadata, nil
 }
 
-// getAddr returns the broker address for the given stream partition.
-func (m *metadataCache) getAddrForPartition(stream string, partitionID int32, readISRReplica bool) (string, error) {
+// getAddrs returns the addresses of the brokers in the metadata.
+func (m *metadataCache) getMetadataAddrs() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.metadata.Addrs()
+}
+
+// getAddr returns the broker address for the given stream partition. With
+// readISRReplica, it returns a random ISR member for which up returns true (the
+// leader if there's none).
+func (m *metadataCache) getAddrForPartition(stream string, partitionID int32, readISRReplica bool,
+	up func(addr string) bool) (string, error) {
 	m.mu.RLock()
 	metadata := m.metadata
 	m.mu.RUnlock()
@@ -416,8 +439,14 @@ func (m *metadataCache) getAddrForPartition(stream string, partitionID int32, re
 	// Request to subscribe to a random ISR member, among the known ones (the
 	// leader if none is known).
 	if readISRReplica {
-		if replicasISR := partition.ISR(); len(replicasISR) > 0 {
-			return replicasISR[rand.Intn(len(replicasISR))].Addr(), nil
+		var candidates []string
+		for _, replica := range partition.ISR() {
+			if up == nil || up(replica.Addr()) {
+				candidates = append(candidates, replica.Addr())
+			}
+		}
+		if len(candidates) > 0 {
+			return candidates[rand.Intn(len(candidates))], nil
 		}
 	}
 	if partition.Leader() == nil {
