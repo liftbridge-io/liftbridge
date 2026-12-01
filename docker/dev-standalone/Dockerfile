@@ -1,9 +1,14 @@
+# Build from the repository root: docker build -f docker/dev-standalone/Dockerfile .
 FROM golang:1.27-alpine as build-base
-
-RUN go install github.com/liftbridge-io/liftbridge@master
+WORKDIR /workspace
+COPY go.mod go.sum ./
+COPY client/go.mod client/go.sum ./client/
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -mod=readonly -o liftbridge
 
 FROM alpine:latest
-COPY --from=build-base /go/bin/liftbridge /usr/local/bin/liftbridge
+COPY --from=build-base /workspace/liftbridge /usr/local/bin/liftbridge
 
 EXPOSE 9292
 

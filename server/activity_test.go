@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v3"
-	liftApi "github.com/liftbridge-io/liftbridge-api/v3/go"
+	lift "github.com/liftbridge-io/liftbridge/client/v3"
+	liftApi "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )

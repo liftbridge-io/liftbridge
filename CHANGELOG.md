@@ -14,6 +14,16 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
 ## Unreleased
 
 ### Breaking Changes
+- **The API and the Go client live in this repository.** `api/api.proto` is
+  the gRPC API; the Go client and the generated Go code are the module
+  `github.com/liftbridge-io/liftbridge/client/v3` (directory `client/`; the
+  API code is the package `.../client/v3/api`), replacing `github.com/liftbridge-io/go-liftbridge/v3` and
+  `github.com/liftbridge-io/liftbridge-api/v3`, which were never tagged. The
+  go-liftbridge and liftbridge-api repositories keep v2.
+- **`go install github.com/liftbridge-io/liftbridge@...` no longer works**: the
+  server builds against `./client` through a `replace` directive, which Go
+  refuses for `go install` with a version. Use the release binaries, the
+  Docker image, or `make install` in a clone.
 - **Streams are identified by name only; the API no longer exposes NATS**
   (liftbridge-api v3, go-liftbridge v3). `CreateStream` takes no subject or
   load-balance group; `PublishToSubject` and client ack inboxes are gone;

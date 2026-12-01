@@ -13,7 +13,7 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/hako/durafmt"
-	client "github.com/liftbridge-io/liftbridge-api/v3/go"
+	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/nats-io/nuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"

@@ -9,7 +9,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v3"
+	lift "github.com/liftbridge-io/liftbridge/client/v3"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 

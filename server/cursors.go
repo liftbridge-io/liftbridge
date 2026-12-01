@@ -11,7 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	client "github.com/liftbridge-io/liftbridge-api/v3/go"
+	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 

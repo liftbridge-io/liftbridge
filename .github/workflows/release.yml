@@ -69,6 +69,16 @@ jobs:
       - name: Run tests
         run: go test -race -v ./...
 
+      # The Go client and API code are their own module (client/).
+      - name: Run client tests
+        working-directory: client
+        run: go test -race -count=1 ./...
+
+      # The release must pin the client module to a published version: see
+      # RELEASING.md.
+      - name: Check module pins
+        run: ./scripts/check-module-pins.sh
+
   # Build Go binaries for all platforms
   build-binaries:
     name: Build Binaries

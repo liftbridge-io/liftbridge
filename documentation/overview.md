@@ -10,7 +10,7 @@ streaming core described in these docs is what ships today; pipelines and
 connectors are in development (see the [roadmap](./roadmap.md)).
 
 Liftbridge is a single binary written in [Go](https://go.dev), as is its
-canonical client, [go-liftbridge](https://github.com/liftbridge-io/go-liftbridge).
+canonical client ([`client/`](https://github.com/liftbridge-io/liftbridge/tree/master/client) in the same repository).
 There is no ZooKeeper or other external coordination service (cluster metadata
 is replicated with Raft), no JVM, and client libraries are implemented using
 [gRPC](https://grpc.io).

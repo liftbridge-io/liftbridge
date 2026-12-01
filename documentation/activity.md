@@ -7,7 +7,7 @@ Liftbridge exposes a stream of internal meta-events called the _Activity
 Stream_. These events allow users to react to changes in the cluster, such as
 streams being created or deleted. The activity stream is named `__activity`,
 and it has a single partition. Events in the stream are encoded as protobuf
-messages called an [`ActivityStreamEvent`](https://github.com/liftbridge-io/liftbridge-api/blob/master/api.proto).
+messages called an [`ActivityStreamEvent`](https://github.com/liftbridge-io/liftbridge/blob/master/api/api.proto).
 The activity stream is disabled by default. See
 [below](#configuring-the-activity-stream) for configuring the activity stream.
 
@@ -53,7 +53,7 @@ activity stream.
 ## Supported Events
 
 Below is the list of supported events and their fields in the activity stream.
-Refer to [liftbridge-api](https://github.com/liftbridge-io/liftbridge-api) for
+Refer to [`api/api.proto`](https://github.com/liftbridge-io/liftbridge/blob/master/api/api.proto) for
 the protobuf definitions and code for deserializing these events. Client
 libraries may also provide APIs for accessing the activity stream.
 

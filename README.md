@@ -60,7 +60,8 @@ the first connectors are in development; see [where it's going](#where-its-going
 - Retention by time, size and message count, and log compaction by key
 - mTLS authentication and Casbin-based authorization
 - Encryption at rest (AES-256-GCM)
-- A gRPC API with a [Go client](https://github.com/liftbridge-io/go-liftbridge)
+- A gRPC API ([`api/api.proto`](api/api.proto)) with a Go client
+  ([`client/`](client), `github.com/liftbridge-io/liftbridge/client/v3`)
 
 ## Where it's going
 

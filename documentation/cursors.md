@@ -21,7 +21,7 @@ pick up where they left off in the event of a failure.
 > higher-level functionality including transparent consumer offset tracking.
 
 Cursor management is exposed through the Liftbridge [gRPC
-API](https://github.com/liftbridge-io/liftbridge-api/blob/master/api.proto).
+API](https://github.com/liftbridge-io/liftbridge/blob/master/api/api.proto).
 The `SetCursor` endpoint takes a `SetCursorRequest` which specifies the
 identifier, stream, partition, and offset for the cursor. On success, this will
 have durably stored the partition cursor. `FetchCursor` is then used to

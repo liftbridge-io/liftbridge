@@ -18,14 +18,18 @@ Source](#building-from-source) for running the server.
 ## Building From Source
 
 A Liftbridge binary can be built and installed from source using
-[Go](https://golang.org/doc/install). Follow the below step to install from
-source.
+[Go](https://golang.org/doc/install) 1.27.4 or later (an older `go` downloads
+it):
 
 ```shell
-$ go install github.com/liftbridge-io/liftbridge@master
+$ git clone https://github.com/liftbridge-io/liftbridge.git
+$ cd liftbridge
+$ make install
 ```
-*This needs Go 1.27.4 or later (an older `go` downloads it), and puts the
-binary in `$(go env GOPATH)/bin`.*
+*This puts the binary in `$(go env GOPATH)/bin`. `go install
+github.com/liftbridge-io/liftbridge@...` doesn't work: Go refuses it because
+the repository builds against its own Go client module (`client/`), and
+`@latest` resolves to a 2022 version.*
 
 Liftbridge runs everything it needs in one process: nodes talk over NATS,
 which runs inside each of them (see [Clustering](./embedded_nats.md)), so
