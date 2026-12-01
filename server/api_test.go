@@ -2337,6 +2337,9 @@ func TestPublishAsyncSerializesConcurrentStreamSends(t *testing.T) {
 	session := srv.api.newPublishAsyncSession(stream)
 	require.NoError(t, session.dispatchAcks())
 	defer session.close()
+	// The ack below is published on another connection: make sure the
+	// server has the ack inbox subscription first, or it drops the ack.
+	require.NoError(t, session.ncPublishes.Flush())
 
 	errCh := make(chan error, 1)
 	go func() {
