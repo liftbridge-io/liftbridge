@@ -91,9 +91,9 @@ func ProcessCPUSeconds() float64 {
 
 // Routing computes, for each partition of the stream, the broker the Go client
 // routes publishes to and the partition leader. It reproduces the Go client's
-// choice (client/, unchanged since go-liftbridge v2.4.0): a hashring over the
-// metadata's broker addresses plus the bootstrap addresses, keyed by
-// "stream:partition" (brokers.go, metadata.go).
+// choice (client/brokers.go): a hashring over the metadata's broker addresses
+// plus the bootstrap addresses, 64 points each, keyed by "stream:partition",
+// assuming every broker is up (the client skips down ones).
 func Routing(ctx context.Context, client lift.Client, bootstrap []string, stream string) ([]RoutingEntry, error) {
 	var (
 		md  *lift.Metadata
@@ -122,7 +122,13 @@ func Routing(ctx context.Context, client lift.Client, bootstrap []string, stream
 		byAddr[b.Addr()] = b.ID()
 	}
 	addrs = append(addrs, bootstrap...)
-	ring := hashring.New(addrs)
+	// The client gives each broker 64 points on its ring (client/brokers.go
+	// ringPoints), counting duplicate addresses once.
+	weights := make(map[string]int, len(addrs))
+	for _, addr := range addrs {
+		weights[addr] = 64
+	}
+	ring := hashring.NewWithWeights(weights)
 	var entries []RoutingEntry
 	for id, p := range s.Partitions() {
 		target, _ := ring.GetNode(fmt.Sprintf("%s:%d", stream, id))

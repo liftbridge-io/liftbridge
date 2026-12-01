@@ -62,7 +62,9 @@ cleanup() {
   [ -n "${WD:-}" ] && kill "$WD" 2>/dev/null || true
 }
 trap cleanup EXIT
-( sleep 240; pkill -9 -f "$OUT/" ) & WD=$!
+# The watchdog doesn't hold the script's output open (a caller reading it
+# would wait for the watchdog to expire).
+( sleep 240; pkill -9 -f "$OUT/" ) >/dev/null 2>&1 & WD=$!
 
 wait_leader() {
   for _ in $(seq 1 60); do

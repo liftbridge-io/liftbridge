@@ -18,8 +18,11 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 
 	proto "github.com/liftbridge-io/liftbridge/client/v3/api"
@@ -49,6 +52,12 @@ const (
 	defaultKeepAliveTime       = 30 * time.Second
 	defaultResubscribeWaitTime = 30 * time.Second
 	defaultAckWaitTime         = 5 * time.Second
+	defaultKeepaliveInterval   = 10 * time.Second
+	defaultMetadataRefresh     = 30 * time.Second
+	defaultConnectTimeout      = 10 * time.Second
+	keepaliveTimeout           = 5 * time.Second
+	refreshDebounce            = time.Second
+	refreshTimeout             = 10 * time.Second
 
 	cursorsStream = "__cursors"
 )
@@ -85,7 +94,29 @@ var (
 
 	// ErrClientClosed is returned when publishing with a closed client.
 	ErrClientClosed = errors.New("client is closed")
+
+	// ErrNoBrokers is returned when no broker could be reached before the
+	// context ended.
+	ErrNoBrokers = errors.New("no broker available")
+
+	// ErrBrokerUnavailable is given to a publish's ack handler when the
+	// broker it was sent through went down before its ack arrived. The
+	// publish may or may not have been committed: like ErrAckTimeout (which
+	// it matches with errors.Is), retrying can produce a duplicate.
+	ErrBrokerUnavailable error = brokerUnavailableError{}
 )
+
+type brokerUnavailableError struct{}
+
+func (brokerUnavailableError) Error() string {
+	return "broker unavailable before the publish was acked (outcome unknown)"
+}
+
+// Is makes errors.Is(ErrBrokerUnavailable, ErrAckTimeout) true: both mean the
+// publish's outcome is unknown.
+func (brokerUnavailableError) Is(target error) bool {
+	return target == ErrAckTimeout
+}
 
 // Handler is the callback invoked by Subscribe when a message is received on
 // the specified stream. If err is not nil, the subscription will be terminated
@@ -105,6 +136,8 @@ type AckHandler func(ack *Ack, err error)
 type ackContext struct {
 	handler AckHandler
 	timer   *time.Timer
+	broker  *broker // the broker and stream generation the publish was sent on
+	gen     uint64
 }
 
 // StreamOptions are used to configure new streams.
@@ -559,6 +592,8 @@ type client struct {
 	opts        ClientOptions
 	dialOpts    []grpc.DialOption
 	closed      chan struct{}
+	refresh     chan struct{} // asks the refresher for a metadata refresh
+	refreshMu   sync.Mutex    // serializes metadata refreshes (applied in order)
 }
 
 // Configuration to let the client knows which server it should connect to
@@ -619,6 +654,21 @@ type ClientOptions struct {
 
 	// Select the server to connecto to based on specific criteria
 	ServerSelection SelectionCriteria
+
+	// KeepaliveInterval is how often the client pings a connection with no
+	// activity, to detect a broker that stopped answering (a frozen process,
+	// a network partition): it's dropped if a ping isn't answered within 5
+	// seconds. 0 disables it. Defaults to 10 seconds, the minimum gRPC allows
+	// (smaller values are raised to 10 seconds); servers accept pings every 5
+	// seconds or more.
+	KeepaliveInterval time.Duration
+
+	// MetadataRefreshInterval is how often the client refreshes its list of
+	// brokers on its own, which is how a broker that left the list (it was
+	// down) is used again once it's back. 0 disables it. It also refreshes,
+	// at most once a second, when a known broker goes down or comes back.
+	// Defaults to 30 seconds.
+	MetadataRefreshInterval time.Duration
 }
 
 // ConnectCtx will attempt to connect to a Liftbridge server with multiple
@@ -642,7 +692,7 @@ func (o ClientOptions) ConnectCtx(ctx context.Context) (Client, error) {
 		opts = append(opts, grpc.WithTransportCredentials(creds))
 	} else {
 		// Otherwise use an insecure connection.
-		opts = append(opts, grpc.WithInsecure())
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 
 	if o.WriteBufferSize >= 0 {
@@ -651,26 +701,68 @@ func (o ClientOptions) ConnectCtx(ctx context.Context) (Client, error) {
 	if o.ReadBufferSize >= 0 {
 		opts = append(opts, grpc.WithReadBufferSize(o.ReadBufferSize))
 	}
+	// gRPC reconnects each broker's connection on its own.
+	opts = append(opts, grpc.WithConnectParams(grpc.ConnectParams{
+		Backoff: backoff.Config{
+			BaseDelay:  100 * time.Millisecond,
+			Multiplier: 1.6,
+			Jitter:     0.2,
+			MaxDelay:   5 * time.Second,
+		},
+		MinConnectTimeout: 5 * time.Second,
+	}))
+	if o.KeepaliveInterval > 0 {
+		opts = append(opts, grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                o.KeepaliveInterval,
+			Timeout:             keepaliveTimeout,
+			PermitWithoutStream: true,
+		}))
+	}
 
 	c := &client{
 		opts:        o,
 		dialOpts:    opts,
 		ackContexts: make(map[string]*ackContext),
 		closed:      make(chan struct{}),
+		refresh:     make(chan struct{}, 1),
 	}
+	c.brokers = newBrokers(opts, o.Brokers, c.ackReceived, c.streamFailed, c.requestRefresh)
+	c.brokers.probeLatency = o.ServerSelection == Latency
+	c.metadata = newMetadataCache(o.Brokers, c.doResilientRPC)
 
-	brokers, err := newBrokers(ctx, o.Brokers, opts, c.ackReceived)
-	if err != nil {
+	// Connections are made in the background and outlive ctx: it only bounds
+	// the wait for the first broker and the first metadata.
+	if err := c.brokers.Update(nil); err != nil {
+		c.Close()
 		return nil, err
 	}
-	c.brokers = brokers
-
-	c.metadata = newMetadataCache(o.Brokers, c.doResilientRPC)
+	waitCtx := ctx
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, defaultConnectTimeout)
+		defer cancel()
+	}
+	if err := c.brokers.waitUp(waitCtx); err != nil {
+		if ctx.Err() != nil {
+			c.Close()
+			return nil, ctx.Err()
+		}
+		connErr := c.brokers.connectError()
+		c.Close()
+		if connErr != nil {
+			return nil, connErr
+		}
+		return nil, err
+	}
 	if _, err := c.updateMetadata(ctx); err != nil {
 		c.Close()
 		return nil, err
 	}
+	if c.brokers.probeLatency {
+		c.brokers.waitMeasured(waitCtx)
+	}
 
+	go c.refreshLoop()
 	return c, nil
 }
 
@@ -684,12 +776,34 @@ func (o ClientOptions) Connect() (Client, error) {
 // client.
 func DefaultClientOptions() ClientOptions {
 	return ClientOptions{
-		MaxConnsPerBroker:   defaultMaxConnsPerBroker,
-		KeepAliveTime:       defaultKeepAliveTime,
-		ResubscribeWaitTime: defaultResubscribeWaitTime,
-		AckWaitTime:         defaultAckWaitTime,
-		ReadBufferSize:      -1,
-		WriteBufferSize:     -1,
+		MaxConnsPerBroker:       defaultMaxConnsPerBroker,
+		KeepAliveTime:           defaultKeepAliveTime,
+		ResubscribeWaitTime:     defaultResubscribeWaitTime,
+		AckWaitTime:             defaultAckWaitTime,
+		ReadBufferSize:          -1,
+		WriteBufferSize:         -1,
+		KeepaliveInterval:       defaultKeepaliveInterval,
+		MetadataRefreshInterval: defaultMetadataRefresh,
+	}
+}
+
+// KeepaliveInterval is a ClientOption to set how often idle connections are
+// pinged to detect a broker that stopped answering (0 disables it). See
+// ClientOptions.KeepaliveInterval.
+func KeepaliveInterval(interval time.Duration) ClientOption {
+	return func(o *ClientOptions) error {
+		o.KeepaliveInterval = interval
+		return nil
+	}
+}
+
+// MetadataRefreshInterval is a ClientOption to set how often the client
+// refreshes its cluster metadata on its own (0 disables it). See
+// ClientOptions.MetadataRefreshInterval.
+func MetadataRefreshInterval(interval time.Duration) ClientOption {
+	return func(o *ClientOptions) error {
+		o.MetadataRefreshInterval = interval
+		return nil
 	}
 }
 
@@ -1304,10 +1418,6 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 		return err
 	}
 
-	grpcClient, err := c.brokers.GetGrpcClient(streamName, req.Partition)
-	if err != nil {
-		return fmt.Errorf("broker for stream: %w", err)
-	}
 	var ackDeadline time.Time
 	if ackHandler != nil {
 		// The ack timeout runs from now: time spent waiting to send counts.
@@ -1323,33 +1433,146 @@ func (c *client) publishAsync(ctx context.Context, streamName string, value []by
 		c.mu.Unlock()
 	}
 
+	// Send through the broker the stream partition hashes to; if it's down,
+	// through the next one (any broker accepts any publish). With none up,
+	// wait within ctx, or AckWaitTime if ctx has no deadline.
+	var exclude map[*broker]uint64
 	for i := 0; i < 5; i++ {
-		e := grpcClient.Send(ctx, req)
+		b, e := c.brokers.pick(ctx, streamName, req.Partition, exclude, c.opts.AckWaitTime)
+		if e != nil {
+			err = e
+			break
+		}
+		gen, e := b.send(ctx, req)
 		if e == nil {
 			if ackHandler != nil {
+				// Tag only once sent: a send that fails must not be failed
+				// again by its stream's end. If the stream already ended,
+				// its failure may have missed this publish: fail it now.
+				c.tagAckContext(req.CorrelationId, b, gen)
+				if !b.isCurrent(gen) {
+					go c.streamFailed(b, gen)
+				}
 				c.startAckTimeout(req.CorrelationId, time.Until(ackDeadline))
 			}
 			return nil
 		}
 		err = e
-		if e == io.EOF {
-			// We were disconnected, so attempt to use the reconnected
-			// stream (the dispatchAcks goroutine will attempt to
-			// reconnect).
-			sleepContext(ctx, 50*time.Millisecond)
+		if e == errBrokerDown || e == io.EOF || status.Code(e) == codes.Unavailable {
+			if exclude == nil {
+				exclude = make(map[*broker]uint64)
+			}
+			exclude[b] = gen
 			continue
 		}
 		if status.Code(e) == codes.FailedPrecondition {
-			e = ErrReadonlyPartition
+			err = ErrReadonlyPartition
 		}
-		c.removeAckContext(req.CorrelationId)
-		return e
+		break
 	}
 
 	// The send failed: the caller gets the error, so the handler must never
 	// be called for this message (not even by the ack timeout).
 	c.removeAckContext(req.CorrelationId)
+	if err == errBrokerDown || err == io.EOF {
+		err = ErrNoBrokers
+	}
 	return err
+}
+
+// tagAckContext records the broker and stream generation a publish is sent
+// on, so its handler can be failed at once if that stream ends.
+func (c *client) tagAckContext(cid string, broker *broker, gen uint64) {
+	c.mu.Lock()
+	if ack := c.ackContexts[cid]; ack != nil {
+		ack.broker, ack.gen = broker, gen
+	}
+	c.mu.Unlock()
+}
+
+// streamFailed fails the publishes sent on the broker's stream generation that
+// are still waiting for an ack: the stream ended, so their acks won't come.
+func (c *client) streamFailed(broker *broker, gen uint64) {
+	var failed []*ackContext
+	c.mu.Lock()
+	for cid, ack := range c.ackContexts {
+		if ack.broker == broker && ack.gen == gen {
+			delete(c.ackContexts, cid)
+			if ack.timer != nil {
+				ack.timer.Stop()
+			}
+			failed = append(failed, ack)
+		}
+	}
+	c.mu.Unlock()
+	for _, ack := range failed {
+		if ack.handler != nil {
+			ack.handler(nil, ErrBrokerUnavailable)
+		}
+	}
+}
+
+// refreshBrokers refreshes the set of brokers only, for the background
+// refresher: the streams are refreshed when a lookup needs them
+// (updateMetadata), so a cluster with many streams isn't sent every interval.
+func (c *client) refreshBrokers(ctx context.Context) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	metadata, err := c.metadata.updateBrokers(ctx)
+	if err != nil {
+		return
+	}
+	if err := c.brokers.Update(c.metadata.getMetadataAddrs()); err != nil {
+		return
+	}
+	c.brokers.setPartitionCounts(metadata)
+	c.brokers.measureLatencies()
+}
+
+// requestRefresh asks the refresher for a metadata refresh (a broker went up
+// or down).
+func (c *client) requestRefresh() {
+	select {
+	case c.refresh <- struct{}{}:
+	default:
+	}
+}
+
+// refreshLoop refreshes the metadata, and with it the set of brokers: when
+// asked (at most once per refreshDebounce) and every MetadataRefreshInterval.
+func (c *client) refreshLoop() {
+	var tick <-chan time.Time
+	if c.opts.MetadataRefreshInterval > 0 {
+		ticker := time.NewTicker(c.opts.MetadataRefreshInterval)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
+	// Connect just fetched the metadata: drop refresh requests made while
+	// connecting (brokers coming up).
+	select {
+	case <-c.refresh:
+	default:
+	}
+	last := time.Now()
+	for {
+		select {
+		case <-c.closed:
+			return
+		case <-tick:
+		case <-c.refresh:
+			if wait := refreshDebounce - time.Since(last); wait > 0 {
+				select {
+				case <-time.After(wait):
+				case <-c.closed:
+					return
+				}
+			}
+		}
+		last = time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+		c.refreshBrokers(ctx)
+		cancel()
+	}
 }
 
 // FetchMetadata returns cluster metadata including broker and stream
@@ -1817,7 +2040,7 @@ func resubscribeBackoff(quickFailures int) time.Duration {
 
 // getAPIClient returns the API client for the given partition.
 func (c *client) getAPIClientForPartition(stream string, partition int32, readISRReplica bool) (proto.APIClient, error) {
-	addr, err := c.metadata.getAddrForPartition(stream, partition, readISRReplica)
+	addr, err := c.metadata.getAddrForPartition(stream, partition, readISRReplica, c.brokers.isUp)
 	if err != nil {
 		return nil, err
 	}
@@ -1847,12 +2070,15 @@ func (c *client) updateMetadata(ctx context.Context) (*Metadata, error) {
 		metadata *Metadata
 		err      error
 	)
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
 	if metadata, err = c.metadata.update(ctx, nil, nil, true); err != nil {
 		return nil, err
 	}
-	if err = c.brokers.Update(ctx, c.metadata.getAddrs()); err != nil {
+	if err = c.brokers.Update(c.metadata.getMetadataAddrs()); err != nil {
 		return nil, err
 	}
+	c.brokers.setPartitionCounts(metadata)
 	return metadata, nil
 }
 
@@ -1864,7 +2090,21 @@ func (c *client) doResilientRPC(ctx context.Context, rpc func(client proto.APICl
 	for i := 0; i < 10; i++ {
 		client, err = c.brokers.ChooseBroker(c.opts.ServerSelection)
 		if err != nil {
-			return
+			// No broker is up: wait for one, within ctx (at most
+			// defaultConnectTimeout when ctx has no deadline).
+			waitCtx := ctx
+			if _, ok := ctx.Deadline(); !ok {
+				var cancel context.CancelFunc
+				waitCtx, cancel = context.WithTimeout(ctx, defaultConnectTimeout)
+				err = c.brokers.waitUp(waitCtx)
+				cancel()
+			} else {
+				err = c.brokers.waitUp(waitCtx)
+			}
+			if err != nil {
+				return
+			}
+			continue
 		}
 		if err = rpc(client); status.Code(err) == codes.Unavailable {
 			sleepContext(ctx, 50*time.Millisecond)

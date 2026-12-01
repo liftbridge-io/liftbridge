@@ -201,6 +201,40 @@ err = client.PublishAsync(context.Background(), "foo", []byte("hello"),
 )
 ```
 
+#### When a server fails
+
+The client keeps publishing when a server goes away:
+- **Rerouting:** publishes for its partitions go to the other servers until
+  it's back.
+- **Connections:** they reconnect on their own.
+- **Keepalive:** pings (every 10s, `KeepaliveInterval`) detect a server that
+  stops answering without closing its connection.
+- **Server list:** refreshed every 30s (`MetadataRefreshInterval`) and when a
+  known server goes down or comes back. A server that dropped off the list
+  while down is used again after the next refresh.
+
+A publish can still fail during a failure, and the caller decides whether to
+retry:
+- `ErrAckTimeout`: no ack arrived in time.
+- `ErrBrokerUnavailable`: the server it was sent through went down before the
+  ack arrived. It matches `ErrAckTimeout` with `errors.Is`. With either one
+  the publish may or may not have been committed, so a retry can produce a
+  duplicate. With an expected offset, a retry of a committed publish fails
+  with an incorrect-offset error.
+- `ErrNoBrokers`: no server could be reached in time.
+
+While a partition's publishes move from one server to another, messages can
+reach the partition leader out of order. Use an expected offset where order
+matters.
+
+```go
+ack, err := client.Publish(ctx, "foo-stream", []byte("hello"), lift.AckPolicyAll())
+if errors.Is(err, lift.ErrAckTimeout) {
+	// Outcome unknown (no ack in time, or the server went down): retry,
+	// accepting a possible duplicate.
+}
+```
+
 ### Partitioning
 
 Liftbridge streams are partitioned to allow for increased parallelism. By
