@@ -167,8 +167,16 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **A Publish whose ack didn't arrive before the deadline failed with an
+  unknown error** instead of `DeadlineExceeded` (and `Canceled` when the
+  client canceled), because the context's error wasn't mapped to a status
+  code (#526).
 - **PublishAsync counted a message that failed to publish as in flight**, so
   closing the stream waited for an ack that couldn't come (#525).
+- **A malformed authorization policy row crashed the server** (#528): a row
+  with an empty first field panicked inside casbin's policy loader, at startup
+  or on SIGHUP. Now the server refuses to start, or on SIGHUP keeps the
+  previous policy, and logs the file and line of the bad row.
 - **SIGHUP during startup raced with the authorization enforcer being set**:
   signal handling starts before the API server, and the SIGHUP handler read
   the enforcer the API server assigns without synchronization (#527).
