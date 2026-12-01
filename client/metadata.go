@@ -77,12 +77,14 @@ func (p *PartitionInfo) ID() int32 {
 	return p.id
 }
 
-// Replicas returns the list of brokers replicating the partition.
+// Replicas returns the list of brokers replicating the partition. Replicas the
+// metadata doesn't list (one the answering server can't reach) are left out.
 func (p *PartitionInfo) Replicas() []*BrokerInfo {
 	return p.replicas
 }
 
-// ISR returns the list of replicas currently in the in-sync replica set.
+// ISR returns the list of replicas currently in the in-sync replica set. ISR
+// members the metadata doesn't list are left out.
 func (p *PartitionInfo) ISR() []*BrokerInfo {
 	return p.isr
 }
@@ -332,13 +334,19 @@ func (m *metadataCache) update(ctx context.Context, streamNames, groupNames []st
 			creationTime: time.Unix(0, streamMetadata.CreationTimestamp),
 		}
 		for _, partition := range streamMetadata.Partitions {
+			// A server lists only the brokers it can reach, so replicas and
+			// ISR members it didn't list are left out rather than nil.
 			replicas := make([]*BrokerInfo, 0, len(partition.Replicas))
 			for _, replica := range partition.Replicas {
-				replicas = append(replicas, brokers[replica])
+				if broker, ok := brokers[replica]; ok {
+					replicas = append(replicas, broker)
+				}
 			}
 			isr := make([]*BrokerInfo, 0, len(partition.Isr))
 			for _, replica := range partition.Isr {
-				isr = append(isr, brokers[replica])
+				if broker, ok := brokers[replica]; ok {
+					isr = append(isr, broker)
+				}
 			}
 			stream.partitions[partition.Id] = &PartitionInfo{
 				id:                         partition.GetId(),
@@ -405,11 +413,12 @@ func (m *metadataCache) getAddrForPartition(stream string, partitionID int32, re
 	if partition == nil {
 		return "", errors.New("no known partition")
 	}
-	// Request to subscribe to a random ISR
+	// Request to subscribe to a random ISR member, among the known ones (the
+	// leader if none is known).
 	if readISRReplica {
-		replicasISR := partition.ISR()
-		randomReplica := replicasISR[rand.Intn(len(replicasISR))]
-		return randomReplica.Addr(), nil
+		if replicasISR := partition.ISR(); len(replicasISR) > 0 {
+			return replicasISR[rand.Intn(len(replicasISR))].Addr(), nil
+		}
 	}
 	if partition.Leader() == nil {
 		return "", errors.New("no known leader for partition")

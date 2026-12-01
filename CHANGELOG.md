@@ -167,6 +167,27 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **Go client:**
+  - **Partial broker metadata panicked:** reading from an ISR replica that
+    the metadata didn't list panicked. Unlisted replicas and ISR members are
+    now skipped, and with no known ISR member the client reads from the
+    leader.
+  - **`PublishAsync` handlers fired after an error:** a `PublishAsync` that
+    returned an error could still fire its handler later with
+    `ErrAckTimeout`. The handler is now removed whenever a publish returns
+    an error, and the ack timeout timer starts only once the message is sent
+    (still measured from the call).
+  - **`Close` could deadlock (#540):** `Close` deadlocked with acks arriving,
+    and when called from an ack handler.
+  - **Subscriptions ended silently:** a subscription ended silently when its
+    connection was replaced. It now resubscribes, or with
+    `ResubscribeWaitTime(0)` reports the error. A subscription that keeps
+    breaking right after resubscribing backs off (100ms doubling to 5s).
+    After cancel or `Close` it no longer reports a final error, or spins
+    until `ResubscribeWaitTime`.
+  - **Publishing after `Close`:** it returns the new `ErrClientClosed`.
+  - **Leaks:** connections leaked when `Connect`, a metadata refresh or a
+    broker's status check failed.
 - **A Publish whose ack didn't arrive before the deadline failed with an
   unknown error** instead of `DeadlineExceeded` (and `Canceled` when the
   client canceled), because the context's error wasn't mapped to a status
