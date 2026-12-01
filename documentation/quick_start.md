@@ -32,6 +32,9 @@ github.com/liftbridge-io/liftbridge@...` doesn't work, because Go refuses it for
 a repository that builds against its own Go client module (`client/`), and
 `@latest` resolves to a 2022 version.*
 
+To try it without installing, run it from the clone instead:
+`go run . --raft-bootstrap-seed`.
+
 Liftbridge runs everything it needs in one process: nodes talk over NATS,
 which runs inside each of them (see [Clustering](./embedded_nats.md)), so
 there's nothing else to install.
