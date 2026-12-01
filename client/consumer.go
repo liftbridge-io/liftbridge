@@ -159,6 +159,13 @@ type subscription struct {
 	offset              int64
 	lastCommittedOffset int64
 	ctxCancel           context.CancelFunc
+	// dead is set when the subscription's stream ended with an error: it
+	// stays in the map so its progress is still committed, and the next
+	// reconcile replaces it, starting after that progress. terminal is set
+	// when it ended because the readonly partition was read to its end: it
+	// isn't replaced while the group epoch stays the same.
+	dead     atomic.Bool
+	terminal atomic.Bool
 }
 
 func (s *subscription) cancel() {
@@ -185,9 +192,32 @@ type Consumer struct {
 	closed        chan struct{}
 	mu            sync.RWMutex
 	subscriptions sync.Map // maps "<stream>-<partition>" to a subscription
-	wg            sync.WaitGroup
-	ctx           context.Context
-	cancelCtx     context.CancelFunc
+	session       *consumerSession
+}
+
+// consumerTeardownTimeout bounds the final checkpoint and the leave of a
+// session's teardown.
+const consumerTeardownTimeout = 5 * time.Second
+
+// consumerSession is one Subscribe call's lifetime: it ends when its context
+// is cancelled or the consumer is closed, and is torn down once (final
+// checkpoint, leave the group).
+type consumerSession struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup // the consumer's own loops (not handler calls)
+	stopped atomic.Bool    // set first in teardown: no handler call is admitted after
+	once    sync.Once
+	done    chan struct{} // closed when the teardown is over
+	err     error         // the teardown's LeaveConsumerGroup error
+}
+
+func (s *consumerSession) startGoroutine(f func()) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		f()
+	}()
 }
 
 func (c *client) newConsumer(groupID string, options []ConsumerOption) (*Consumer, error) {
@@ -218,15 +248,35 @@ func (c *client) newConsumer(groupID string, options []ConsumerOption) (*Consume
 
 // Subscribe begins consuming from assigned partitions. If no partitions are
 // assigned to this consumer, this will wait for partitions to be assigned.
+// Cancelling ctx ends the subscription like Close (final checkpoint, leave the
+// group), after which Subscribe may be called again; it waits, within its ctx,
+// for the previous subscription to finish ending.
 func (c *Consumer) Subscribe(ctx context.Context, streams []string, handler Handler) error {
 	c.mu.Lock()
+	// Wait for a teardown in progress (a cancelled previous Subscribe)
+	// without holding c.mu: the teardown's handlers may call into the
+	// consumer.
+	for c.session != nil && c.session.ctx.Err() != nil {
+		prev := c.session
+		c.mu.Unlock()
+		// Its watcher is tearing it down.
+		select {
+		case <-prev.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		c.mu.Lock()
+		if c.session == prev {
+			c.session = nil
+		}
+	}
 	defer c.mu.Unlock()
 	select {
 	case <-c.closed:
 		return errors.New("consumer is closed")
 	default:
 	}
-	if c.ctx != nil {
+	if c.session != nil {
 		return errors.New("subscribe has already been called " +
 			"- cancel previous Context before calling Subscribe again")
 	}
@@ -254,17 +304,65 @@ func (c *Consumer) Subscribe(ctx context.Context, streams []string, handler Hand
 			time.Duration(resp.ConsumerTimeout))
 		coordinatorTimeout = time.Duration(resp.CoordinatorTimeout)
 	)
-	c.ctx, c.cancelCtx = context.WithCancel(ctx)
-	loopCtx := c.ctx // Close clears c.ctx
+	sess := &consumerSession{done: make(chan struct{})}
+	sess.ctx, sess.cancel = context.WithCancel(ctx)
+	c.session = sess
 
-	c.startGoroutine(func() {
-		c.consumerLoop(loopCtx, resp.Coordinator, interval, coordinatorTimeout,
-			resp.Epoch, c.wrapHandler(handler))
+	sess.startGoroutine(func() {
+		c.consumerLoop(sess, resp.Coordinator, interval, coordinatorTimeout,
+			resp.Epoch, handler)
 	})
 	if c.opts.AutoCheckpointInterval > 0 {
-		c.startGoroutine(func() { c.checkpointLoop() })
+		sess.startGoroutine(func() { c.checkpointLoop(sess) })
 	}
+	// Cancelling the Subscribe context ends the session like Close.
+	go func() {
+		<-sess.ctx.Done()
+		sess.teardown(c)
+	}()
 	return nil
+}
+
+// teardown ends the session once: it stops admitting handler calls, stops the
+// consumer's loops and subscriptions, commits the offsets (with automatic
+// checkpointing), and leaves the group. A handler call admitted just before
+// may still be running, and an offset it records afterwards is delivered
+// again to the group.
+func (s *consumerSession) teardown(c *Consumer) {
+	s.once.Do(func() {
+		s.stopped.Store(true)
+		s.cancel()
+		s.wg.Wait()
+		if c.opts.AutoCheckpointInterval > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), consumerTeardownTimeout)
+			_ = c.checkpoint(ctx)
+			cancel()
+		}
+		s.err = c.leave()
+		c.resetSubscriptions()
+		close(s.done)
+	})
+}
+
+// teardownWait runs the session's teardown, or waits for the one running.
+func (s *consumerSession) teardownWait(c *Consumer) {
+	s.teardown(c)
+	<-s.done
+}
+
+// leave removes the consumer from the group.
+func (c *Consumer) leave() error {
+	ctx, cancel := context.WithTimeout(context.Background(), consumerTeardownTimeout)
+	defer cancel()
+	return c.client.doResilientRPC(ctx, func(client proto.APIClient) error {
+		_, err := client.LeaveConsumerGroup(ctx,
+			&proto.LeaveConsumerGroupRequest{
+				GroupId:    c.groupID,
+				ConsumerId: c.opts.ConsumerID,
+			},
+		)
+		return err
+	})
 }
 
 type cursor struct {
@@ -280,7 +378,7 @@ type cursor struct {
 // are committed, e.g. to avoid redelivery of processed messages.
 func (c *Consumer) Checkpoint(ctx context.Context) error {
 	c.mu.RLock()
-	if c.ctx == nil {
+	if c.session == nil || c.session.ctx.Err() != nil {
 		c.mu.RUnlock()
 		return errors.New("consumer is not currently subscribed to any streams")
 	}
@@ -324,66 +422,58 @@ func (c *Consumer) checkpoint(ctx context.Context) error {
 	return nil
 }
 
-// Close the consumer and remove them from the consumer group.
+// Close the consumer and remove it from the consumer group. It may be called
+// from a handler. After Close starts, no handler call is admitted; a call
+// admitted just before may still be running when it returns. The consumer is
+// closed even if leaving the group fails (the error is returned).
 func (c *Consumer) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	sess := c.session
 	select {
 	case <-c.closed:
+		// Already closing: wait for the first Close to finish.
+		c.mu.Unlock()
+		if sess != nil {
+			sess.teardownWait(c)
+		}
 		return nil
 	default:
 	}
-
-	ctx := context.Background()
-	err := c.client.doResilientRPC(ctx, func(client proto.APIClient) error {
-		_, err := client.LeaveConsumerGroup(ctx,
-			&proto.LeaveConsumerGroupRequest{
-				GroupId:    c.groupID,
-				ConsumerId: c.opts.ConsumerID,
-			},
-		)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-
-	if c.ctx != nil {
-		c.cancelCtx()
-		c.ctx = nil
-	}
 	close(c.closed)
-	c.wg.Wait()
-	// Only now: the final checkpoint (checkpointLoop) commits the offsets of
-	// the subscriptions.
-	c.resetSubscriptions()
+	c.mu.Unlock()
+
+	if sess == nil {
+		return c.leave()
+	}
+	sess.teardownWait(c)
+	if sess.err != nil {
+		// Leaving failed (possibly at an earlier cancel): try again.
+		return c.leave()
+	}
 	return nil
 }
 
-func (c *Consumer) checkpointLoop() {
-	closed := false
+func (c *Consumer) checkpointLoop(sess *consumerSession) {
 	for {
 		select {
-		case <-c.closed:
-			closed = true
+		case <-sess.ctx.Done():
+			// The teardown makes the final checkpoint.
+			return
 		case <-time.After(c.opts.AutoCheckpointInterval):
 		}
 		// I'm not sure if there's much we can do with the error?
-		_ = c.checkpoint(context.Background())
-		if closed {
-			return
-		}
+		_ = c.checkpoint(sess.ctx)
 	}
 }
 
-func (c *Consumer) consumerLoop(ctx context.Context, coordinator string,
+func (c *Consumer) consumerLoop(sess *consumerSession, coordinator string,
 	interval, timeout time.Duration, epoch uint64, handler Handler) {
 
+	ctx := sess.ctx
 	// stopped reports whether the loop must end: the consumer is closing or
 	// the Subscribe context was canceled (every RPC fails at once then, so
 	// the loop must not retry). Subscriptions are kept for the final
-	// checkpoint; Close resets them.
+	// checkpoint; the session's teardown resets them.
 	stopped := func() bool {
 		select {
 		case <-c.closed:
@@ -420,7 +510,7 @@ func (c *Consumer) consumerLoop(ctx context.Context, coordinator string,
 		}
 		lastContact = time.Now()
 
-		c.reconcileSubscriptions(ctx, resp.Assignments, resp.Epoch, handler)
+		c.reconcileSubscriptions(sess, resp.Assignments, resp.Epoch, handler)
 
 		select {
 		case <-c.closed:
@@ -490,7 +580,7 @@ func (c *Consumer) getAPIClientForCoordinator(ctx context.Context, coordinator s
 	return client, err
 }
 
-func (c *Consumer) reconcileSubscriptions(ctx context.Context,
+func (c *Consumer) reconcileSubscriptions(sess *consumerSession,
 	assignments []*proto.PartitionAssignment, epoch uint64, handler Handler) {
 
 	assignmentsMap := make(map[string]map[int32]struct{}, len(assignments))
@@ -512,14 +602,16 @@ func (c *Consumer) reconcileSubscriptions(ctx context.Context,
 		if !ok {
 			subscription.cancel()
 			c.subscriptions.Delete(key)
-		} else if _, ok := streamAssignments[partition]; !ok || subscription.epoch != epoch {
-			// Also cancel subscription even if consumer is currently assigned
-			// if the epoch changed because it's possible the consumer lost the
-			// assignment and was then reassigned since the previous reconcile.
-			// The server may have closed the subscription in this case, so we
-			// must resubscribe.
+		} else if _, ok := streamAssignments[partition]; !ok {
 			subscription.cancel()
 			c.subscriptions.Delete(key)
+		} else if subscription.epoch != epoch {
+			// Still assigned, but the epoch changed: the consumer may have
+			// lost the assignment and been reassigned since the previous
+			// reconcile, and the server may have closed the subscription.
+			// Replace it below, carrying its progress over.
+			subscription.cancel()
+			subscription.dead.Store(true)
 		}
 		return true
 	})
@@ -527,49 +619,99 @@ func (c *Consumer) reconcileSubscriptions(ctx context.Context,
 	// Ensure we have subscriptions for partitions we do have assignments for.
 	for stream, assignments := range assignmentsMap {
 		for partition := range assignments {
-			// Check if subscription already exists for partition.
+			// Keep a live subscription, and one that read its readonly
+			// partition to the end in this epoch.
 			key := subscriptionKey(stream, partition)
-			if _, ok := c.subscriptions.Load(key); ok {
-				continue
-			}
-			// Otherwise set up a new subscription.
-			cancel, err := c.subscribeToPartition(ctx, stream, partition, epoch, handler)
-			if err != nil {
-				c.startGoroutine(func() { handler(nil, newConsumerError(err)) })
-				continue
-			}
-			c.subscriptions.Store(key, &subscription{
+			sub := &subscription{
 				epoch:               epoch,
 				offset:              -1,
 				lastCommittedOffset: -1,
-				ctxCancel:           cancel,
-			})
+			}
+			if v, ok := c.subscriptions.Load(key); ok {
+				prev := v.(*subscription)
+				if !prev.dead.Load() || (prev.terminal.Load() && prev.epoch == epoch) {
+					continue
+				}
+				// Replace a dead one, carrying over its progress: the new
+				// subscription starts after it, and commits it if it wasn't.
+				sub.offset = atomic.LoadInt64(&prev.offset)
+				sub.lastCommittedOffset = atomic.LoadInt64(&prev.lastCommittedOffset)
+			}
+			// The subscription is stored before its stream starts, so no
+			// message's offset is missed.
+			c.subscriptions.Store(key, sub)
+			if err := c.subscribeToPartition(sess, stream, partition, sub, handler); err != nil {
+				// Kept, marked dead: its progress is still committed, and the
+				// next reconcile tries again (unless the readonly partition
+				// was already read to its end).
+				if errors.Is(err, ErrReadonlyPartition) {
+					sub.terminal.Store(true)
+				}
+				sub.dead.Store(true)
+				// Not tracked by the session: a handler may call Close,
+				// which waits for the session's goroutines.
+				go func() {
+					if !sess.stopped.Load() {
+						handler(nil, newConsumerError(err))
+					}
+				}()
+			}
 		}
 	}
 }
 
-func (c *Consumer) subscribeToPartition(ctx context.Context, stream string, partition int32,
-	epoch uint64, handler Handler) (context.CancelFunc, error) {
+// subscribeToPartition subscribes sub to the stream partition, starting after
+// the group's cursor or after sub's offset (carried over from the subscription
+// it replaces), whichever is later. Its messages record their offsets on sub
+// itself (not through the map), so a stream that was replaced can't move its
+// replacement's offset. A subscription that ends with an error is marked dead
+// (see subscription).
+func (c *Consumer) subscribeToPartition(sess *consumerSession, stream string, partition int32,
+	sub *subscription, handler Handler) error {
 
-	startPosition, err := c.getStartPosition(ctx, stream, partition)
+	startPosition, err := c.getStartPosition(sess.ctx, stream, partition,
+		atomic.LoadInt64(&sub.offset))
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	subCtx, cancel := context.WithCancel(ctx)
-	if err := c.client.Subscribe(subCtx, stream, handler, Partition(partition),
-		startPosition, consumer(c.groupID, c.opts.ConsumerID, epoch)); err != nil {
+	subCtx, cancel := context.WithCancel(sess.ctx)
+	sub.ctxCancel = cancel
+	wrapped := func(msg *Message, err error) {
+		if err != nil {
+			if errors.Is(err, ErrReadonlyPartition) {
+				sub.terminal.Store(true)
+			}
+			sub.dead.Store(true)
+			sub.cancel()
+		}
+		if sess.stopped.Load() {
+			return
+		}
+		handler(msg, err)
+		if msg != nil {
+			atomic.StoreInt64(&sub.offset, msg.Offset())
+		}
+	}
+	if err := c.client.Subscribe(subCtx, stream, wrapped, Partition(partition),
+		startPosition, consumer(c.groupID, c.opts.ConsumerID, sub.epoch)); err != nil {
 		cancel()
-		return nil, err
+		return err
 	}
-
-	return cancel, nil
+	return nil
 }
 
-func (c *Consumer) getStartPosition(ctx context.Context, stream string, partition int32) (SubscriptionOption, error) {
+func (c *Consumer) getStartPosition(ctx context.Context, stream string, partition int32,
+	consumed int64) (SubscriptionOption, error) {
+
 	cursor, err := c.client.FetchCursor(ctx, c.cursorID(), stream, partition)
 	if err != nil {
 		return nil, err
+	}
+	if consumed > cursor {
+		// Consumed further than committed (by the subscription this one
+		// replaces): continue after that.
+		cursor = consumed
 	}
 	var startPosition SubscriptionOption
 	if cursor == -1 {
@@ -592,26 +734,6 @@ func (c *Consumer) getStartPosition(ctx context.Context, stream string, partitio
 	return startPosition, nil
 }
 
-func (c *Consumer) wrapHandler(handler Handler) Handler {
-	return func(msg *Message, err error) {
-		handler(msg, err)
-		if msg != nil {
-			subscription := c.getSubscription(msg.Stream(), msg.Partition())
-			if subscription != nil {
-				atomic.StoreInt64(&subscription.offset, msg.Offset())
-			}
-		}
-	}
-}
-
-func (c *Consumer) getSubscription(stream string, partition int32) *subscription {
-	sub, ok := c.subscriptions.Load(subscriptionKey(stream, partition))
-	if !ok {
-		return nil
-	}
-	return sub.(*subscription)
-}
-
 func (c *Consumer) resetSubscriptions() {
 	c.subscriptions.Range(func(key interface{}, value interface{}) bool {
 		c.subscriptions.Delete(key)
@@ -621,14 +743,6 @@ func (c *Consumer) resetSubscriptions() {
 
 func (c *Consumer) cursorID() string {
 	return fmt.Sprintf("__group:%s", c.groupID)
-}
-
-func (c *Consumer) startGoroutine(f func()) {
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		f()
-	}()
 }
 
 func subscriptionKey(stream string, partition int32) string {
