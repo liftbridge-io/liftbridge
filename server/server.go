@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -72,9 +73,11 @@ func (s *Server) getAuthzEnforcer() *authzEnforcer {
 // Server is the main Liftbridge object. Create it by calling New or
 // RunServerWithConfig.
 type Server struct {
-	started            int32  // Atomic: Start completed
-	startupRaftIndex   uint64 // Atomic: leader epochs this server may have led with state it no longer has (Raft log end at startup, raised by snapshot installs)
-	joiningWithoutData bool   // Set at startup if this server joins the cluster without its data (see joiningMarker)
+	started            int32       // Atomic: Start completed
+	startupRaftIndex   uint64      // Atomic: leader epochs this server may have led with state it no longer has (Raft log end at startup, raised by snapshot installs)
+	joiningWithoutData bool        // Set at startup if this server joins the cluster without its data (see joiningMarker)
+	raftBootstrap      bool        // Set at startup if this server bootstraps the metadata Raft group (see joinDecision)
+	raftHadState       atomic.Bool // Set at startup if this server had metadata Raft state on disk (see serveStateProbe)
 	fencesMu           sync.Mutex
 	fences             map[fenceKey]struct{} // Leader epochs being fenced (see fenceRestartedLeader)
 	fenceSlots         chan struct{}         // Limits concurrent fence attempts
@@ -208,6 +211,17 @@ func (s *Server) Start() (err error) {
 
 	if err := s.createNATSConns(); err != nil {
 		return errors.Wrap(err, "failed to connect to NATS")
+	}
+
+	// Answer servers starting without state whether this one has some, before
+	// the metadata recovery (see clusterExists).
+	hadState, err := s.hasRaftState()
+	if err != nil {
+		return errors.Wrap(err, "failed to check metadata Raft state")
+	}
+	s.raftHadState.Store(hadState)
+	if err := s.serveStateProbe(); err != nil {
+		return errors.Wrap(err, "failed to subscribe to state probes")
 	}
 
 	listenAddress := s.config.GetListenAddress()
@@ -881,6 +895,19 @@ func (s *Server) leadershipAcquired(raft *raftNode) error {
 
 	if err := s.cursors.Initialize(); err != nil {
 		return err
+	}
+
+	// A server that bootstrapped the cluster never joins it: admit it (see
+	// ResetServerOp), so that if it loses its data and rejoins, it's reset.
+	if !s.metadata.IsAdmitted(s.config.Clustering.ServerID) && !s.joinHolding() {
+		self := s.config.Clustering.ServerID
+		s.startGoroutine(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
+			defer cancel()
+			if _, err := s.metadata.ResetServer(ctx, self); err != nil {
+				s.logger.Warnf("Failed to record server %s as admitted: %v", self, err)
+			}
+		})
 	}
 
 	raft.setLeader(true)

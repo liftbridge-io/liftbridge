@@ -47,6 +47,10 @@ func startWipeCluster(t *testing.T, ids []string, tweak func(*Config)) *wipeClus
 		members, err := ml.metadata.getClusterServerIDs()
 		return err == nil && len(members) == len(ids)
 	}, 10*time.Second, 50*time.Millisecond)
+	// Servers that join start their partitions once admitted.
+	for _, id := range ids {
+		c.joined(id)
+	}
 	return c
 }
 

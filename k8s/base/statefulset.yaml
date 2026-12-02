@@ -18,6 +18,10 @@ spec:
       containers:
         - name: liftbridge
           image: liftbridge
+          env:
+            # Must match replicas (the entrypoint lists the peers from it).
+            - name: REPLICAS
+              value: "3"
           ports:
             - name: grpc
               containerPort: 9292

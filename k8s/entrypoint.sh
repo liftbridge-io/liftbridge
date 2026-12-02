@@ -1,14 +1,22 @@
 #!/bin/bash
 
 CLUSTER_NAME=${CLUSTER_NAME:=cluster}
+# REPLICAS must match the StatefulSet's replicas.
+REPLICAS=${REPLICAS:=3}
 
-if [[ "$HOSTNAME" =~ -0$ ]] && [[ "$SKIP_SEED" != "true" ]];
-then
-  echo "Running in $HOSTNAME as a bootstrap seed..."
-  # exec so liftbridge is PID 1 and receives SIGTERM (bash as PID 1 doesn't
-  # forward it, so the pod would wait for SIGKILL).
-  LIFTBRIDGE_HOST=$(hostname -i | awk '{print $1}') exec liftbridge --data-dir=/data --config /etc/liftbridge.yaml --raft-bootstrap-seed --id="${CLUSTER_NAME}-$HOSTNAME" --clustering-advertise="$(hostname -i | awk '{print $1}'):9393"
-else
-  echo "Running in $HOSTNAME..."
-  LIFTBRIDGE_HOST=$(hostname -i | awk '{print $1}') exec liftbridge --data-dir=/data --config /etc/liftbridge.yaml --id="${CLUSTER_NAME}-$HOSTNAME" --clustering-advertise="$(hostname -i | awk '{print $1}'):9393"
-fi
+# Every pod bootstraps with the full list of peers (raft.bootstrap.peers)
+# rather than one pod as a seed: a pod that lost its data volume then rejoins
+# the cluster safely, whatever order the pods start in.
+SET=${HOSTNAME%-*}
+PEERS=""
+for ((i = 0; i < REPLICAS; i++)); do
+  PEERS="${PEERS:+$PEERS,}${CLUSTER_NAME}-${SET}-$i"
+done
+IP=$(hostname -i | awk '{print $1}')
+
+echo "Running in $HOSTNAME (peers $PEERS)..."
+# exec so liftbridge is PID 1 and receives SIGTERM (bash as PID 1 doesn't
+# forward it, so the pod would wait for SIGKILL).
+LIFTBRIDGE_HOST=$IP exec liftbridge --data-dir=/data --config /etc/liftbridge.yaml \
+  --raft-bootstrap-peers="$PEERS" --id="${CLUSTER_NAME}-$HOSTNAME" \
+  --clustering-advertise="$IP:9393"

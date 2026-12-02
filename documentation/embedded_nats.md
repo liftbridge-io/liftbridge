@@ -38,13 +38,14 @@ Every node needs:
 - `clustering.secret`: a shared secret, required for any node that connects to
   others (even on loopback): anything that could route in without it could
   join the cluster, read its traffic and take part in its Raft group.
-- A unique `clustering.server.id`, and `clustering.raft.bootstrap.seed` on one
-  node only (or `clustering.raft.bootstrap.peers` on all of them).
+- A unique `clustering.server.id`, and either `clustering.raft.bootstrap.peers`
+  (the IDs of all the nodes) on all of them, or `clustering.raft.bootstrap.seed`
+  on one node only.
 
 ```yaml
 clustering:
   server.id: a
-  raft.bootstrap.seed: true     # on node a only
+  raft.bootstrap.peers: [a, b, c]   # on every node
   listen: 0.0.0.0:9393
   seeds:
     - node-a:9393
@@ -52,6 +53,16 @@ clustering:
     - node-c:9393
   secret: <shared secret>
 ```
+
+Prefer `raft.bootstrap.peers` for a fixed set of nodes: the nodes can start in
+any order, and a node that comes back without its data (a lost volume) rejoins
+the cluster safely, without the cluster counting it as having the messages it
+lost (see [the replication
+protocol](./replication_protocol.md#server-that-lost-its-data)). A node started
+with `raft.bootstrap.seed` and no data asks the other nodes before
+bootstrapping: if one has cluster state, it joins instead; it bootstraps only
+once another node answered that it has none, and waits (logging why) while no
+other node answers.
 
 Behind NAT or in containers, set `clustering.advertise` to the address other
 nodes should dial. In Kubernetes, use a StatefulSet with a headless service

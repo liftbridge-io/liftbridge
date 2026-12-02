@@ -43,6 +43,12 @@ func cleanupStorage(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Test seeds start before their peers: don't make them wait for one to
+// answer the state probe (see clusterExists, tested explicitly).
+func init() {
+	skipSeedProbe = true
+}
+
 func getTestConfig(id string, bootstrap bool, port int) *Config {
 	config := NewDefaultConfig()
 	config.Clustering.RaftBootstrapSeed = bootstrap

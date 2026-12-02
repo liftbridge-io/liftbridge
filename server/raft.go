@@ -289,75 +289,40 @@ func (r *raftLogger) Close() error { return nil }
 // an existing cluster, this will attempt to join for up to 30 seconds before
 // giving up and returning an error.
 func (s *Server) setupMetadataRaft() (*raftNode, error) {
-	node, existingState, err := s.createRaftNode()
+	node, _, err := s.createRaftNode()
 	if err != nil {
 		return nil, err
 	}
 
-	// Bootstrap if there is no previous state and we are starting this node as
-	// a seed or a cluster configuration is provided.
-	bootstrap := !existingState &&
-		(s.config.Clustering.RaftBootstrapSeed || len(s.config.Clustering.RaftBootstrapPeers) > 0)
-	if bootstrap {
+	// Bootstrap if createRaftNode decided to (a new cluster, or peers mode
+	// without state, see joinDecision).
+	if s.raftBootstrap {
 		if err := s.bootstrapCluster(node.Raft); err != nil {
 			node.shutdown()
 			return nil, err
 		}
 		s.logger.Debug("Successfully bootstrapped metadata Raft group")
-	} else if !existingState || s.joiningWithoutData {
-		// Attempt to join the cluster if we're not bootstrapping (and
-		// again after a restart before an earlier join finished, see
-		// joiningMarker).
-		req, err := proto.MarshalRaftJoinRequest(&proto.RaftJoinRequest{
-			NodeID:   s.config.Clustering.ServerID,
-			NodeAddr: s.config.Clustering.ServerID, // NATS transport uses ID for addr.
-		})
-		if err != nil {
-			panic(err)
-		}
-		joined := false
-		// Attempt to join for up to 30 seconds before giving up.
-		for i := 0; i < raftJoinAttempts; i++ {
-			s.logger.Debug("Attempting to join metadata Raft group...")
-			r, err := s.ncRaft.Request(fmt.Sprintf("%s.join", s.baseMetadataRaftSubject()),
-				req, defaultJoinRaftGroupTimeout)
-			if err != nil {
-				time.Sleep(time.Second)
-				continue
+	}
+	if s.joiningWithoutData {
+		switch {
+		case s.raftBootstrap:
+			// Peers mode: the cluster may not have a leader until more
+			// peers start, so don't block startup on the join. The
+			// partitions are held until it's done (see joinHold).
+			s.startGoroutine(func() {
+				if err := s.joinCluster(true); err != nil {
+					s.logger.Errorf("Failed to join metadata Raft group: %v", err)
+				}
+			})
+		default:
+			// A server with bootstrap flags waits for the cluster as long
+			// as it takes; a plain joiner gives up (and joins again when
+			// restarted, see joiningMarker).
+			unlimited := s.config.Clustering.RaftBootstrapSeed || len(s.config.Clustering.RaftBootstrapPeers) > 0
+			if err := s.joinCluster(unlimited); err != nil {
+				node.shutdown()
+				return nil, err
 			}
-			resp, err := proto.UnmarshalRaftJoinResponse(r.Data)
-			if err != nil {
-				time.Sleep(time.Second)
-				continue
-			}
-			if resp.Error != "" {
-				time.Sleep(time.Second)
-				continue
-			}
-			if resp.Index == 0 {
-				// No index: the server can't tell when it's past its
-				// reset (see recoveryState.joinHold). Ask again.
-				time.Sleep(time.Second)
-				continue
-			}
-			if testAfterJoin != nil {
-				testAfterJoin(s, resp.Index)
-			}
-			s.setJoinIndex(resp.Index)
-			joined = true
-			break
-		}
-		if joined {
-			s.logger.Debug("Successfully joined metadata Raft group")
-		} else {
-			node.shutdown()
-			routes := 0
-			if s.embeddedNATS != nil {
-				routes = s.embeddedNATS.NumRoutes()
-			}
-			return nil, fmt.Errorf("failed to join metadata Raft group (routes to other nodes: %d): "+
-				"check that clustering.seeds lists reachable nodes and that clustering.secret "+
-				"and clustering.tls match theirs", routes)
 		}
 	}
 	if s.config.Clustering.RaftBootstrapSeed {
@@ -368,6 +333,63 @@ func (s *Server) setupMetadataRaft() (*raftNode, error) {
 	}
 
 	return node, nil
+}
+
+// joinCluster asks the metadata leader to admit this server, and records the
+// index it answers with (see recoveryState.joinHold). It gives up after
+// raftJoinAttempts unless unlimited.
+func (s *Server) joinCluster(unlimited bool) error {
+	req, err := proto.MarshalRaftJoinRequest(&proto.RaftJoinRequest{
+		NodeID:   s.config.Clustering.ServerID,
+		NodeAddr: s.config.Clustering.ServerID, // NATS transport uses ID for addr.
+	})
+	if err != nil {
+		panic(err)
+	}
+	lastLog := time.Now()
+	for i := 0; unlimited || i < raftJoinAttempts; i++ {
+		select {
+		case <-s.shutdownCh:
+			return errors.New("server is stopping")
+		default:
+		}
+		if i > 0 {
+			time.Sleep(time.Second)
+		}
+		if unlimited && i > 0 && time.Since(lastLog) > 30*time.Second {
+			s.logger.Warnf("Still waiting for the metadata leader to admit this server; its " +
+				"partitions don't start until it does")
+			lastLog = time.Now()
+		}
+		s.logger.Debug("Attempting to join metadata Raft group...")
+		r, err := s.ncRaft.Request(fmt.Sprintf("%s.join", s.baseMetadataRaftSubject()),
+			req, defaultJoinRaftGroupTimeout)
+		if err != nil {
+			continue
+		}
+		resp, err := proto.UnmarshalRaftJoinResponse(r.Data)
+		if err != nil || resp.Error != "" {
+			continue
+		}
+		if resp.Index == 0 {
+			// No index: the server can't tell when it's past its reset
+			// (see recoveryState.joinHold). Ask again.
+			continue
+		}
+		if testAfterJoin != nil {
+			testAfterJoin(s, resp.Index)
+		}
+		s.setJoinIndex(resp.Index)
+		s.logger.Debug("Successfully joined metadata Raft group")
+		return nil
+	}
+	routes := 0
+	if s.embeddedNATS != nil {
+		routes = s.embeddedNATS.NumRoutes()
+	}
+	return fmt.Errorf("failed to join metadata Raft group (routes to other nodes: %d): "+
+		"check that clustering.seeds lists reachable nodes and that clustering.secret "+
+		"and clustering.tls match theirs", routes)
 }
 
 // bootstrapCluster bootstraps the node for the provided Raft group either as a
@@ -572,26 +594,26 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		s.recovery.firstApply = true
 		s.fsmMu.Unlock()
 	}
-	// Without state, a server that doesn't bootstrap joins (see
-	// setupMetadataRaft). It holds its partitions until past its join, and
-	// records that durably first: Raft persists state (a term, entries) as
-	// soon as the metadata leader reaches it, so after a restart before the
-	// join finished it would otherwise start as a member in good standing.
-	joining := !existingState && !s.config.Clustering.RaftBootstrapSeed &&
-		len(s.config.Clustering.RaftBootstrapPeers) == 0
-	if joining {
+	// Decide whether this server bootstraps a new cluster and whether it
+	// joins without its data (see joinDecision). Joining holds its partitions
+	// until it's past its join, recorded durably first: Raft persists state
+	// (a term, entries) as soon as the metadata leader reaches it, so after a
+	// restart before the join finished it would otherwise start as a member
+	// in good standing.
+	bootstrap, joining, writeMarker, err := s.joinDecision(existingState)
+	if err != nil {
+		tr.Close()
+		logStore.Close()
+		return nil, false, err
+	}
+	if writeMarker {
 		if err := s.writeJoiningMarker(); err != nil {
 			tr.Close()
 			logStore.Close()
 			return nil, false, err
 		}
-	} else if _, err := os.Stat(s.joiningMarkerPath()); err == nil {
-		joining = true
-	} else if !os.IsNotExist(err) {
-		tr.Close()
-		logStore.Close()
-		return nil, false, fmt.Errorf("failed to check the joining marker: %w", err)
 	}
+	s.raftBootstrap = bootstrap
 	s.joiningWithoutData = joining
 	s.fsmMu.Lock()
 	s.recovery.joinHold = joining
@@ -695,35 +717,25 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 		}
 
 		// A server only asks to join when it has no Raft state (or restarted
-		// before an earlier join finished). If it's already a member, it lost
-		// its state (and its partition data, kept in the same data
-		// directory): remove it from every ISR before it rejoins, or a
-		// failover could elect it with none of the committed messages (#563).
-		// A retry after a lost response looks the same: the reset then also
-		// applies to partitions created since the server's first admission,
-		// which it rejoins after catching up, like any other.
-		var resetIndex uint64
-		member, err := isMember(node, req.NodeID)
+		// before an earlier join finished). The first time, this admits it.
+		// If it was admitted before, it lost its state (and its partition
+		// data, kept in the same data directory): it's removed from every
+		// ISR before it rejoins, or a failover could elect it with none of
+		// the committed messages (#563). See ResetServerOp.
+		wasAdmitted := s.metadata.IsAdmitted(req.NodeID)
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
+		resetIndex, err := s.metadata.ResetServer(ctx, req.NodeID)
+		cancel()
 		if err != nil {
-			resp.Error = fmt.Sprintf("failed to read the Raft configuration: %v", err)
+			resp.Error = fmt.Sprintf("failed to admit server %s: %v", req.NodeID, err)
+			s.logger.Errorf("Failed to add server %s to metadata Raft group: %s", req.NodeID, resp.Error)
 			r, _ := proto.MarshalRaftJoinResponse(resp)
 			msg.Respond(r)
 			return
 		}
-		if member {
-			ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
-			index, err := s.metadata.ResetServer(ctx, req.NodeID)
-			cancel()
-			if err != nil {
-				resp.Error = fmt.Sprintf("failed to reset server %s that lost its state: %v", req.NodeID, err)
-				s.logger.Errorf("Failed to add server %s to metadata Raft group: %s", req.NodeID, resp.Error)
-				r, _ := proto.MarshalRaftJoinResponse(resp)
-				msg.Respond(r)
-				return
-			}
+		if wasAdmitted {
 			s.logger.Warnf("Server %s rejoined the metadata Raft group without state: it lost its data. "+
 				"Removed it from every ISR; it rejoins them once it has caught up", req.NodeID)
-			resetIndex = index
 		}
 
 		// Add the node to the cluster with appropriate suffrage. This is
@@ -816,20 +828,6 @@ func computeDeadline(ctx context.Context) time.Time {
 	return time.Now().Add(defaultRaftApplyTimeout)
 }
 
-// isMember reports whether the given server is in the Raft configuration.
-func isMember(node *raft.Raft, id string) (bool, error) {
-	future := node.GetConfiguration()
-	if err := future.Error(); err != nil {
-		return false, err
-	}
-	for _, srv := range future.Configuration().Servers {
-		if srv.ID == raft.ServerID(id) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // testDropJoin, if set and true for a server, makes it drop join requests
 // (for unit tests).
 var testDropJoin func(*Server) bool
@@ -837,3 +835,175 @@ var testDropJoin func(*Server) bool
 // testAfterJoin, if set, is called when a join is answered, before the server
 // records the answer (for unit tests).
 var testAfterJoin func(*Server, uint64)
+
+// joinDecision decides how a starting server enters the metadata Raft group:
+// whether it bootstraps a new cluster, whether it joins without its data (so
+// it's reset and holds its partitions until past its join, see
+// recoveryState.joinHold), and whether to write the joining marker for that.
+//
+//   - With Raft state: neither, unless the joining marker says an earlier join
+//     didn't finish.
+//   - With the joining marker but no state: join; never bootstrap a seed.
+//   - Peers mode without state: bootstrap the peers configuration (the same as
+//     the cluster's, and needed for a new cluster's first election) and join.
+//     On a new cluster the reset changes nothing; a peer that lost its data
+//     is reset. There's no timing involved.
+//   - Seed mode without state: a seed that can't have routes (no secret)
+//     bootstraps. Otherwise it asks the other servers first (see
+//     clusterExists): if one has state, this seed lost its data and joins;
+//     it bootstraps only once another server answered it has none.
+//   - Otherwise (no bootstrap flags, no state): join.
+func (s *Server) joinDecision(existingState bool) (bootstrap, joining, writeMarker bool, err error) {
+	var (
+		seed  = s.config.Clustering.RaftBootstrapSeed
+		peers = len(s.config.Clustering.RaftBootstrapPeers) > 0
+	)
+	marker := false
+	if _, err := os.Stat(s.joiningMarkerPath()); err == nil {
+		marker = true
+	} else if !os.IsNotExist(err) {
+		return false, false, false, fmt.Errorf("failed to check the joining marker: %w", err)
+	}
+	switch {
+	case existingState:
+		return false, marker, false, nil
+	case peers:
+		return true, true, !marker, nil
+	case marker:
+		return false, true, false, nil
+	case seed:
+		if s.config.Clustering.Secret == "" || skipSeedProbe {
+			return true, false, false, nil
+		}
+		exists, err := s.clusterExists()
+		if err != nil {
+			return false, false, false, err
+		}
+		if exists {
+			return false, true, true, nil
+		}
+		return true, false, false, nil
+	default:
+		return false, true, true, nil
+	}
+}
+
+// hasRaftState reports whether this server has metadata Raft state on disk,
+// before the Raft node is created (see serveStateProbe).
+func (s *Server) hasRaftState() (bool, error) {
+	path := filepath.Join(s.config.DataDir, "raft")
+	if _, err := os.Stat(filepath.Join(path, "raft.db")); os.IsNotExist(err) {
+		return false, nil
+	}
+	store, err := raftboltdb.NewBoltStore(filepath.Join(path, "raft.db"))
+	if err != nil {
+		return false, err
+	}
+	defer store.Close()
+	snapshots, err := raft.NewFileSnapshotStore(path, s.config.Clustering.RaftSnapshots, io.Discard)
+	if err != nil {
+		return false, err
+	}
+	return raft.HasExistingState(store, store, snapshots)
+}
+
+// skipSeedProbe makes a seed without state bootstrap without asking the other
+// servers first (for unit tests, which start a seed before its peers).
+var skipSeedProbe bool
+
+// stateProbeSubject is the subject servers answer whether they have Raft
+// state on (see clusterExists).
+func (s *Server) stateProbeSubject() string {
+	return s.baseMetadataRaftSubject() + ".state"
+}
+
+// serveStateProbe answers state probes from servers starting without state:
+// "1 <id>" if this server has Raft state (on disk when it started, or since),
+// "0 <id>" otherwise. It's subscribed right after the NATS connections exist,
+// before the (possibly slow) metadata recovery, so a starting cluster answers.
+func (s *Server) serveStateProbe() error {
+	_, err := s.ncRaft.Subscribe(s.stateProbeSubject(), func(m *nats.Msg) {
+		state := "0"
+		if s.raftHadState.Load() {
+			state = "1"
+		} else if v := s.raft.Load(); v != nil && v.(*raftNode).LastIndex() > 0 {
+			state = "1"
+		}
+		m.Respond([]byte(state + " " + s.config.Clustering.ServerID))
+	})
+	return err
+}
+
+// clusterExists asks the other servers whether any has Raft state, for a seed
+// starting without state: if one does, the cluster exists and this seed lost
+// its data. It returns false only once another server answered it has no
+// state (and none answered it has, for a moment after); while no other server
+// answers (routes not up yet, peers still starting, a misconfigured secret)
+// it keeps asking, rather than bootstrap a second cluster.
+func (s *Server) clusterExists() (bool, error) {
+	inbox := nats.NewInbox()
+	sub, err := s.ncRaft.SubscribeSync(inbox)
+	if err != nil {
+		return false, err
+	}
+	defer sub.Unsubscribe()
+	var (
+		self      = s.config.Clustering.ServerID
+		noState   time.Time // First "no state" answer
+		lastLog   = time.Now()
+		heardFrom = map[string]bool{}
+	)
+	for {
+		select {
+		case <-s.shutdownCh:
+			return false, errors.New("server is stopping")
+		default:
+		}
+		if err := s.ncRaft.PublishRequest(s.stateProbeSubject(), inbox, nil); err != nil {
+			return false, err
+		}
+		deadline := time.Now().Add(stateProbeInterval)
+		for {
+			msg, err := sub.NextMsg(time.Until(deadline))
+			if err != nil {
+				break // Interval over
+			}
+			var state, id string
+			if _, err := fmt.Sscan(string(msg.Data), &state, &id); err != nil || id == self {
+				continue
+			}
+			if state == "1" {
+				s.logger.Warnf("Server %s has metadata Raft state: the cluster exists and this seed "+
+					"lost its data. Joining it instead of bootstrapping a new one", id)
+				return true, nil
+			}
+			if !heardFrom[id] {
+				heardFrom[id] = true
+				if noState.IsZero() {
+					noState = time.Now()
+				}
+			}
+		}
+		if !noState.IsZero() && time.Since(noState) >= stateProbeSettle {
+			s.logger.Infof("No other server has metadata Raft state (asked %d): bootstrapping a new cluster",
+				len(heardFrom))
+			return false, nil
+		}
+		if time.Since(lastLog) > 10*time.Second {
+			s.logger.Warnf("Waiting for another server to answer before bootstrapping: this seed has no " +
+				"Raft state, and bootstrapping while the cluster exists would split it. Check that " +
+				"clustering.seeds, clustering.secret and clustering.tls let the servers connect")
+			lastLog = time.Now()
+		}
+	}
+}
+
+const (
+	// stateProbeInterval is how often a seed starting without state asks
+	// again (a request sent before the other servers' subscriptions reach
+	// it is lost).
+	stateProbeInterval = 200 * time.Millisecond
+	// stateProbeSettle is how long a seed keeps asking after the first
+	// "no state" answer, for a server with state to answer too.
+	stateProbeSettle = 2 * time.Second
+)

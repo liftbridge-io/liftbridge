@@ -174,6 +174,7 @@ func (s *Server) restoreMetadata(snap *proto.MetadataSnapshot) error {
 			return err
 		}
 	}
+	s.metadata.restoreAdmitted(snap.AdmittedServers)
 	return nil
 }
 

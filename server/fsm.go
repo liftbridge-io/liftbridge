@@ -169,9 +169,13 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 		}
 	case proto.Op_RESET_SERVER:
 		id := log.ResetServerOp.ServerID
-		changed, alone, err := s.metadata.applyResetServer(id, index)
+		admitted, changed, alone, err := s.metadata.applyResetServer(id, index)
 		if err != nil {
 			return nil, err
+		}
+		if admitted {
+			s.logger.Debugf("fsm: Admitted server %s", id)
+			break
 		}
 		s.entryWarnf(recovered, "fsm: Server %s rejoined without its data: removed it from the ISR "+
 			"of %d partitions (moving the ones it led)", id, len(changed))
@@ -463,8 +467,9 @@ func (s *Server) Snapshot() (raft.FSMSnapshot, error) {
 		}
 	}
 	return &fsmSnapshot{&proto.MetadataSnapshot{
-		Streams: protoStreams,
-		Groups:  protoGroups,
+		Streams:         protoStreams,
+		Groups:          protoGroups,
+		AdmittedServers: s.metadata.admittedServers(),
 	}}, nil
 }
 

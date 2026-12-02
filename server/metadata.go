@@ -76,6 +76,7 @@ type metadataAPI struct {
 	*Server
 	streams            map[string]*stream
 	mu                 sync.RWMutex
+	admitted           map[string]bool // Servers that took part in the cluster, guarded by mu (see ResetServerOp)
 	partitionFailovers map[partitionFailoverKey]*failoverStatus
 	// Broker survey state (broker_survey.go), guarded by surveyMu.
 	surveyMu          sync.Mutex
@@ -1311,7 +1312,20 @@ func (m *metadataAPI) ResetServer(ctx context.Context, serverID string) (uint64,
 // left alone: the server was its only in-sync replica (see
 // partition.lostData). It returns the partitions changed and those left
 // alone.
-func (m *metadataAPI) applyResetServer(serverID string, index uint64) (changed, alone []*partition, err error) {
+func (m *metadataAPI) applyResetServer(serverID string, index uint64) (admitted bool, changed, alone []*partition, err error) {
+	// A server's first join admits it: it had no data to lose. (A new peer
+	// joins after partitions it's a replica of may have been created: those
+	// start empty everywhere.)
+	m.mu.Lock()
+	if m.admitted == nil {
+		m.admitted = make(map[string]bool)
+	}
+	if !m.admitted[serverID] {
+		m.admitted[serverID] = true
+		m.mu.Unlock()
+		return true, nil, nil, nil
+	}
+	m.mu.Unlock()
 	for _, stream := range m.GetStreams() {
 		for _, p := range stream.GetPartitions() {
 			if p.GetEpoch() >= index {
@@ -1341,12 +1355,12 @@ func (m *metadataAPI) applyResetServer(serverID string, index uint64) (changed, 
 			}
 			leader, _ := p.GetLeader()
 			if err := p.RemoveFromISR(serverID); err != nil {
-				return changed, alone, errors.Wrapf(err, "failed to remove %s from ISR of partition %s", serverID, p)
+				return false, changed, alone, errors.Wrapf(err, "failed to remove %s from ISR of partition %s", serverID, p)
 			}
 			if leader == serverID {
 				sort.Strings(others)
 				if err := p.SetLeader(others[0], index); err != nil {
-					return changed, alone, errors.Wrapf(err, "failed to change leader of partition %s", p)
+					return false, changed, alone, errors.Wrapf(err, "failed to change leader of partition %s", p)
 				}
 				m.stats.Lock()
 				if m.stats.brokerLeaderLoad[serverID] > 0 {
@@ -1359,7 +1373,38 @@ func (m *metadataAPI) applyResetServer(serverID string, index uint64) (changed, 
 			changed = append(changed, p)
 		}
 	}
-	return changed, alone, nil
+	return false, changed, alone, nil
+}
+
+// IsAdmitted reports whether the server took part in the cluster (see
+// ResetServerOp).
+func (m *metadataAPI) IsAdmitted(serverID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.admitted[serverID]
+}
+
+// admittedServers returns the servers that took part in the cluster, sorted.
+func (m *metadataAPI) admittedServers() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ids := make([]string, 0, len(m.admitted))
+	for id := range m.admitted {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// restoreAdmitted sets the servers that took part in the cluster (from a
+// snapshot).
+func (m *metadataAPI) restoreAdmitted(ids []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.admitted = make(map[string]bool, len(ids))
+	for _, id := range ids {
+		m.admitted[id] = true
+	}
 }
 
 func containsString(values []string, value string) bool {
@@ -1510,6 +1555,7 @@ func (m *metadataAPI) Reset() error {
 		}
 	}
 	m.streams = make(map[string]*stream)
+	m.admitted = make(map[string]bool)
 	m.consumerGroupsMu.Lock()
 	defer m.consumerGroupsMu.Unlock()
 	for _, group := range m.getConsumerGroups() {

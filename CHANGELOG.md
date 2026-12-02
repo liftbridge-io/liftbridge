@@ -180,8 +180,16 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   - **Where it was the only in-sync replica,** the partition stays offline
     (marked with a `lost-data` file) instead of leading empty, which would
     truncate out-of-sync replicas that still have older messages.
-  - **Not covered yet:** a wiped server started with `raft.bootstrap.seed` or
-    `raft.bootstrap.peers` bootstraps instead of joining.
+  - **Servers started with bootstrap flags:**
+    - **Peers mode** (`raft.bootstrap.peers`): a server without state
+      bootstraps and also joins, so it's reset.
+    - **Seed mode** (`raft.bootstrap.seed`): a server without state that can
+      connect to others asks them first. If one has cluster state, it joins
+      instead of starting a second cluster. It bootstraps only once another
+      server answered that it has none.
+  - **Shipped deployments:** `k8s/` and `docker/dev-cluster` now start every
+    server in peers mode. Set the `REPLICAS` environment variable of the
+    StatefulSet to its replica count.
   - **Upgrade:** the fix adds a metadata operation that servers built before
     it can't apply. Upgrade every server before one rejoins without its data.
 - **Committed data hidden after a crash (#532).** The high watermark is

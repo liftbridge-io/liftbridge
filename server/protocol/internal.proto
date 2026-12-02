@@ -43,8 +43,9 @@ message RaftLog {
     ResetServerOp                    resetServerOp                    = 15;
 }
 
-// ResetServerOp records that a server lost its data (it rejoined the metadata
-// Raft group without state): it's removed from every ISR that has other
+// ResetServerOp is applied when a server joins the metadata Raft group without
+// state. The first time for a server, it's admitted: it had no data to lose.
+// After that, it lost its data: it's removed from every ISR that has other
 // members, and the partitions it leads move to another ISR member.
 message ResetServerOp {
     string serverID = 1;
@@ -220,8 +221,9 @@ message RaftJoinResponse {
 }
 
 message MetadataSnapshot {
-    repeated Stream        streams = 1;
-    repeated ConsumerGroup groups  = 2;
+    repeated Stream        streams         = 1;
+    repeated ConsumerGroup groups          = 2;
+    repeated string        admittedServers = 3; // Servers that took part in the cluster (see ResetServerOp)
 }
 
 message ReplicationRequest {

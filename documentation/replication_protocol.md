@@ -139,9 +139,10 @@ it's done joins again. It then catches up as a follower and rejoins each ISR
 like any other. Until it does, an ISR can be below the minimum ISR size, and
 publishes that need it wait.
 
-A server started with `raft.bootstrap.seed` or `raft.bootstrap.peers` doesn't
-join when it has no state: it bootstraps. A wiped one isn't recognized yet
-(#563).
+A server started with `raft.bootstrap.peers` and no state bootstraps (its
+configuration is the cluster's) and also joins, so it's reset the same way. A
+server started with `raft.bootstrap.seed` and no state asks the other servers
+first: if one has state, it joins instead of bootstrapping.
 
 A partition whose only ISR member was that server has no copy of its committed
 messages left in sync. Leading it with an empty log would truncate any replica
