@@ -184,6 +184,30 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
     `raft.bootstrap.peers` bootstraps instead of joining.
   - **Upgrade:** the fix adds a metadata operation that servers built before
     it can't apply. Upgrade every server before one rejoins without its data.
+- **Committed data hidden after a crash (#532).** The high watermark is
+  checkpointed every few seconds, so after a `kill -9` it could come back below
+  messages that had been acked. Two cases were affected:
+  - **The leader is the only in-sync replica** (every single-replica stream,
+    and `__cursors` on a single node). These messages stayed invisible until
+    the next publish, and a committed cursor read back as -1. A leader that is
+    the only in-sync replica (and meets the minimum ISR size) now marks its
+    whole log committed when its term starts.
+  - **A new cursor partition leader that hadn't yet learned the last commit.**
+    After a failover, it could serve (and cache) an older cursor or -1. It now
+    waits until it has committed its log. Until then, `FetchCursor` answers a
+    retryable `Unavailable`, never a stale cursor. After a leader crash, that
+    lasts until the dead leader leaves the ISR
+    (`clustering.replica.max.lag.time`, 15s by default), and for as long as
+    the ISR is below the minimum ISR size. `SetCursor` can't commit in that
+    window either.
+  - **The cursor cache** no longer keeps a value older than the log's:
+    - one cached in an earlier term, when this server leads again;
+    - one read before a leadership change;
+    - one read while a concurrent `SetCursor` committed;
+    - one read while a `SetCursor` that failed for its caller was still
+      pending.
+  - **Readonly partitions:** a subscriber to a single-replica readonly
+    partition no longer waits forever at the end after such a crash.
 - **Go client consumer groups (#539).**
   - **Lost offsets:** a message delivered just as a subscription started
     could have its offset dropped, and a replaced subscription's stream could

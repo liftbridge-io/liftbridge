@@ -715,6 +715,15 @@ stream. This request mapping should be handled by the client implementation.
 the particular cursors partition does not exist, the server is not the leader
 for the cursors partition, or the server failed to load the cursor.
 
+**Retry on `Unavailable`.** A new cursors partition leader answers `Unavailable`
+until it has committed everything in its log. Until then its committed
+position may be behind a cursor committed under the previous leader, and the
+answer could be an older cursor. After a leader crash this lasts until the
+dead leader leaves the ISR (up to `clustering.replica.max.lag.time`, 15s by
+default), and for as long as the ISR is below the minimum ISR size. Clients should retry, like the Go client does, rather than treat it
+as a failure. The same code is returned when a paused cursors partition can't
+be resumed (for example, during a metadata leader change).
+
 In the Go client example above, `FetchCursor` takes four arguments:
 
 | Argument | Type | Description | Required |
