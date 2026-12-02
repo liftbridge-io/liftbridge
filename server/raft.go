@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -921,7 +922,7 @@ func (s *Server) joinDecision(existingState bool) (bootstrap, joining, writeMark
 	case marker:
 		return false, true, false, nil
 	case seed:
-		if s.config.Clustering.Secret == "" || skipSeedProbe || len(s.otherSeeds()) == 0 {
+		if s.config.Clustering.Secret == "" || skipSeedProbe {
 			return true, false, false, nil
 		}
 		exists, err := s.clusterExists()
@@ -979,18 +980,52 @@ func (s *Server) serveStateProbe() error {
 		} else if v := s.raft.Load(); v != nil && v.(*raftNode).LastIndex() > 0 {
 			state = "1"
 		}
-		m.Respond([]byte(state + " " + s.config.Clustering.ServerID))
+		port, ips := s.routeEndpoints()
+		m.Respond([]byte(state + " " + s.config.Clustering.ServerID + " " + port + " " + strings.Join(ips, ",")))
 	})
 	return err
 }
 
+// routeEndpoints returns the port and IPs other servers may dial to reach this
+// one's routes: the advertised address's, or the listen host's, or (listening
+// on every interface) every interface address.
+func (s *Server) routeEndpoints() (string, []string) {
+	host, port := s.config.Clustering.Listen.Host, strconv.Itoa(s.config.Clustering.Listen.Port)
+	if adv := s.config.Clustering.Advertise; adv != "" {
+		if h, p, err := net.SplitHostPort(adv); err == nil {
+			host, port = h, p
+		}
+	}
+	var ips []string
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() || host == "" {
+		if addrs, err := net.InterfaceAddrs(); err == nil {
+			for _, a := range addrs {
+				if n, ok := a.(*net.IPNet); ok {
+					ips = append(ips, n.IP.String())
+				}
+			}
+		}
+	} else if resolved, err := net.LookupIP(host); err == nil {
+		for _, ip := range resolved {
+			ips = append(ips, ip.String())
+		}
+	}
+	return port, ips
+}
+
 // clusterExists asks the other servers whether any has Raft state, for a seed
 // starting without state: if one does, the cluster exists and this seed lost
-// its data. It returns false only once every other server in
-// clustering.seeds answered it has no state (a new cluster, or one that lost
-// every server's data). While some don't answer (routes not up yet, servers
-// still starting, a misconfigured secret) it keeps asking, rather than
-// bootstrap a second cluster.
+// its data. Otherwise:
+//
+//   - With other servers in clustering.seeds, it returns false only once each
+//     of them answered it has no state (a new cluster, or one that lost every
+//     server's data). An answer counts for a seed only if it comes from that
+//     seed's address. While some haven't answered (routes not up yet, servers
+//     still starting, a misconfigured secret), it keeps asking, rather than
+//     bootstrap a second cluster.
+//   - With none (the others dial this seed, or it runs alone), it asks for
+//     stateProbeLoneWindow: a cluster that lists this seed answers within it,
+//     unless its servers are all still starting.
 func (s *Server) clusterExists() (bool, error) {
 	inbox := nats.NewInbox()
 	sub, err := s.ncRaft.SubscribeSync(inbox)
@@ -1000,9 +1035,10 @@ func (s *Server) clusterExists() (bool, error) {
 	defer sub.Unsubscribe()
 	var (
 		self     = s.config.Clustering.ServerID
-		required = len(s.otherSeeds())
+		seeds    = s.otherSeeds()
+		answered = make([]bool, len(seeds))
+		started  = time.Now()
 		lastLog  = time.Now()
-		noState  = map[string]bool{}
 	)
 	for {
 		select {
@@ -1019,8 +1055,8 @@ func (s *Server) clusterExists() (bool, error) {
 			if err != nil {
 				break // Interval over
 			}
-			var state, id string
-			if _, err := fmt.Sscan(string(msg.Data), &state, &id); err != nil || id == self {
+			var state, id, port, ipList string
+			if n, _ := fmt.Sscan(string(msg.Data), &state, &id, &port, &ipList); n < 2 || id == self {
 				continue
 			}
 			if state == "1" {
@@ -1028,21 +1064,61 @@ func (s *Server) clusterExists() (bool, error) {
 					"lost its data. Joining it instead of bootstrapping a new one", id)
 				return true, nil
 			}
-			noState[id] = true
+			ips := strings.Split(ipList, ",")
+			for i, seed := range seeds {
+				if !answered[i] && seedIs(seed, port, ips) {
+					answered[i] = true
+				}
+			}
 		}
-		if len(noState) >= required {
-			s.logger.Infof("None of the %d other servers has metadata Raft state: bootstrapping a new cluster",
-				len(noState))
+		if len(seeds) == 0 {
+			if time.Since(started) >= stateProbeLoneWindow {
+				s.logger.Infof("No other server has metadata Raft state: bootstrapping a new cluster")
+				return false, nil
+			}
+			continue
+		}
+		var missing []string
+		for i, seed := range seeds {
+			if !answered[i] {
+				missing = append(missing, seed)
+			}
+		}
+		if len(missing) == 0 {
+			s.logger.Infof("None of the %d other servers in clustering.seeds has metadata Raft state: "+
+				"bootstrapping a new cluster", len(seeds))
 			return false, nil
 		}
 		if time.Since(lastLog) > 10*time.Second {
-			s.logger.Warnf("Waiting for the other servers in clustering.seeds to answer before "+
-				"bootstrapping (%d of %d did): this seed has no Raft state, and bootstrapping while "+
-				"the cluster exists would split it. Check that clustering.seeds, clustering.secret "+
-				"and clustering.tls let the servers connect", len(noState), required)
+			s.logger.Warnf("Waiting for %v in clustering.seeds to answer before bootstrapping: this seed "+
+				"has no Raft state, and bootstrapping while the cluster exists would split it. Check "+
+				"that the servers run, and that clustering.seeds, clustering.secret and clustering.tls "+
+				"let them connect", missing)
 			lastLog = time.Now()
 		}
 	}
+}
+
+// seedIs reports whether the seed address ("host:port") is a server's whose
+// routes listen on the given port and IPs: the same port, and a host that is
+// one of the IPs or resolves to one.
+func seedIs(seed, port string, ips []string) bool {
+	host, seedPort, err := net.SplitHostPort(seed)
+	if err != nil || seedPort != port {
+		return false
+	}
+	seedIPs, err := net.LookupIP(host)
+	if err != nil {
+		return false
+	}
+	for _, a := range seedIPs {
+		for _, b := range ips {
+			if ip := net.ParseIP(b); ip != nil && a.Equal(ip) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // otherSeeds returns the addresses in clustering.seeds that aren't this
@@ -1061,8 +1137,8 @@ func (s *Server) otherSeeds() []string {
 }
 
 // isOwnRouteAddress reports whether addr is this server's route address: its
-// advertised address, or its listen port on a host that resolves to this
-// machine.
+// advertised address, or its listen port on a host that resolves to an
+// address of this machine's interfaces.
 func (s *Server) isOwnRouteAddress(addr string) bool {
 	if addr == s.config.Clustering.Advertise {
 		return true
@@ -1083,9 +1159,6 @@ func (s *Server) isOwnRouteAddress(addr string) bool {
 		return false
 	}
 	for _, ip := range ips {
-		if ip.IsLoopback() {
-			return true
-		}
 		for _, l := range locals {
 			if n, ok := l.(*net.IPNet); ok && n.IP.Equal(ip) {
 				return true
@@ -1095,6 +1168,12 @@ func (s *Server) isOwnRouteAddress(addr string) bool {
 	return false
 }
 
-// stateProbeInterval is how often a seed starting without state asks again (a
-// request sent before the other servers' subscriptions reach it is lost).
-const stateProbeInterval = 200 * time.Millisecond
+const (
+	// stateProbeInterval is how often a seed starting without state asks
+	// again (a request sent before the other servers' subscriptions reach it
+	// is lost).
+	stateProbeInterval = 200 * time.Millisecond
+	// stateProbeLoneWindow is how long a seed starting without state and
+	// without other seeds asks (see clusterExists).
+	stateProbeLoneWindow = 5 * time.Second
+)

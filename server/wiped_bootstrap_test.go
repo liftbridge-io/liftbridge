@@ -403,3 +403,108 @@ func TestWipedSeedWaitsForEverySeed(t *testing.T) {
 	got := readAll(t, client, "foo")
 	require.Len(t, got, 21, "committed messages lost: %v", got)
 }
+
+// Ensure a wiped seed whose clustering.seeds lists no other server (the others
+// dial it) still finds the cluster, which answers within the probe window, and
+// joins it instead of bootstrapping.
+func TestWipedLoneSeedJoins(t *testing.T) {
+	defer cleanupStorage(t)
+	c := startWipeCluster(t, []string{"a", "b", "c"}, nil)
+	defer c.stopAll()
+	client := c.client()
+	defer client.Close()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
+	waitForISR(t, 10*time.Second, "foo", 0, 3, c.running()...)
+	publishN(t, client, "foo", 0, 20)
+
+	c.stop("a")
+	c.wipe("a")
+	cfg := getTestConfig("a", true, c.configs["a"].Port)
+	cfg.Clustering.ShutdownHandoffTimeout = 0
+	cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+	cfg.Clustering.Seeds = seedsOf("a") // Only itself
+	s, done := startSeed(t, cfg)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(60 * time.Second):
+		t.Fatal("the wiped seed never started")
+	}
+	c.servers["a"] = s
+	require.False(t, s.raftBootstrap, "the wiped seed bootstrapped a new cluster")
+	c.joined("a")
+	publishN(t, client, "foo", 20, 1)
+	got := readAll(t, client, "foo")
+	require.Len(t, got, 21, "committed messages lost: %v", got)
+}
+
+// Ensure answers from servers that aren't in the seed's clustering.seeds don't
+// count: a wiped seed whose seeds are all down waits for them, even while new
+// servers answer they have no state.
+func TestSeedProbeIgnoresOtherServers(t *testing.T) {
+	defer cleanupStorage(t)
+	c := startWipeCluster(t, []string{"a", "b", "c"}, nil)
+	client := c.client()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
+	waitForISR(t, 10*time.Second, "foo", 0, 3, c.running()...)
+	publishN(t, client, "foo", 0, 20)
+	client.Close()
+	c.stopAll()
+	for _, id := range c.ids {
+		c.servers[id] = nil
+	}
+	c.wipe("a")
+
+	// d and e, new and not in a's seeds, answer they have no state.
+	var others []*Server
+	for i, id := range []string{"d", "e"} {
+		s := New(getTestConfig(id, false, 5060+i))
+		go s.Start()
+		others = append(others, s)
+	}
+	defer func() {
+		for _, s := range others {
+			s.Stop()
+		}
+	}()
+	cfg := getTestConfig("a", true, c.configs["a"].Port)
+	cfg.Clustering.ShutdownHandoffTimeout = 0
+	cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+	cfg.Clustering.Seeds = seedsOf("a", "b", "c")
+	s, done := startSeed(t, cfg)
+	select {
+	case err := <-done:
+		t.Fatalf("the wiped seed started (err %v) on answers from servers outside its seeds", err)
+	case <-time.After(4 * time.Second):
+	}
+	c.start("b")
+	c.start("c")
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(60 * time.Second):
+		t.Fatal("the wiped seed never started")
+	}
+	c.servers["a"] = s
+	defer c.stopAll()
+	require.False(t, s.raftBootstrap, "the wiped seed bootstrapped a second cluster")
+}
+
+// Ensure a seed recognizes its own route address (to skip it) only when the
+// port matches and the host is one of this machine's addresses, and matches
+// probe answers to seeds by port and IP.
+func TestSeedAddresses(t *testing.T) {
+	cfg := getTestConfig("a", true, 5050)
+	cfg.Clustering.Listen = HostPort{Host: "127.0.0.1", Port: 9393}
+	s := New(cfg)
+	require.True(t, s.isOwnRouteAddress("127.0.0.1:9393"))
+	require.True(t, s.isOwnRouteAddress("localhost:9393"))
+	require.False(t, s.isOwnRouteAddress("127.0.0.1:9394"), "another port is another server")
+	require.False(t, s.isOwnRouteAddress("127.0.0.2:9393"), "another loopback address is another server")
+	require.False(t, s.isOwnRouteAddress("unresolvable.invalid:9393"))
+
+	require.True(t, seedIs("127.0.0.1:9394", "9394", []string{"127.0.0.1"}))
+	require.True(t, seedIs("localhost:9394", "9394", []string{"10.0.0.5", "127.0.0.1"}))
+	require.False(t, seedIs("127.0.0.1:9394", "9393", []string{"127.0.0.1"}))
+	require.False(t, seedIs("127.0.0.2:9394", "9394", []string{"127.0.0.1"}))
+}

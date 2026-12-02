@@ -192,8 +192,10 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
     - **Seed mode** (`raft.bootstrap.seed`): a server without state asks the
       other servers in `clustering.seeds` first. If one has cluster state, it
       joins instead of starting a second cluster. It bootstraps only once all
-      of them answered that they have none, and waits (logging why) while any
-      hasn't. A seed with no other seeds, or no secret, bootstraps at once.
+      of them answered that they have none (an answer counts only from the
+      seed's address), and waits (logging why) while any hasn't. A seed with
+      no other seeds asks for 5 seconds; a seed with no secret bootstraps at
+      once.
   - **Shipped deployments:** `k8s/` and `docker/dev-cluster` now start the
     servers a cluster is created with in peers mode. In k8s, the fixed
     `INITIAL_REPLICAS` sets that list; pods added later join.

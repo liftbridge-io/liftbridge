@@ -68,8 +68,9 @@ Prefer `raft.bootstrap.peers` for the nodes a cluster is created with:
 A node started with `raft.bootstrap.seed` and no data asks the other nodes in
 `clustering.seeds` before bootstrapping. If one has cluster state, it joins
 instead. It bootstraps only once all of them answered that they have none, and
-waits (logging why) while any hasn't. A seed whose `clustering.seeds` lists only
-itself, or that has no secret (it can't have routes), bootstraps at once.
+waits (logging why) while any hasn't. A seed whose `clustering.seeds` lists no
+other node asks for 5 seconds (nodes that list it answer by then) and then
+bootstraps. A seed with no secret (it can't have routes) bootstraps at once.
 
 Behind NAT or in containers, set `clustering.advertise` to the address other
 nodes should dial. In Kubernetes, use a StatefulSet with a headless service
