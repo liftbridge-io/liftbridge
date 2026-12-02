@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -76,6 +75,8 @@ type Server struct {
 	started            int32       // Atomic: Start completed
 	startupRaftIndex   uint64      // Atomic: leader epochs this server may have led with state it no longer has (Raft log end at startup, raised by snapshot installs)
 	joiningWithoutData bool        // Set at startup if this server joins the cluster without its data (see joiningMarker)
+	joinFirstTime      bool        // Set at startup if this server joins the cluster for the first time (see joinDecision)
+	joinNonce          string      // Identifies this server's join in progress (see RaftJoinRequest)
 	raftBootstrap      bool        // Set at startup if this server bootstraps the metadata Raft group (see joinDecision)
 	raftHadState       atomic.Bool // Set at startup if this server had metadata Raft state on disk (see serveStateProbe)
 	fencesMu           sync.Mutex
@@ -895,19 +896,6 @@ func (s *Server) leadershipAcquired(raft *raftNode) error {
 
 	if err := s.cursors.Initialize(); err != nil {
 		return err
-	}
-
-	// A server that bootstrapped the cluster never joins it: admit it (see
-	// ResetServerOp), so that if it loses its data and rejoins, it's reset.
-	if !s.metadata.IsAdmitted(s.config.Clustering.ServerID) && !s.joinHolding() {
-		self := s.config.Clustering.ServerID
-		s.startGoroutine(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
-			defer cancel()
-			if _, err := s.metadata.ResetServer(ctx, self); err != nil {
-				s.logger.Warnf("Failed to record server %s as admitted: %v", self, err)
-			}
-		})
 	}
 
 	raft.setLeader(true)

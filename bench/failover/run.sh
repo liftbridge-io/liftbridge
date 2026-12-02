@@ -36,8 +36,8 @@ done
 
 # pid_<id> holds each node's pid (bash 3.2 has no associative arrays).
 pid() { eval "echo \${pid_$1:-}"; }
-node_cfg() { # id index
-  local id=$1 i=$2
+node_cfg() { # id index [seeds]
+  local id=$1 i=$2 seeds=${3:-127.0.0.1:39393, 127.0.0.1:39394, 127.0.0.1:39395}
   cat > "$OUT/$id.yaml" <<EOF
 port: $((39292 + i))
 data.dir: $OUT/data-$id
@@ -45,7 +45,7 @@ logging.level: info
 clustering:
   server.id: $id
   listen: 127.0.0.1:$((39393 + i))
-  seeds: [127.0.0.1:39393, 127.0.0.1:39394, 127.0.0.1:39395]
+  seeds: [$seeds]
   secret: failover-bench
 EOF
 }
@@ -75,7 +75,9 @@ wait_leader() {
 }
 
 if [ "$SCENARIO" = standalone ]; then
-  node_cfg a 0
+  # A seed waits for the other seeds to answer before bootstrapping: a single
+  # node lists only itself.
+  node_cfg a 0 127.0.0.1:39393
   SERVERS=localhost:39292
   RF=1
   start a --raft-bootstrap-seed

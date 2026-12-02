@@ -19,8 +19,9 @@ spec:
         - name: liftbridge
           image: liftbridge
           env:
-            # Must match replicas (the entrypoint lists the peers from it).
-            - name: REPLICAS
+            # The replicas the cluster is created with. Never change it:
+            # scale with replicas only (see entrypoint.sh).
+            - name: INITIAL_REPLICAS
               value: "3"
           ports:
             - name: grpc

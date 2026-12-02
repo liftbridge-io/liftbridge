@@ -2,14 +2,18 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/raft"
 	"github.com/stretchr/testify/require"
 
 	lift "github.com/liftbridge-io/liftbridge/client/v3"
+	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 
 func peersTweak(ids []string) func(*Config) {
@@ -48,6 +52,15 @@ func TestWipedPeerRejoins(t *testing.T) {
 	require.Len(t, got, 21, "committed messages lost: %v", got)
 }
 
+// seedsOf returns the route addresses of the given test servers.
+func seedsOf(ids ...string) []string {
+	var out []string
+	for _, id := range ids {
+		out = append(out, fmt.Sprintf("127.0.0.1:%d", testRoutePort(id)))
+	}
+	return out
+}
+
 // startSeed starts a seed server that asks the others before bootstrapping
 // (tests skip that by default, see skipSeedProbe), without waiting for it.
 func startSeed(t *testing.T, cfg *Config) (*Server, chan error) {
@@ -77,6 +90,7 @@ func TestWipedSeedJoinsCluster(t *testing.T) {
 	cfg := getTestConfig("a", true, c.configs["a"].Port)
 	cfg.Clustering.ShutdownHandoffTimeout = 0
 	cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+	cfg.Clustering.Seeds = seedsOf("a", "b", "c")
 	s, done := startSeed(t, cfg)
 	select {
 	case err := <-done:
@@ -104,6 +118,7 @@ func TestWipedSeedJoinsCluster(t *testing.T) {
 func TestSeedWaitsForAnotherServer(t *testing.T) {
 	defer cleanupStorage(t)
 	seedCfg := getTestConfig("a", true, 5050)
+	seedCfg.Clustering.Seeds = seedsOf("a", "b")
 	seed, done := startSeed(t, seedCfg)
 	defer seed.Stop()
 	select {
@@ -148,21 +163,30 @@ func TestWipedSeedWholeClusterRestart(t *testing.T) {
 		}
 	}
 	defer func() { testBeforeSetRaft = nil }()
-	started := make(chan struct{}, 2)
+	type startedServer struct {
+		id string
+		s  *Server
+	}
+	started := make(chan startedServer, 2)
 	for _, id := range []string{"b", "c"} {
 		id := id
+		cfg := getTestConfig(id, false, c.configs[id].Port)
+		cfg.Clustering.ShutdownHandoffTimeout = 0
+		cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
 		go func() {
-			c.start(id)
-			started <- struct{}{}
+			started <- startedServer{id, runServerWithConfig(t, cfg)}
 		}()
 	}
 	time.Sleep(500 * time.Millisecond)
 	cfg := getTestConfig("a", true, c.configs["a"].Port)
 	cfg.Clustering.ShutdownHandoffTimeout = 0
 	cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+	cfg.Clustering.Seeds = seedsOf("a", "b", "c")
 	s, done := startSeed(t, cfg)
-	<-started
-	<-started
+	for i := 0; i < 2; i++ {
+		r := <-started
+		c.servers[r.id] = r.s
+	}
 	select {
 	case err := <-done:
 		require.NoError(t, err)
@@ -190,21 +214,23 @@ func TestJoiningSeedNeverBootstraps(t *testing.T) {
 	go other.Start()
 	defer other.Stop()
 	cfg := getTestConfig("a", true, 5050)
+	cfg.Clustering.Seeds = seedsOf("a", "b")
 	require.NoError(t, os.MkdirAll(cfg.DataDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(cfg.DataDir, joiningMarker), nil, 0o644))
 	s, done := startSeed(t, cfg)
+	defer s.Stop()
+	// It starts (the join runs in the background), but holds its partitions
+	// and never bootstraps.
 	select {
 	case err := <-done:
-		t.Fatalf("the seed started (err %v) with no cluster to join", err)
-	case <-time.After(4 * time.Second):
-	}
-	require.NoError(t, s.Stop())
-	select {
-	case <-done:
+		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("Start didn't return after Stop")
+		t.Fatal("the seed never started")
 	}
 	require.False(t, s.raftBootstrap, "a seed with a joining marker bootstrapped")
+	time.Sleep(3 * time.Second)
+	require.True(t, s.joinHolding(), "a seed with a joining marker stopped holding with no cluster to join")
+	require.False(t, s.getRaft().State() == raft.Leader, "a seed with a joining marker leads")
 }
 
 // Ensure a new peers-mode cluster whose servers are still joining when a
@@ -247,4 +273,133 @@ func TestFreshPeersStreamBeforeJoin(t *testing.T) {
 		require.False(t, p.LostData(), "a new partition was marked lost on %s", s.config.Clustering.ServerID)
 	}
 	waitForISR(t, 20*time.Second, "foo", 0, 3, servers...)
+}
+
+// Ensure a join whose answer is lost and that is retried (same nonce) doesn't
+// reset a server that never lost anything: on a new peers cluster whose joins
+// are answered only after streams exist, no partition is marked lost.
+func TestLostJoinAnswerDoesNotReset(t *testing.T) {
+	defer cleanupStorage(t)
+	var (
+		mu       sync.Mutex
+		answered = map[string]bool{}
+		release  = make(chan struct{})
+	)
+	testDropJoinAnswer = func(req *proto.RaftJoinRequest) bool {
+		select {
+		case <-release:
+		default:
+			return true // Handled, answer lost
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !answered[req.NodeID] {
+			answered[req.NodeID] = true
+			return true // The first answer after the release is lost too
+		}
+		return false
+	}
+	defer func() { testDropJoinAnswer = nil }()
+
+	ids := []string{"a", "b", "c"}
+	var servers []*Server
+	for i, id := range ids {
+		cfg := getTestConfig(id, false, 5050+i)
+		cfg.Clustering.RaftBootstrapPeers = ids
+		servers = append(servers, runServerWithConfig(t, cfg))
+	}
+	defer func() {
+		for _, s := range servers {
+			s.Stop()
+		}
+	}()
+	ml := getMetadataLeader(t, 10*time.Second, servers...)
+	// Every server was admitted (its first join applied), but none got an
+	// answer.
+	require.Eventually(t, func() bool {
+		for _, id := range ids {
+			if !ml.metadata.IsAdmitted(id) {
+				return false
+			}
+		}
+		return true
+	}, 20*time.Second, 50*time.Millisecond)
+	client, err := lift.Connect([]string{"localhost:5050", "localhost:5051", "localhost:5052"})
+	require.NoError(t, err)
+	defer client.Close()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
+	close(release)
+
+	for _, s := range servers {
+		s := s
+		require.Eventually(t, func() bool { return !s.joinHolding() }, 30*time.Second, 50*time.Millisecond,
+			"%s never finished joining", s.config.Clustering.ServerID)
+	}
+	for _, s := range servers {
+		p := s.metadata.GetPartition("foo", 0)
+		require.False(t, p.LostData(), "a new partition was marked lost on %s", s.config.Clustering.ServerID)
+	}
+	waitForISR(t, 20*time.Second, "foo", 0, 3, servers...)
+}
+
+// Ensure a wiped seed doesn't bootstrap a second cluster when the only other
+// server answering is itself wiped (it has no state either) while the one with
+// state is slow to start: it waits for every other seed to answer.
+func TestWipedSeedWaitsForEverySeed(t *testing.T) {
+	defer cleanupStorage(t)
+	c := startWipeCluster(t, []string{"a", "b", "c"}, nil)
+	client := c.client()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
+	waitForISR(t, 10*time.Second, "foo", 0, 3, c.running()...)
+	publishN(t, client, "foo", 0, 20)
+	client.Close()
+	c.stopAll()
+	for _, id := range c.ids {
+		c.servers[id] = nil
+	}
+	c.wipe("a")
+	c.wipe("b")
+
+	// b (wiped, no bootstrap flags) starts and answers it has no state; c,
+	// the only one with state, starts 4s later.
+	bDone := make(chan *Server, 1)
+	go func() {
+		cfg := getTestConfig("b", false, c.configs["b"].Port)
+		cfg.Clustering.ShutdownHandoffTimeout = 0
+		cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+		s, err := RunServerWithConfig(cfg)
+		if err != nil {
+			t.Logf("b: %v", err)
+		}
+		bDone <- s
+	}()
+	cfg := getTestConfig("a", true, c.configs["a"].Port)
+	cfg.Clustering.ShutdownHandoffTimeout = 0
+	cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+	cfg.Clustering.Seeds = seedsOf("a", "b", "c")
+	s, done := startSeed(t, cfg)
+	time.Sleep(4 * time.Second)
+	select {
+	case err := <-done:
+		t.Fatalf("the wiped seed started (err %v) before every other seed answered", err)
+	default:
+	}
+	c.start("c")
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(60 * time.Second):
+		t.Fatal("the wiped seed never started")
+	}
+	c.servers["a"] = s
+	c.servers["b"] = <-bDone
+	defer c.stopAll()
+	require.False(t, s.raftBootstrap, "the wiped seed bootstrapped a second cluster")
+	c.joined("a")
+	c.joined("b")
+	client = c.client()
+	defer client.Close()
+	publishN(t, client, "foo", 20, 1)
+	got := readAll(t, client, "foo")
+	require.Len(t, got, 21, "committed messages lost: %v", got)
 }

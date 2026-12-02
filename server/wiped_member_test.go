@@ -47,10 +47,19 @@ func startWipeCluster(t *testing.T, ids []string, tweak func(*Config)) *wipeClus
 		members, err := ml.metadata.getClusterServerIDs()
 		return err == nil && len(members) == len(ids)
 	}, 10*time.Second, 50*time.Millisecond)
-	// Servers that join start their partitions once admitted.
+	// Servers that join start their partitions once admitted, and every
+	// server is admitted (see AdmitServerOp).
 	for _, id := range ids {
 		c.joined(id)
 	}
+	require.Eventually(t, func() bool {
+		for _, id := range ids {
+			if !ml.metadata.IsAdmitted(id) {
+				return false
+			}
+		}
+		return true
+	}, 20*time.Second, 50*time.Millisecond, "not every server was admitted")
 	return c
 }
 

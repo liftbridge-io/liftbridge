@@ -169,19 +169,19 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 		}
 	case proto.Op_RESET_SERVER:
 		id := log.ResetServerOp.ServerID
-		admitted, changed, alone, err := s.metadata.applyResetServer(id, index)
+		changed, alone, err := s.metadata.applyResetServer(id, log.ResetServerOp.Nonce, index)
 		if err != nil {
 			return nil, err
-		}
-		if admitted {
-			s.logger.Debugf("fsm: Admitted server %s", id)
-			break
 		}
 		s.entryWarnf(recovered, "fsm: Server %s rejoined without its data: removed it from the ISR "+
 			"of %d partitions (moving the ones it led)", id, len(changed))
 		for _, p := range alone {
 			s.entryWarnf(recovered, "fsm: Server %s rejoined without its data and was the only ISR member "+
 				"of partition %s: the partition has no in-sync replica", id, p)
+		}
+	case proto.Op_ADMIT_SERVER:
+		if s.metadata.applyAdmitServer(log.AdmitServerOp.ServerID, log.AdmitServerOp.Nonce, index) {
+			s.logger.Debugf("fsm: Admitted server %s", log.AdmitServerOp.ServerID)
 		}
 	case proto.Op_CHANGE_LEADER:
 		var (
@@ -467,9 +467,9 @@ func (s *Server) Snapshot() (raft.FSMSnapshot, error) {
 		}
 	}
 	return &fsmSnapshot{&proto.MetadataSnapshot{
-		Streams:         protoStreams,
-		Groups:          protoGroups,
-		AdmittedServers: s.metadata.admittedServers(),
+		Streams:  protoStreams,
+		Groups:   protoGroups,
+		Admitted: s.metadata.admittedServers(),
 	}}, nil
 }
 

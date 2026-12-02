@@ -76,7 +76,7 @@ type metadataAPI struct {
 	*Server
 	streams            map[string]*stream
 	mu                 sync.RWMutex
-	admitted           map[string]bool // Servers that took part in the cluster, guarded by mu (see ResetServerOp)
+	admitted           map[string]admission // Servers that take part in the cluster, guarded by mu (see AdmitServerOp)
 	partitionFailovers map[partitionFailoverKey]*failoverStatus
 	// Broker survey state (broker_survey.go), guarded by surveyMu.
 	surveyMu          sync.Mutex
@@ -1284,15 +1284,51 @@ func (m *metadataAPI) ChangeLeader(streamName, leader string, partitionID int32,
 	return nil
 }
 
+// admission is a server's record in the cluster (see AdmitServerOp): the join
+// that admitted it or last reset it.
+type admission struct {
+	nonce string
+	index uint64
+}
+
+// AdmitServer records through Raft that the given server takes part in the
+// cluster (see AdmitServerOp), unless it was admitted meanwhile, and returns
+// the index of the entry. Must be called on the metadata leader.
+func (m *metadataAPI) AdmitServer(ctx context.Context, serverID, nonce string) (uint64, error) {
+	op := &proto.RaftLog{
+		Op:            proto.Op_ADMIT_SERVER,
+		AdmitServerOp: &proto.AdmitServerOp{ServerID: serverID, Nonce: nonce},
+	}
+	return m.applyAdmissionOp(ctx, op, func() error {
+		if _, ok := m.Admission(serverID); ok {
+			return errors.Errorf("server %s was admitted meanwhile", serverID)
+		}
+		return nil
+	})
+}
+
 // ResetServer records through Raft that the given server lost its data (see
-// ResetServerOp) and returns the index of the entry. Must be called on the
-// metadata leader.
-func (m *metadataAPI) ResetServer(ctx context.Context, serverID string) (uint64, error) {
+// ResetServerOp), unless its admission changed since it was read (its nonce
+// is still prevNonce), and returns the index of the entry. Must be called on
+// the metadata leader.
+func (m *metadataAPI) ResetServer(ctx context.Context, serverID, nonce, prevNonce string) (uint64, error) {
 	op := &proto.RaftLog{
 		Op:            proto.Op_RESET_SERVER,
-		ResetServerOp: &proto.ResetServerOp{ServerID: serverID},
+		ResetServerOp: &proto.ResetServerOp{ServerID: serverID, Nonce: nonce},
 	}
-	future, err := m.getRaft().applyOperation(ctx, op, nil)
+	return m.applyAdmissionOp(ctx, op, func() error {
+		if adm, ok := m.Admission(serverID); !ok || adm.nonce != prevNonce {
+			return errors.Errorf("admission of server %s changed meanwhile", serverID)
+		}
+		return nil
+	})
+}
+
+// applyAdmissionOp replicates an admission or reset entry, checking first (on
+// an up-to-date FSM, serialized with other operations) that the decision to
+// make it still holds.
+func (m *metadataAPI) applyAdmissionOp(ctx context.Context, op *proto.RaftLog, check func() error) (uint64, error) {
+	future, err := m.getRaft().applyOperation(ctx, op, func(*proto.RaftLog) error { return check() })
 	if err != nil {
 		return 0, err
 	}
@@ -1300,6 +1336,30 @@ func (m *metadataAPI) ResetServer(ctx context.Context, serverID string) (uint64,
 		return 0, err
 	}
 	return future.Index(), nil
+}
+
+// Admission returns the server's admission record, if it was admitted (see
+// AdmitServerOp).
+func (m *metadataAPI) Admission(serverID string) (admission, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	adm, ok := m.admitted[serverID]
+	return adm, ok
+}
+
+// applyAdmitServer applies an AdmitServerOp at the given index: it records the
+// server unless it's admitted.
+func (m *metadataAPI) applyAdmitServer(serverID, nonce string, index uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.admitted == nil {
+		m.admitted = make(map[string]admission)
+	}
+	if _, ok := m.admitted[serverID]; ok {
+		return false
+	}
+	m.admitted[serverID] = admission{nonce: nonce, index: index}
+	return true
 }
 
 // applyResetServer applies a ResetServerOp at the given index, to every
@@ -1310,20 +1370,15 @@ func (m *metadataAPI) ResetServer(ctx context.Context, serverID string) (uint64,
 // the index as its epoch, so ISR or leader changes requested against its
 // earlier state no longer apply. A partition whose ISR is only this server is
 // left alone: the server was its only in-sync replica (see
-// partition.lostData). It returns the partitions changed and those left
-// alone.
-func (m *metadataAPI) applyResetServer(serverID string, index uint64) (admitted bool, changed, alone []*partition, err error) {
-	// A server's first join admits it: it had no data to lose. (A new peer
-	// joins after partitions it's a replica of may have been created: those
-	// start empty everywhere.)
+// partition.lostData). The join is recorded as the server's admission. It
+// returns the partitions changed and those left alone.
+func (m *metadataAPI) applyResetServer(serverID, nonce string, index uint64) (changed, alone []*partition, err error) {
 	m.mu.Lock()
 	if m.admitted == nil {
-		m.admitted = make(map[string]bool)
+		m.admitted = make(map[string]admission)
 	}
-	if !m.admitted[serverID] {
-		m.admitted[serverID] = true
-		m.mu.Unlock()
-		return true, nil, nil, nil
+	if adm, ok := m.admitted[serverID]; !ok || adm.index < index {
+		m.admitted[serverID] = admission{nonce: nonce, index: index}
 	}
 	m.mu.Unlock()
 	for _, stream := range m.GetStreams() {
@@ -1355,12 +1410,12 @@ func (m *metadataAPI) applyResetServer(serverID string, index uint64) (admitted 
 			}
 			leader, _ := p.GetLeader()
 			if err := p.RemoveFromISR(serverID); err != nil {
-				return false, changed, alone, errors.Wrapf(err, "failed to remove %s from ISR of partition %s", serverID, p)
+				return changed, alone, errors.Wrapf(err, "failed to remove %s from ISR of partition %s", serverID, p)
 			}
 			if leader == serverID {
 				sort.Strings(others)
 				if err := p.SetLeader(others[0], index); err != nil {
-					return false, changed, alone, errors.Wrapf(err, "failed to change leader of partition %s", p)
+					return changed, alone, errors.Wrapf(err, "failed to change leader of partition %s", p)
 				}
 				m.stats.Lock()
 				if m.stats.brokerLeaderLoad[serverID] > 0 {
@@ -1373,37 +1428,35 @@ func (m *metadataAPI) applyResetServer(serverID string, index uint64) (admitted 
 			changed = append(changed, p)
 		}
 	}
-	return false, changed, alone, nil
+	return changed, alone, nil
 }
 
-// IsAdmitted reports whether the server took part in the cluster (see
-// ResetServerOp).
+// IsAdmitted reports whether the server takes part in the cluster (see
+// AdmitServerOp).
 func (m *metadataAPI) IsAdmitted(serverID string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.admitted[serverID]
+	_, ok := m.Admission(serverID)
+	return ok
 }
 
-// admittedServers returns the servers that took part in the cluster, sorted.
-func (m *metadataAPI) admittedServers() []string {
+// admittedServers returns the admission records, sorted by server ID.
+func (m *metadataAPI) admittedServers() []*proto.AdmittedServer {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	ids := make([]string, 0, len(m.admitted))
-	for id := range m.admitted {
-		ids = append(ids, id)
+	out := make([]*proto.AdmittedServer, 0, len(m.admitted))
+	for id, adm := range m.admitted {
+		out = append(out, &proto.AdmittedServer{ServerID: id, Nonce: adm.nonce, Index: adm.index})
 	}
-	sort.Strings(ids)
-	return ids
+	sort.Slice(out, func(i, j int) bool { return out[i].ServerID < out[j].ServerID })
+	return out
 }
 
-// restoreAdmitted sets the servers that took part in the cluster (from a
-// snapshot).
-func (m *metadataAPI) restoreAdmitted(ids []string) {
+// restoreAdmitted sets the admission records (from a snapshot).
+func (m *metadataAPI) restoreAdmitted(records []*proto.AdmittedServer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.admitted = make(map[string]bool, len(ids))
-	for _, id := range ids {
-		m.admitted[id] = true
+	m.admitted = make(map[string]admission, len(records))
+	for _, r := range records {
+		m.admitted[r.ServerID] = admission{nonce: r.Nonce, index: r.Index}
 	}
 }
 
@@ -1555,7 +1608,7 @@ func (m *metadataAPI) Reset() error {
 		}
 	}
 	m.streams = make(map[string]*stream)
-	m.admitted = make(map[string]bool)
+	m.admitted = make(map[string]admission)
 	m.consumerGroupsMu.Lock()
 	defer m.consumerGroupsMu.Unlock()
 	for _, group := range m.getConsumerGroups() {

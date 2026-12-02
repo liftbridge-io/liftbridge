@@ -99,11 +99,11 @@ Or build it (Go 1.27.4+) and run it the same way:
 go build -o liftbridge . && ./liftbridge --raft-bootstrap-seed
 ```
 
-For a cluster, give every node the same seed list and a shared secret, and
-bootstrap one of them:
+For a cluster, give every node the same seed list, a shared secret and the
+list of the nodes' IDs to bootstrap with:
 
 ```bash
-./liftbridge --id a --port 9292 --raft-bootstrap-seed \
+./liftbridge --id a --port 9292 --raft-bootstrap-peers a,b,c \
   --clustering-listen 0.0.0.0:9393 --clustering-seeds a:9393,b:9393,c:9393 \
   --clustering-secret "$SECRET"
 ```
