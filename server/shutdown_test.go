@@ -63,6 +63,10 @@ func TestStopWaitsForRaftBeforeClosingStreams(t *testing.T) {
 		}
 	}()
 	getMetadataLeader(t, 10*time.Second, server)
+	// The seed admits itself right after it leads (see ResetServerOp): let
+	// that entry apply before blocking the FSM on the next one.
+	require.Eventually(t, func() bool { return server.metadata.IsAdmitted("a") },
+		10*time.Second, 10*time.Millisecond)
 
 	listener := newBlockingRaftLogListener()
 	defer listener.unblock()

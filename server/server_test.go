@@ -1961,6 +1961,9 @@ func TestRaftLogListener(t *testing.T) {
 		protoLog := &proto.RaftLog{}
 		err := protoLog.Unmarshal(log.Data)
 		require.NoError(t, err)
+		if protoLog.Op == proto.Op_RESET_SERVER {
+			return // The seed admitting itself (see ResetServerOp)
+		}
 
 		logs = append(logs, protoLog)
 		if len(logs) == 2 {
