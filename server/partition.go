@@ -2090,6 +2090,19 @@ func (p *partition) RemoveFromISR(replica string) error {
 	return nil
 }
 
+// forgetReplica drops what this partition (as leader) knows of the given
+// replica's log: an earlier incarnation of it lost its data, so neither a
+// pending addition to the ISR nor its fetch progress applies any more. It
+// rejoins the ISR only after fetching again.
+func (p *partition) forgetReplica(replica string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.pendingISR, replica)
+	if r, ok := p.replicators[replica]; ok && p.isLeading {
+		r.removedFromISR()
+	}
+}
+
 // AddToISR adds the given replica to the in-sync replicas set. It returns an
 // error if the broker is not a partition replica. On the leader, the replica
 // is no longer pending, its offset starts from what it reported in this term,
@@ -2563,6 +2576,9 @@ func (p *partition) markPendingExpand(r *replicator, inSync bool) (epoch uint64,
 //
 // A partition with no other replica has nobody to diverge from and an ISR that
 // can't grow: it isn't fenced (becoming leader lowers its HW to its log end).
+//
+// A partition marked lost (see lostData) is always fenced, and the fence
+// never acts on it: the server never leads it.
 func (p *partition) mustFence(epoch uint64) bool {
 	if len(p.replicas) <= 1 {
 		return false
@@ -2573,26 +2589,18 @@ func (p *partition) mustFence(epoch uint64) bool {
 // markLostData records that this server was the partition's only in-sync
 // replica and lost its data (see lostData).
 func (p *partition) markLostData() error {
+	// Set first: even if writing the marker fails, this server must not
+	// lead the partition (the marker is written again when it retries).
+	p.mu.Lock()
+	p.lostData = true
+	p.mu.Unlock()
 	if err := os.MkdirAll(p.dir, 0o755); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(p.dir, lostDataMarker), nil, 0o644); err != nil {
 		return err
 	}
-	// Make the marker durable before acting on it.
-	d, err := os.Open(p.dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	d.Close()
-	if err != nil {
-		return err
-	}
-	p.mu.Lock()
-	p.lostData = true
-	p.mu.Unlock()
-	return nil
+	return syncDirectory(p.dir)
 }
 
 // LostData reports whether the partition is marked lost (see lostData).

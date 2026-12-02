@@ -1301,13 +1301,16 @@ func (m *metadataAPI) ResetServer(ctx context.Context, serverID string) (uint64,
 	return future.Index(), nil
 }
 
-// applyResetServer applies a ResetServerOp at the given index: the server is
-// removed from every ISR that has other members, and where it leads, the
-// leadership moves to the first other ISR member (by ID). Each partition
-// changed takes the index as its epoch, so requests made against its earlier
-// state no longer apply. A partition whose ISR is only this server is left
-// alone: the server was its only in-sync replica (see partition.lostData). It
-// returns the partitions changed and those left alone.
+// applyResetServer applies a ResetServerOp at the given index, to every
+// partition the server is a replica of: it's removed from the ISR (if the ISR
+// has other members), where it leads, the leadership moves to the first other
+// ISR member (by ID), and the leader forgets what it knew of the replica's log
+// (a pending ISR addition, its fetch progress). Each partition changed takes
+// the index as its epoch, so ISR or leader changes requested against its
+// earlier state no longer apply. A partition whose ISR is only this server is
+// left alone: the server was its only in-sync replica (see
+// partition.lostData). It returns the partitions changed and those left
+// alone.
 func (m *metadataAPI) applyResetServer(serverID string, index uint64) (changed, alone []*partition, err error) {
 	for _, stream := range m.GetStreams() {
 		for _, p := range stream.GetPartitions() {
@@ -1325,6 +1328,11 @@ func (m *metadataAPI) applyResetServer(serverID string, index uint64) (changed, 
 				}
 			}
 			if !in {
+				if containsString(p.GetReplicas(), serverID) {
+					p.forgetReplica(serverID)
+					p.SetEpoch(index)
+					changed = append(changed, p)
+				}
 				continue
 			}
 			if len(others) == 0 {
@@ -1352,6 +1360,15 @@ func (m *metadataAPI) applyResetServer(serverID string, index uint64) (changed, 
 		}
 	}
 	return changed, alone, nil
+}
+
+func containsString(values []string, value string) bool {
+	for _, v := range values {
+		if v == value {
+			return true
+		}
+	}
+	return false
 }
 
 // ChangeGroupCoordinator changes the consumer group's coordinator to the given

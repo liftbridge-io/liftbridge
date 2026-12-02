@@ -117,18 +117,27 @@ the partition's `Epoch`.
 
 A server whose data directory is lost (disk replaced, volume recreated) and that
 comes back with the same `clustering.server.id` has none of the messages it was
-counted as having. It rejoins the metadata Raft group without state, and the
-metadata leader recognizes it: a server only asks to join when it has no state,
-so a join from an existing member means it lost its data. Before admitting it,
-the metadata leader commits one entry that does two things:
+counted as having. If it joins the cluster (it's started without
+`raft.bootstrap.seed` or `raft.bootstrap.peers`), the metadata leader
+recognizes it: a server only asks to join when it has no state, so a join from
+an existing member means it lost its data. Before admitting it, the metadata
+leader commits one entry that, for every partition the server is a replica of:
 
-- removes the server from the ISR of every partition that has other ISR
-  members;
-- moves the leadership of the partitions it led to another ISR member.
+- removes it from the ISR, if the ISR has other members;
+- moves the leadership, if it led the partition, to another ISR member;
+- makes the leader forget what it knew of the server's log (an ISR addition
+  requested for it, its fetch progress).
 
 The server doesn't start any partition until it has applied that entry, so it
-never leads from the state it had before. It then catches up as a follower and
-rejoins each ISR like any other.
+never leads from the state it had before. It records that it's joining in a
+`joining-without-data` file in its data directory first, so a restart before
+it's done joins again. It then catches up as a follower and rejoins each ISR
+like any other. Until it does, an ISR can be below the minimum ISR size, and
+publishes that need it wait.
+
+A server started with `raft.bootstrap.seed` or `raft.bootstrap.peers` doesn't
+join when it has no state: it bootstraps. A wiped one isn't recognized yet
+(#563).
 
 A partition whose only ISR member was that server has no copy of its committed
 messages left in sync. Leading it with an empty log would truncate any replica

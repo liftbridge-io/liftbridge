@@ -359,7 +359,16 @@ func (s *Server) finishRecovery(epoch uint64) error {
 		// Every epoch up to the join may have been led by an earlier
 		// incarnation of this server, with data it no longer has.
 		s.raiseStartupRaftIndex(r.joinIndex)
-		s.markLostData()
+		if err := s.markLostData(); err != nil {
+			r.retryStart = true
+			s.watchRecovery()
+			return err
+		}
+		if err := s.removeJoiningMarker(); err != nil {
+			r.retryStart = true
+			s.watchRecovery()
+			return err
+		}
 		r.joinHold = false
 	}
 	wasActive := r.active
@@ -504,7 +513,9 @@ func (s *Server) fsmAppliedThrough(index uint64) bool {
 			continue // Compacted: covered by a snapshot, so applied
 		}
 		l := &raft.Log{}
-		if err := node.store.GetLog(i, l); err != nil {
+		if err := node.store.GetLog(i, l); err == raft.ErrLogNotFound {
+			continue // Covered by an installed snapshot, so applied
+		} else if err != nil {
 			return false
 		}
 		if l.Type == raft.LogCommand {
@@ -518,7 +529,7 @@ func (s *Server) fsmAppliedThrough(index uint64) bool {
 // join with (see recoveryState.joinHold), and ends replay if it's applied.
 func (s *Server) setJoinIndex(index uint64) {
 	if index == 0 {
-		index = 1 // No boundary given: don't hold
+		return // No boundary: keep holding (the join loop asks again)
 	}
 	s.fsmMu.Lock()
 	defer s.fsmMu.Unlock()
@@ -542,10 +553,57 @@ func (s *Server) setJoinIndex(index uint64) {
 	}
 }
 
+// joiningMarker is a file in the data directory of a server that joins the
+// cluster without its data: until it's past its join (see
+// recoveryState.joinHold), every start joins again and holds its partitions.
+const joiningMarker = "joining-without-data"
+
+func (s *Server) joiningMarkerPath() string {
+	return filepath.Join(s.config.DataDir, joiningMarker)
+}
+
+// writeJoiningMarker durably records that this server joins without its data.
+func (s *Server) writeJoiningMarker() error {
+	if err := os.MkdirAll(s.config.DataDir, 0o755); err != nil {
+		return errors.Wrap(err, "failed to create data directory")
+	}
+	if err := os.WriteFile(s.joiningMarkerPath(), nil, 0o644); err != nil {
+		return errors.Wrap(err, "failed to write the joining marker")
+	}
+	return errors.Wrap(syncDirectory(s.config.DataDir), "failed to write the joining marker")
+}
+
+// removeJoiningMarker records that this server is past its join.
+func (s *Server) removeJoiningMarker() error {
+	if err := os.Remove(s.joiningMarkerPath()); err != nil && !os.IsNotExist(err) {
+		return errors.Wrap(err, "failed to remove the joining marker")
+	}
+	return errors.Wrap(syncDirectory(s.config.DataDir), "failed to remove the joining marker")
+}
+
+// joinHolding reports whether this server holds its partitions until it's
+// past its join (see recoveryState.joinHold).
+func (s *Server) joinHolding() bool {
+	s.fsmMu.Lock()
+	defer s.fsmMu.Unlock()
+	return s.recovery.joinHold
+}
+
+// syncDirectory makes changes to a directory's entries durable.
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	d.Close()
+	return err
+}
+
 // markLostData marks the partitions this server leads as the only ISR member
 // after joining without its data (see partition.lostData): they had no other
 // in-sync replica to move to. Must hold fsmMu.
-func (s *Server) markLostData() {
+func (s *Server) markLostData() error {
 	self := s.config.Clustering.ServerID
 	for _, stream := range s.metadata.GetStreams() {
 		for _, p := range stream.GetPartitions() {
@@ -555,8 +613,7 @@ func (s *Server) markLostData() {
 				continue
 			}
 			if err := p.markLostData(); err != nil {
-				s.logger.Errorf("Failed to mark partition %s as lost: %v", p, err)
-				continue
+				return errors.Wrapf(err, "failed to mark partition %s as lost", p)
 			}
 			s.logger.Errorf("Partition %s: this server was its only in-sync replica and rejoined "+
 				"without its data. The partition stays offline: any committed messages are only on "+
@@ -564,4 +621,5 @@ func (s *Server) markLostData() {
 				"its data directory and restart this server", p, lostDataMarker)
 		}
 	}
+	return nil
 }

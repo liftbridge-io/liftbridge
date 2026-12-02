@@ -5,13 +5,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/hashicorp/raft"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	lift "github.com/liftbridge-io/liftbridge/client/v3"
+	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 
 // wipeCluster runs servers on fixed ports for the tests of servers that lose
@@ -113,16 +119,46 @@ func publishN(t *testing.T, client lift.Client, stream string, from, n int) {
 }
 
 func readAll(t *testing.T, client lift.Client, stream string) []string {
-	var got []string
+	var (
+		mu  sync.Mutex
+		got []string
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = client.Subscribe(ctx, stream, func(msg *lift.Message, err error) {
 		if err == nil {
+			mu.Lock()
 			got = append(got, string(msg.Value()))
+			mu.Unlock()
 		}
 	}, lift.StartAtEarliestReceived())
 	<-ctx.Done()
-	return got
+	mu.Lock()
+	defer mu.Unlock()
+	return append([]string(nil), got...)
+}
+
+// startUnjoined starts a wiped server whose joins aren't answered, so it
+// fails to start after Raft has persisted state (as a crash during its join
+// would leave it).
+func (c *wipeCluster) startUnjoined(id string) {
+	testDropJoin = func(*Server) bool { return true }
+	old := raftJoinAttempts
+	raftJoinAttempts = 3
+	defer func() {
+		testDropJoin = nil
+		raftJoinAttempts = old
+	}()
+	cfg := getTestConfig(id, false, c.configs[id].Port)
+	cfg.Clustering.ShutdownHandoffTimeout = 0
+	cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+	if c.tweak != nil {
+		c.tweak(cfg)
+	}
+	_, err := RunServerWithConfig(cfg)
+	require.Error(c.t, err)
+	_, err = os.Stat(filepath.Join(cfg.DataDir, joiningMarker))
+	require.NoError(c.t, err, "no joining marker after a failed join")
 }
 
 func inISR(p *partition, id string) bool {
@@ -344,4 +380,228 @@ func TestFreshServerJoinResetsNothing(t *testing.T) {
 	c.joined("d")
 	require.Equal(t, epoch, leader.metadata.GetPartition("foo", 0).GetEpoch(), "a fresh join reset a partition")
 	require.Len(t, leader.metadata.GetPartition("foo", 0).GetISR(), 3)
+}
+
+// Ensure a wiped server that restarts before its join finished (Raft had
+// persisted state) joins again and is reset, rather than starting as a member
+// in good standing, and a failover then keeps the committed messages.
+func TestWipedRestartDuringJoin(t *testing.T) {
+	defer cleanupStorage(t)
+	c := startWipeCluster(t, []string{"a", "b", "c"}, func(cfg *Config) {
+		cfg.Clustering.ReplicaMaxLeaderTimeout = 3 * time.Second
+	})
+	defer c.stopAll()
+	client := c.client()
+	defer client.Close()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
+	waitForISR(t, 10*time.Second, "foo", 0, 3, c.running()...)
+	publishN(t, client, "foo", 0, 20)
+	leader := getPartitionLeader(t, 10*time.Second, "foo", 0, c.running()...)
+	lid := leader.config.Clustering.ServerID
+	var fid string
+	for _, id := range c.ids {
+		if id != lid {
+			fid = id
+			break
+		}
+	}
+
+	c.stop(fid)
+	c.wipe(fid)
+	c.startUnjoined(fid)
+	c.start(fid)
+	c.joined(fid)
+	p := leader.metadata.GetPartition("foo", 0)
+	require.False(t, inISR(p, fid), "the wiped follower is still in the ISR: %v", p.GetISR())
+	_, err := os.Stat(filepath.Join(c.configs[fid].DataDir, joiningMarker))
+	require.True(t, os.IsNotExist(err), "joining marker left after the join")
+
+	// The leader fails right away: the other follower takes over.
+	c.stop(lid)
+	newLeader := getPartitionLeader(t, 40*time.Second, "foo", 0, c.running()...)
+	require.NotEqual(t, fid, newLeader.config.Clustering.ServerID)
+	nc := c.client()
+	defer nc.Close()
+	got := readAll(t, nc, "foo")
+	require.Len(t, got, 20, "committed messages lost: %v", got)
+}
+
+// Ensure a wiped server that becomes the metadata leader while joining (it
+// answers its own join) is still reset before it starts partitions.
+func TestWipedSelfAnsweredJoin(t *testing.T) {
+	defer cleanupStorage(t)
+	var wipedID atomic.Value
+	wipedID.Store("")
+	var ledFoo atomic.Bool
+	testOnBecomeLeader = func(p *partition) {
+		if p.Stream == "foo" && p.srv.config.Clustering.ServerID == wipedID.Load().(string) {
+			ledFoo.Store(true)
+		}
+	}
+	defer func() { testOnBecomeLeader = nil }()
+
+	c := startWipeCluster(t, []string{"a", "b", "c"}, nil)
+	defer c.stopAll()
+	client := c.client()
+	defer client.Close()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
+	waitForISR(t, 10*time.Second, "foo", 0, 3, c.running()...)
+	publishN(t, client, "foo", 0, 20)
+	leader := getPartitionLeader(t, 10*time.Second, "foo", 0, c.running()...)
+	lid := leader.config.Clustering.ServerID
+
+	c.stop(lid)
+	c.wipe(lid)
+	wipedID.Store(lid)
+	// Only the wiped server answers joins: it must become metadata leader
+	// to join.
+	testDropJoin = func(s *Server) bool { return s.config.Clustering.ServerID != lid }
+	defer func() { testDropJoin = nil }()
+
+	cfg := getTestConfig(lid, false, c.configs[lid].Port)
+	cfg.Clustering.ShutdownHandoffTimeout = 0
+	cfg.Clustering.ReplicaMaxLeaderTimeout = time.Minute
+	done := make(chan *Server, 1)
+	go func() {
+		s, err := RunServerWithConfig(cfg)
+		if err != nil {
+			t.Logf("start error: %v", err)
+		}
+		done <- s
+	}()
+	// Once its Raft log caught up, transfer metadata leadership to it.
+	require.Eventually(t, func() bool {
+		ml := getMetadataLeader(t, 10*time.Second, c.running()...)
+		return ml.getRaft().LeadershipTransferToServer(raft.ServerID(lid), raft.ServerAddress(lid)).Error() == nil
+	}, 20*time.Second, 500*time.Millisecond, "couldn't transfer metadata leadership to the wiped server")
+	var w *Server
+	select {
+	case w = <-done:
+	case <-time.After(40 * time.Second):
+		t.Fatal("wiped server never started")
+	}
+	require.NotNil(t, w)
+	c.servers[lid] = w
+	c.joined(lid)
+	require.False(t, ledFoo.Load(), "the wiped server led foo while rejoining")
+	publishN(t, client, "foo", 20, 1)
+	got := readAll(t, client, "foo")
+	require.Len(t, got, 21, "committed messages lost: %v", got)
+}
+
+// Ensure an ISR addition of a server the leader requested from an earlier
+// incarnation's fetches (not applied yet) doesn't re-admit it after it lost
+// its data: the reset forgets it.
+func TestWipedStalePendingExpand(t *testing.T) {
+	defer cleanupStorage(t)
+	c := startWipeCluster(t, []string{"a", "b", "c"}, func(cfg *Config) {
+		cfg.Clustering.ReplicaMaxLagTime = 2 * time.Second
+		cfg.Clustering.ReplicaMaxLeaderTimeout = 2 * time.Second
+	})
+	defer c.stopAll()
+	client := c.client()
+	defer client.Close()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(3)))
+	waitForISR(t, 10*time.Second, "foo", 0, 3, c.running()...)
+	leader := getPartitionLeader(t, 10*time.Second, "foo", 0, c.running()...)
+	lid := leader.config.Clustering.ServerID
+	var fid string
+	for _, id := range c.ids {
+		if id != lid {
+			fid = id
+			break
+		}
+	}
+	lp := leader.metadata.GetPartition("foo", 0)
+
+	// The follower drops out of the ISR; messages are committed without it.
+	c.stop(fid)
+	require.Eventually(t, func() bool { return !inISR(lp, fid) }, 20*time.Second, 50*time.Millisecond)
+	publishN(t, client, "foo", 0, 20)
+
+	// Its addition can't be applied for now (metadata leader unavailable).
+	var blocked atomic.Bool
+	blocked.Store(true)
+	lp.mu.RLock()
+	r := lp.replicators[fid]
+	lp.mu.RUnlock()
+	r.mu.Lock()
+	r.expand = func(req *proto.ExpandISROp) *status.Status {
+		if blocked.Load() {
+			return status.New(codes.Unavailable, "test: metadata leader unavailable")
+		}
+		return leader.metadata.ExpandISR(context.Background(), req)
+	}
+	r.mu.Unlock()
+
+	// It restarts with its data and catches up: the leader marks it pending.
+	c.start(fid)
+	require.Eventually(t, func() bool { return isPending(lp, fid) }, 20*time.Second, 50*time.Millisecond)
+
+	// It then loses its data and rejoins. While it's held, the addition
+	// becomes possible again.
+	c.stop(fid)
+	c.wipe(fid)
+	var addedWhileHeld atomic.Bool
+	testAfterJoin = func(s *Server, _ uint64) {
+		if s.config.Clustering.ServerID != fid {
+			return
+		}
+		blocked.Store(false)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if inISR(lp, fid) {
+				addedWhileHeld.Store(true)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	defer func() { testAfterJoin = nil }()
+	c.start(fid)
+	testAfterJoin = nil
+	require.False(t, addedWhileHeld.Load(), "a stale ISR addition re-admitted the wiped server before it fetched")
+}
+
+// Ensure a partition whose only in-sync replica lost its data stays offline
+// when that server restarts before its join finished.
+func TestWipedSoleISRRestartDuringJoin(t *testing.T) {
+	defer cleanupStorage(t)
+	c := startWipeCluster(t, []string{"a", "b", "c", "d", "e"}, func(cfg *Config) {
+		cfg.Clustering.ReplicaMaxLagTime = 2 * time.Second
+	})
+	defer c.stopAll()
+	client := c.client()
+	defer client.Close()
+	require.NoError(t, client.CreateStream(context.Background(), "foo", lift.ReplicationFactor(2)))
+	waitForISR(t, 10*time.Second, "foo", 0, 2, c.running()...)
+	publishN(t, client, "foo", 0, 5)
+	leader := getPartitionLeader(t, 10*time.Second, "foo", 0, c.running()...)
+	lid := leader.config.Clustering.ServerID
+	var fid string
+	for _, id := range leader.metadata.GetPartition("foo", 0).GetReplicas() {
+		if id != lid {
+			fid = id
+		}
+	}
+	c.stop(fid)
+	waitForISR(t, 20*time.Second, "foo", 0, 1, c.running()...)
+	publishN(t, client, "foo", 5, 3)
+
+	c.stop(lid)
+	c.wipe(lid)
+	c.startUnjoined(lid)
+	c.start(lid)
+	c.joined(lid)
+	c.start(fid)
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		wp := c.servers[lid].metadata.GetPartition("foo", 0)
+		require.True(t, wp.LostData(), "partition not marked lost")
+		require.False(t, wp.IsLeader(), "the wiped sole ISR member leads")
+		if fp := c.servers[fid].metadata.GetPartition("foo", 0); fp != nil && fp.log != nil {
+			require.Equal(t, int64(4), fp.log.NewestOffset(), "the out-of-sync replica's messages were truncated")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
