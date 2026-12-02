@@ -178,6 +178,7 @@ type partition struct {
 	recvChan                      chan *nats.Msg            // Publishes received in the current leader term, waiting to be appended
 	pendingISR                    map[string]*pendingExpand // Replicas this leader asked to add to the ISR, not yet added here
 	fencingEpoch                  uint64                    // Leader epoch being fenced before this server leads (see mustFence)
+	termStartOffset               int64                     // Log end when this server started leading (see TermCommitted)
 	commitQueue                   *queue.Queue
 	commitCheck                   chan struct{}
 	recovered                     bool
@@ -914,6 +915,17 @@ func (p *partition) IsLeader() bool {
 	return p.isLeading
 }
 
+// TermCommitted reports whether this server leads the partition and has
+// committed every message it had when its term started. Until then its HW may
+// be below messages committed in an earlier term (taken from a checkpoint, or
+// not yet learned from the previous leader), so a read up to the HW can miss
+// them.
+func (p *partition) TermCommitted() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.isLeading && p.log.HighWatermark() >= p.termStartOffset
+}
+
 // becomeLeader is called when the server has become the leader for this
 // partition.
 func (p *partition) becomeLeader(epoch uint64) error {
@@ -959,9 +971,25 @@ func (p *partition) becomeLeader(epoch uint64) error {
 			r.setLatestOffset(-1)
 		}
 	}
+	newest := p.log.NewestOffset()
+	p.termStartOffset = newest
 	rep, inISR := p.isr[p.srv.config.Clustering.ServerID]
 	if inISR {
-		rep.setLatestOffset(p.log.NewestOffset())
+		rep.setLatestOffset(newest)
+		// The only ISR member: everything in the log is committed, which is
+		// what commitLoop computes on its next round (other members' offsets
+		// are unknown, nothing is pending). Don't wait for a publish to
+		// trigger that round: after a crash before the HW checkpoint, the HW
+		// comes back below acked messages (#532). The ISR here is current as
+		// of this leader change: nobody else can change the leader or ISR of
+		// a partition whose ISR is only this server, and a restarted leader
+		// with other replicas is fenced first (see mustFence). (Restoring
+		// Raft state from a backup breaks this, as it breaks fencing.)
+		if len(p.isr) == 1 && len(p.isr) >= p.minISR && p.log.HighWatermark() < newest {
+			p.srv.logger.Infof("Raising HW of partition %s from %d to its log end %d: sole ISR member",
+				p, p.log.HighWatermark(), newest)
+			p.log.SetHighWatermark(newest)
+		}
 	} else {
 		// This shouldn't happen - a leader should always be in the ISR
 		// (corrupt snapshots, see #354, or stale ISR changes applied by
@@ -1049,7 +1077,7 @@ func (p *partition) becomeLeader(epoch uint64) error {
 
 	// Notify the cursor manager if we've become leader for a cursor partition.
 	if p.Stream == cursorsStream {
-		p.srv.cursors.BecomePartitionLeader()
+		p.srv.cursors.PartitionLeaderChanged()
 	}
 
 	return nil
@@ -1121,6 +1149,12 @@ func (p *partition) becomeFollower() error {
 	// start following: truncating a closed log destroys the segment on disk.
 	if p.closing {
 		return nil
+	}
+
+	// Values this server cached as a cursor partition leader may be
+	// overwritten by the next leader.
+	if p.Stream == cursorsStream {
+		p.srv.cursors.PartitionLeaderChanged()
 	}
 
 	// Start the follower loop. It first truncates potentially uncommitted
