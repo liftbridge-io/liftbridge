@@ -93,6 +93,13 @@ func (t *voteFenceTransport) refuse(rpc raft.RPC) bool {
 			Granted:   false,
 		}, nil)
 		return true
+	case *raft.TimeoutNowRequest:
+		// A leadership transfer to this server: it must not campaign.
+		if !t.fenced() {
+			return false
+		}
+		rpc.Respond(nil, errVoteFenced)
+		return true
 	case *raft.RequestPreVoteRequest:
 		if !t.fenced() {
 			return false

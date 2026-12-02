@@ -574,7 +574,22 @@ func (s *Server) writeJoiningMarker(nonce string) error {
 	if err := os.MkdirAll(s.config.DataDir, 0o755); err != nil {
 		return errors.Wrap(err, "failed to create data directory")
 	}
-	if err := os.WriteFile(s.joiningMarkerPath(), []byte(nonce), 0o644); err != nil {
+	tmp := s.joiningMarkerPath() + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return errors.Wrap(err, "failed to write the joining marker")
+	}
+	_, err = f.WriteString(nonce)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, s.joiningMarkerPath())
+	}
+	if err != nil {
 		return errors.Wrap(err, "failed to write the joining marker")
 	}
 	return errors.Wrap(syncDirectory(s.config.DataDir), "failed to write the joining marker")
@@ -594,6 +609,24 @@ func (s *Server) readJoiningMarker() (string, bool, error) {
 	}
 	nonce := newJoinNonce()
 	return nonce, false, s.writeJoiningMarker(nonce)
+}
+
+// markFresh records that this server's join admitted it for the first time (it
+// had no data to lose, see RaftJoinResponse.fresh) and lets it vote. Recorded
+// in the joining marker first, so it holds after a restart. It reports whether
+// that succeeded.
+func (s *Server) markFresh() bool {
+	if !s.voteFenced.Load() {
+		return true
+	}
+	if _, err := os.Stat(s.joiningMarkerPath()); err == nil {
+		if err := s.writeJoiningMarker(s.joinNonce + " fresh"); err != nil {
+			s.logger.Errorf("Failed to record the admission: %v", err)
+			return false
+		}
+	}
+	s.voteFenced.Store(false)
+	return true
 }
 
 // newJoinNonce returns a random join nonce.

@@ -180,8 +180,15 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 				"of partition %s: the partition has no in-sync replica", id, p)
 		}
 	case proto.Op_ADMIT_SERVER:
-		if s.metadata.applyAdmitServer(log.AdmitServerOp.ServerID, log.AdmitServerOp.Nonce, index) {
-			s.logger.Debugf("fsm: Admitted server %s", log.AdmitServerOp.ServerID)
+		op := log.AdmitServerOp
+		if s.metadata.applyAdmitServer(op.ServerID, op.Nonce, index) {
+			s.logger.Debugf("fsm: Admitted server %s", op.ServerID)
+			// This server's own first admission: it had no data to lose,
+			// even if the answer to its join is lost (see
+			// voteFenceTransport).
+			if op.ServerID == s.config.Clustering.ServerID && op.Nonce != "" && op.Nonce == s.joinNonce {
+				s.markFresh()
+			}
 		}
 	case proto.Op_CHANGE_LEADER:
 		var (
