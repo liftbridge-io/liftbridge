@@ -157,13 +157,14 @@ func TestCursorRepeatedPauseResume(t *testing.T) {
 
 	errs := 0
 	for i := int64(0); i < 20; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := client.SetCursor(ctx, "abc", "foo", 0, i); err != nil {
-			t.Logf("iter %d SetCursor: %v", i, err)
-			errs++
-			cancel()
-			continue
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		// A publish that lands as a just-resumed partition auto-pauses is
+		// lost (#564): retry it, this test is about reading cursors.
+		require.Eventually(t, func() bool {
+			sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+			defer scancel()
+			return client.SetCursor(sctx, "abc", "foo", 0, i) == nil
+		}, 15*time.Second, 10*time.Millisecond, "SetCursor kept failing")
 		time.Sleep(time.Duration(50+10*i) * time.Millisecond)
 		s.cursors.PartitionLeaderChanged() // force a log read
 		off, err := client.FetchCursor(ctx, "abc", "foo", 0)

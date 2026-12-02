@@ -253,6 +253,7 @@ func (c *cursorManager) GetCursor(ctx context.Context, streamName, cursorID stri
 // previous leader), and reading up to it would return an older cursor, or none
 // (#532). A paused partition (cursor partitions pause when idle) is resumed.
 func (c *cursorManager) waitTermCommitted(ctx context.Context, id int32) (*partition, *status.Status) {
+	resumed := false
 	for {
 		// Resuming replaces the partition object: look it up each time.
 		partition := c.metadata.GetPartition(cursorsStream, id)
@@ -271,6 +272,11 @@ func (c *cursorManager) waitTermCommitted(ctx context.Context, id int32) (*parti
 				// Retryable (e.g. the metadata leader is changing).
 				return nil, status.New(codes.Unavailable,
 					fmt.Sprintf("Failed to resume cursors partition: %v", err))
+			}
+			if !resumed {
+				// Usually applied here already: check again right away.
+				resumed = true
+				continue
 			}
 		}
 		select {
