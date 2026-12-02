@@ -132,6 +132,21 @@ func (s *Server) fenceRestartedLeader(key fenceKey) {
 		if leader, epoch := p.GetLeader(); leader != self || epoch != key.epoch {
 			return // Done (or someone else replaced this leader)
 		}
+		if p.LostData() {
+			// Never lead it: moving to a new epoch with an empty log would
+			// truncate any replica that still has its messages.
+			if time.Since(lastWarn) > 30*time.Second {
+				s.logger.Errorf("Partition %s is offline: this server was its only in-sync replica "+
+					"and lost its data (see the %s marker in its directory)", p, lostDataMarker)
+				lastWarn = time.Now()
+			}
+			select {
+			case <-s.shutdownCh:
+				return
+			case <-time.After(time.Second):
+			}
+			continue
+		}
 		waitedEnough := time.Since(started) >= s.config.Clustering.ReplicaMaxLagTime
 		s.fenceSlots <- struct{}{}
 		done, waiting := s.tryFence(p, key, waitedEnough)

@@ -331,6 +331,7 @@ func (s *Server) setupMetadataRaft() (*raftNode, error) {
 				time.Sleep(time.Second)
 				continue
 			}
+			s.setJoinIndex(resp.Index)
 			joined = true
 			break
 		}
@@ -557,6 +558,10 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 	} else {
 		s.fsmMu.Lock()
 		s.recovery.firstApply = true
+		// Without state, a server that doesn't bootstrap joins (see
+		// setupMetadataRaft).
+		s.recovery.joinHold = !s.config.Clustering.RaftBootstrapSeed &&
+			len(s.config.Clustering.RaftBootstrapPeers) == 0
 		s.fsmMu.Unlock()
 	}
 
@@ -642,6 +647,29 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 			return
 		}
 
+		// A server only asks to join when it has no Raft state. If it's
+		// already a member, it lost its state (and its partition data, kept
+		// in the same data directory): remove it from every ISR before it
+		// rejoins, or a failover could elect it with none of the committed
+		// messages (#563). (A retry after a lost response looks the same:
+		// the reset is a no-op for a server that is in no ISR yet.)
+		var resetIndex uint64
+		if isMember(node, req.NodeID) {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
+			index, err := s.metadata.ResetServer(ctx, req.NodeID)
+			cancel()
+			if err != nil {
+				resp.Error = fmt.Sprintf("failed to reset server %s that lost its state: %v", req.NodeID, err)
+				s.logger.Errorf("Failed to add server %s to metadata Raft group: %s", req.NodeID, resp.Error)
+				r, _ := proto.MarshalRaftJoinResponse(resp)
+				msg.Respond(r)
+				return
+			}
+			s.logger.Warnf("Server %s rejoined the metadata Raft group without state: it lost its data. "+
+				"Removed it from every ISR; it rejoins them once it has caught up", req.NodeID)
+			resetIndex = index
+		}
+
 		// Add the node to the cluster with appropriate suffrage. This is
 		// idempotent.
 		isVoter, err := s.addAsVoter(node)
@@ -664,6 +692,13 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 			// down: don't wait forever.
 			if err := newTimeoutFuture(time.Now().Add(defaultRaftApplyTimeout), future).Error(); err != nil {
 				resp.Error = err.Error()
+			} else {
+				// The joining server starts its partitions once it has
+				// applied up to here (see recoveryState.joinHold).
+				resp.Index = future.Index()
+				if resetIndex > resp.Index {
+					resp.Index = resetIndex
+				}
 			}
 		}
 
@@ -723,4 +758,18 @@ func computeDeadline(ctx context.Context) time.Time {
 		return deadline
 	}
 	return time.Now().Add(defaultRaftApplyTimeout)
+}
+
+// isMember reports whether the given server is in the Raft configuration.
+func isMember(node *raft.Raft, id string) bool {
+	future := node.GetConfiguration()
+	if err := future.Error(); err != nil {
+		return false
+	}
+	for _, srv := range future.Configuration().Servers {
+		if srv.ID == raft.ServerID(id) {
+			return true
+		}
+	}
+	return false
 }

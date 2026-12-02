@@ -113,6 +113,30 @@ caught up, it's added back into the ISR and the system resumes its fully
 replicated state. Adding a replica back into the ISR results in incrementing
 the partition's `Epoch`.
 
+### Server That Lost Its Data
+
+A server whose data directory is lost (disk replaced, volume recreated) and that
+comes back with the same `clustering.server.id` has none of the messages it was
+counted as having. It rejoins the metadata Raft group without state, and the
+metadata leader recognizes it: a server only asks to join when it has no state,
+so a join from an existing member means it lost its data. Before admitting it,
+the metadata leader commits one entry that does two things:
+
+- removes the server from the ISR of every partition that has other ISR
+  members;
+- moves the leadership of the partitions it led to another ISR member.
+
+The server doesn't start any partition until it has applied that entry, so it
+never leads from the state it had before. It then catches up as a follower and
+rejoins each ISR like any other.
+
+A partition whose only ISR member was that server has no copy of its committed
+messages left in sync. Leading it with an empty log would truncate any replica
+that was out of sync but still has older messages. So the partition stays
+offline, and the server marks it with a `lost-data` file in the partition's
+directory. To accept the loss and bring the partition back empty, remove that
+file and restart the server.
+
 We truncate uncommitted messages from the log using the `LeaderEpoch` rather
 than the HW because there are certain edge cases that can result in data loss
 or divergent log lineages with the latter. This has been [described in

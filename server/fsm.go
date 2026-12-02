@@ -69,6 +69,12 @@ func (s *Server) Apply(l *raft.Log) interface{} {
 	// deleting potentially valid stream data (e.g. a stream deleted,
 	// recreated and then published to). When recovery completes,
 	// finishRecovery() starts them and deletes tombstoned streams.
+	if r.firstApply && r.joinHold {
+		// Joined without state: replay until past the join (see joinHold).
+		r.firstApply = false
+		r.active = true
+		r.until = r.holdUntil()
+	}
 	if r.firstApply {
 		r.firstApply = false
 		lastCommittedLog, err := s.recoverLatestCommittedFSMLog(l.Index)
@@ -160,6 +166,18 @@ func (s *Server) apply(log *proto.RaftLog, index uint64, recovered bool) (interf
 		}
 		if err := s.applyShrinkISR(stream, replica, partition, index, recovered); err != nil {
 			return nil, err
+		}
+	case proto.Op_RESET_SERVER:
+		id := log.ResetServerOp.ServerID
+		changed, alone, err := s.metadata.applyResetServer(id, index)
+		if err != nil {
+			return nil, err
+		}
+		s.entryWarnf(recovered, "fsm: Server %s rejoined without its data: removed it from the ISR "+
+			"of %d partitions (moving the ones it led)", id, len(changed))
+		for _, p := range alone {
+			s.entryWarnf(recovered, "fsm: Server %s rejoined without its data and was the only ISR member "+
+				"of partition %s: the partition has no in-sync replica", id, p)
 		}
 	case proto.Op_CHANGE_LEADER:
 		var (
