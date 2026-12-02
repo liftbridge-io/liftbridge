@@ -980,10 +980,11 @@ func (p *partition) becomeLeader(epoch uint64) error {
 		// what commitLoop computes on its next round (other members' offsets
 		// are unknown, nothing is pending). Don't wait for a publish to
 		// trigger that round: after a crash before the HW checkpoint, the HW
-		// comes back below acked messages (#532). This holds because a
-		// restarted leader with other replicas is fenced and leads again
-		// only through a live leader change (see mustFence), so the ISR here
-		// is current.
+		// comes back below acked messages (#532). The ISR here is current as
+		// of this leader change: nobody else can change the leader or ISR of
+		// a partition whose ISR is only this server, and a restarted leader
+		// with other replicas is fenced first (see mustFence). (Restoring
+		// Raft state from a backup breaks this, as it breaks fencing.)
 		if len(p.isr) == 1 && len(p.isr) >= p.minISR && p.log.HighWatermark() < newest {
 			p.srv.logger.Infof("Raising HW of partition %s from %d to its log end %d: sole ISR member",
 				p, p.log.HighWatermark(), newest)
@@ -1076,7 +1077,7 @@ func (p *partition) becomeLeader(epoch uint64) error {
 
 	// Notify the cursor manager if we've become leader for a cursor partition.
 	if p.Stream == cursorsStream {
-		p.srv.cursors.BecomePartitionLeader()
+		p.srv.cursors.PartitionLeaderChanged()
 	}
 
 	return nil
@@ -1148,6 +1149,12 @@ func (p *partition) becomeFollower() error {
 	// start following: truncating a closed log destroys the segment on disk.
 	if p.closing {
 		return nil
+	}
+
+	// Values this server cached as a cursor partition leader may be
+	// overwritten by the next leader.
+	if p.Stream == cursorsStream {
+		p.srv.cursors.PartitionLeaderChanged()
 	}
 
 	// Start the follower loop. It first truncates potentially uncommitted

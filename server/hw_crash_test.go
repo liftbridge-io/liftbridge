@@ -129,7 +129,7 @@ func TestCursorAfterAutoPause(t *testing.T) {
 	}
 	require.Eventually(t, paused, 10*time.Second, 50*time.Millisecond, "cursors partition never paused")
 	// Uncached read of a paused partition.
-	s.cursors.BecomePartitionLeader()
+	s.cursors.PartitionLeaderChanged()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	offset, err := client.FetchCursor(ctx, "abc", "foo", 0)

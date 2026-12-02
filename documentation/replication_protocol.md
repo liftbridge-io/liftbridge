@@ -82,7 +82,11 @@ still the leader in the epoch it made the request in.
 Committed messages are always preserved during a leadership change, but
 uncommitted messages could be lost. When a partition leader is changed, the
 partition's `Epoch` is incremented. A new leader counts only the offsets its
-followers report in its own `LeaderEpoch` when advancing the HW.
+followers report in its own `LeaderEpoch` when advancing the HW. A leader that
+is the only ISR member (and meets the minimum ISR size) has committed its whole
+log as soon as its term starts. Otherwise, after a crash before the HW
+checkpoint, its HW would stay below messages it had already committed until the
+next publish.
 
 ### Metadata Leader Failure
 
