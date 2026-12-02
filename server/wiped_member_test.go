@@ -155,11 +155,11 @@ func readAll(t *testing.T, client lift.Client, stream string) []string {
 // fails to start after Raft has persisted state (as a crash during its join
 // would leave it).
 func (c *wipeCluster) startUnjoined(id string) {
-	testDropJoin = func(*Server) bool { return true }
+	testDropJoin.set(func(*Server) bool { return true })
 	old := raftJoinAttempts
 	raftJoinAttempts = 3
 	defer func() {
-		testDropJoin = nil
+		testDropJoin.set(nil)
 		raftJoinAttempts = old
 	}()
 	cfg := getTestConfig(id, false, c.configs[id].Port)
@@ -201,12 +201,12 @@ func TestWipedLeaderRejoinKeepsMessages(t *testing.T) {
 			var wipedID atomic.Value
 			wipedID.Store("")
 			var ledFoo atomic.Bool
-			testOnBecomeLeader = func(p *partition) {
+			testOnBecomeLeader.set(func(p *partition) {
 				if p.Stream == "foo" && p.srv.config.Clustering.ServerID == wipedID.Load().(string) {
 					ledFoo.Store(true)
 				}
-			}
-			defer func() { testOnBecomeLeader = nil }()
+			})
+			defer func() { testOnBecomeLeader.set(nil) }()
 
 			c := startWipeCluster(t, []string{"a", "b", "c"}, nil)
 			defer c.stopAll()
@@ -446,12 +446,12 @@ func TestWipedSelfAnsweredJoin(t *testing.T) {
 	var wipedID atomic.Value
 	wipedID.Store("")
 	var ledFoo atomic.Bool
-	testOnBecomeLeader = func(p *partition) {
+	testOnBecomeLeader.set(func(p *partition) {
 		if p.Stream == "foo" && p.srv.config.Clustering.ServerID == wipedID.Load().(string) {
 			ledFoo.Store(true)
 		}
-	}
-	defer func() { testOnBecomeLeader = nil }()
+	})
+	defer func() { testOnBecomeLeader.set(nil) }()
 
 	c := startWipeCluster(t, []string{"a", "b", "c"}, nil)
 	defer c.stopAll()
@@ -468,8 +468,8 @@ func TestWipedSelfAnsweredJoin(t *testing.T) {
 	wipedID.Store(lid)
 	// Only the wiped server answers joins: it must become metadata leader
 	// to join.
-	testDropJoin = func(s *Server) bool { return s.config.Clustering.ServerID != lid }
-	defer func() { testDropJoin = nil }()
+	testDropJoin.set(func(s *Server) bool { return s.config.Clustering.ServerID != lid })
+	defer func() { testDropJoin.set(nil) }()
 
 	cfg := getTestConfig(lid, false, c.configs[lid].Port)
 	cfg.Clustering.ShutdownHandoffTimeout = 0
@@ -556,7 +556,7 @@ func TestWipedStalePendingExpand(t *testing.T) {
 	c.stop(fid)
 	c.wipe(fid)
 	var addedWhileHeld atomic.Bool
-	testAfterJoin = func(s *Server, _ uint64) {
+	testAfterJoin.set(func(s *Server, _ uint64) {
 		if s.config.Clustering.ServerID != fid {
 			return
 		}
@@ -569,10 +569,10 @@ func TestWipedStalePendingExpand(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-	}
-	defer func() { testAfterJoin = nil }()
+	})
+	defer func() { testAfterJoin.set(nil) }()
 	c.start(fid)
-	testAfterJoin = nil
+	testAfterJoin.set(nil)
 	require.False(t, addedWhileHeld.Load(), "a stale ISR addition re-admitted the wiped server before it fetched")
 }
 

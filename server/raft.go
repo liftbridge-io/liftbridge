@@ -446,8 +446,8 @@ func (s *Server) joinCluster(unlimited, admitOnly bool, nonce string) error {
 			s.logger.Debug("Admitted to metadata Raft group")
 			return nil
 		}
-		if testAfterJoin != nil {
-			testAfterJoin(s, resp.Index)
+		if f := testAfterJoin.get(); f != nil {
+			f(s, resp.Index)
 		}
 		s.setJoinIndex(resp.Index)
 		s.logger.Debug("Successfully joined metadata Raft group")
@@ -762,7 +762,7 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 		if node.State() != raft.Leader {
 			return
 		}
-		if testDropJoin != nil && testDropJoin(s) {
+		if f := testDropJoin.get(); f != nil && f(s) {
 			return
 		}
 		req, err := proto.UnmarshalRaftJoinRequest(msg.Data)
@@ -822,7 +822,7 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 		if err != nil {
 			panic(err)
 		}
-		if testDropJoinAnswer != nil && testDropJoinAnswer(req) {
+		if f := testDropJoinAnswer.get(); f != nil && f(req) {
 			return
 		}
 		msg.Respond(r)
@@ -876,15 +876,15 @@ func computeDeadline(ctx context.Context) time.Time {
 
 // testDropJoin, if set and true for a server, makes it drop join requests
 // (for unit tests).
-var testDropJoin func(*Server) bool
+var testDropJoin testHook[func(*Server) bool]
 
 // testDropJoinAnswer, if set and true for a join request, makes the metadata
 // leader handle it but not answer (for unit tests).
-var testDropJoinAnswer func(*proto.RaftJoinRequest) bool
+var testDropJoinAnswer testHook[func(*proto.RaftJoinRequest) bool]
 
 // testAfterJoin, if set, is called when a join is answered, before the server
 // records the answer (for unit tests).
-var testAfterJoin func(*Server, uint64)
+var testAfterJoin testHook[func(*Server, uint64)]
 
 // joinDecision decides how a starting server enters the metadata Raft group:
 // whether it bootstraps a new cluster, whether it joins without its data (so

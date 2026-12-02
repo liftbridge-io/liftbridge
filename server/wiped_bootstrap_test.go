@@ -285,7 +285,7 @@ func TestLostJoinAnswerDoesNotReset(t *testing.T) {
 		answered = map[string]bool{}
 		release  = make(chan struct{})
 	)
-	testDropJoinAnswer = func(req *proto.RaftJoinRequest) bool {
+	testDropJoinAnswer.set(func(req *proto.RaftJoinRequest) bool {
 		select {
 		case <-release:
 		default:
@@ -298,8 +298,8 @@ func TestLostJoinAnswerDoesNotReset(t *testing.T) {
 			return true // The first answer after the release is lost too
 		}
 		return false
-	}
-	defer func() { testDropJoinAnswer = nil }()
+	})
+	defer func() { testDropJoinAnswer.set(nil) }()
 
 	ids := []string{"a", "b", "c"}
 	var servers []*Server
