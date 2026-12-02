@@ -25,9 +25,11 @@ jobs:
         run: go mod download
 
       - name: Run tests
+        # The server packages run once, with coverage. Their suite takes more
+        # than Go's default 10m timeout under -race.
         run: |
-          go test -v -race ./...
-          go test -v -race -coverprofile=coverage.txt ./server/...
+          go test -v -race -timeout 30m $(go list ./... | grep -v '/server')
+          go test -v -race -timeout 30m -coverprofile=coverage.txt ./server/...
 
       - name: Show coverage
         run: go tool cover -func=coverage.txt
