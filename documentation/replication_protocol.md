@@ -152,6 +152,28 @@ Servers started with bootstrap flags join as well when they have no state:
   bootstrapping. It bootstraps only once all of them answered that they have
   none.
 
+A server that lost its data has also forgotten its metadata Raft log and the
+votes it cast. Until it's past its join, it doesn't vote, not even for itself:
+otherwise it could help elect a server that lacks committed metadata. Two
+exceptions:
+
+- A server admitted for the first time had nothing to lose, so it votes once
+  its admission is answered.
+- In peers mode, when every other peer is joining too (a new cluster forming),
+  the first election needs their votes, so they vote.
+
+Waiting instead of voting means the cluster has no leader until the wiped
+server can be elected without it. That happens when:
+
+- in a 2-node cluster, one node is wiped;
+- in a 3-node cluster, one is wiped and another is down (until it returns);
+- a majority lost its data. Raft can't recover that safely: an operator decides.
+
+As an escape hatch, removing the `joining-without-data` file and restarting
+makes the server vote. Do that only if it has no data to lose: for example a
+server that never finished joining, or one whose cluster you accept may lose
+committed metadata.
+
 A partition whose only ISR member was that server has no copy of its committed
 messages left in sync. Leading it with an empty log would truncate any replica
 that was out of sync but still has older messages. So the partition stays

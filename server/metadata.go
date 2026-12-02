@@ -1289,6 +1289,7 @@ func (m *metadataAPI) ChangeLeader(streamName, leader string, partitionID int32,
 type admission struct {
 	nonce string
 	index uint64
+	reset bool // A reset (see ResetServerOp), not the first admission
 }
 
 // AdmitServer records through Raft that the given server takes part in the
@@ -1378,7 +1379,7 @@ func (m *metadataAPI) applyResetServer(serverID, nonce string, index uint64) (ch
 		m.admitted = make(map[string]admission)
 	}
 	if adm, ok := m.admitted[serverID]; !ok || adm.index < index {
-		m.admitted[serverID] = admission{nonce: nonce, index: index}
+		m.admitted[serverID] = admission{nonce: nonce, index: index, reset: true}
 	}
 	m.mu.Unlock()
 	for _, stream := range m.GetStreams() {
@@ -1444,7 +1445,7 @@ func (m *metadataAPI) admittedServers() []*proto.AdmittedServer {
 	defer m.mu.RUnlock()
 	out := make([]*proto.AdmittedServer, 0, len(m.admitted))
 	for id, adm := range m.admitted {
-		out = append(out, &proto.AdmittedServer{ServerID: id, Nonce: adm.nonce, Index: adm.index})
+		out = append(out, &proto.AdmittedServer{ServerID: id, Nonce: adm.nonce, Index: adm.index, Reset_: adm.reset})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ServerID < out[j].ServerID })
 	return out
@@ -1456,7 +1457,7 @@ func (m *metadataAPI) restoreAdmitted(records []*proto.AdmittedServer) {
 	defer m.mu.Unlock()
 	m.admitted = make(map[string]admission, len(records))
 	for _, r := range records {
-		m.admitted[r.ServerID] = admission{nonce: r.Nonce, index: r.Index}
+		m.admitted[r.ServerID] = admission{nonce: r.Nonce, index: r.Index, reset: r.Reset_}
 	}
 }
 

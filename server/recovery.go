@@ -373,6 +373,9 @@ func (s *Server) finishRecovery(epoch uint64) error {
 			return err
 		}
 		r.joinHold = false
+		// Past its join, its log has every entry committed before it: it
+		// may vote (see voteFenceTransport).
+		s.voteFenced.Store(false)
 	}
 	wasActive := r.active
 	r.firstApply = false
@@ -578,17 +581,19 @@ func (s *Server) writeJoiningMarker(nonce string) error {
 }
 
 // readJoiningMarker returns the nonce of the join in progress (see
-// writeJoiningMarker), giving one to a marker without.
-func (s *Server) readJoiningMarker() (string, error) {
+// writeJoiningMarker), giving one to a marker without, and whether the join
+// was answered as a first admission (see RaftJoinResponse.fresh).
+func (s *Server) readJoiningMarker() (string, bool, error) {
 	data, err := os.ReadFile(s.joiningMarkerPath())
 	if err != nil {
-		return "", errors.Wrap(err, "failed to read the joining marker")
+		return "", false, errors.Wrap(err, "failed to read the joining marker")
 	}
-	if nonce := strings.TrimSpace(string(data)); nonce != "" {
-		return nonce, nil
+	fields := strings.Fields(string(data))
+	if len(fields) > 0 {
+		return fields[0], len(fields) > 1 && fields[1] == "fresh", nil
 	}
 	nonce := newJoinNonce()
-	return nonce, s.writeJoiningMarker(nonce)
+	return nonce, false, s.writeJoiningMarker(nonce)
 }
 
 // newJoinNonce returns a random join nonce.

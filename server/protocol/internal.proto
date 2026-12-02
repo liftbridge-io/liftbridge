@@ -231,6 +231,7 @@ message RaftJoinRequest {
 message RaftJoinResponse {
     string error = 1; // Error string, omitted if no error. 
     uint64 index = 2; // Raft index the joining server must apply before starting partitions: its admission, after any reset of its earlier state.
+    bool   fresh = 3; // The joining server was admitted for the first time (it had no data to lose)
 }
 
 message MetadataSnapshot {
@@ -243,6 +244,7 @@ message AdmittedServer {
     string serverID = 1;
     string nonce    = 2; // Nonce of the join that admitted (or last reset) it
     uint64 index    = 3; // Raft index of that entry
+    bool   reset    = 4; // The record is a reset (see ResetServerOp), not a first admission
 }
 
 message ReplicationRequest {

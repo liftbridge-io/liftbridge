@@ -439,8 +439,9 @@ func TestWipedRestartDuringJoin(t *testing.T) {
 	require.Len(t, got, 20, "committed messages lost: %v", got)
 }
 
-// Ensure a wiped server that becomes the metadata leader while joining (it
-// answers its own join) is still reset before it starts partitions.
+// Ensure a wiped server can't become the metadata leader while it holds (it
+// doesn't vote, even for itself), so it never answers its own join with its
+// earlier state, and is reset once its join is answered.
 func TestWipedSelfAnsweredJoin(t *testing.T) {
 	defer cleanupStorage(t)
 	var wipedID atomic.Value
@@ -482,11 +483,17 @@ func TestWipedSelfAnsweredJoin(t *testing.T) {
 		}
 		done <- s
 	}()
-	// Once its Raft log caught up, transfer metadata leadership to it.
-	require.Eventually(t, func() bool {
+	// While it holds, it doesn't vote, not even for itself (see
+	// voteFenceTransport): metadata leadership can't move to it.
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
 		ml := getMetadataLeader(t, 10*time.Second, c.running()...)
-		return ml.getRaft().LeadershipTransferToServer(raft.ServerID(lid), raft.ServerAddress(lid)).Error() == nil
-	}, 20*time.Second, 500*time.Millisecond, "couldn't transfer metadata leadership to the wiped server")
+		require.NotEqual(t, lid, ml.config.Clustering.ServerID)
+		_ = ml.getRaft().LeadershipTransferToServer(raft.ServerID(lid), raft.ServerAddress(lid)).Error()
+		time.Sleep(500 * time.Millisecond)
+	}
+	// Once its joins are answered, it rejoins like any other.
+	testDropJoin.set(nil)
 	var w *Server
 	select {
 	case w = <-done:

@@ -78,6 +78,7 @@ type Server struct {
 	joinFirstTime      bool        // Set at startup if this server joins the cluster for the first time (see joinDecision)
 	joinNonce          string      // Identifies this server's join in progress (see RaftJoinRequest)
 	raftBootstrap      bool        // Set at startup if this server bootstraps the metadata Raft group (see joinDecision)
+	voteFenced         atomic.Bool // Set while this server must not vote (see voteFenceTransport)
 	raftHadState       atomic.Bool // Set at startup if this server had metadata Raft state on disk (see serveStateProbe)
 	fencesMu           sync.Mutex
 	fences             map[fenceKey]struct{} // Leader epochs being fenced (see fenceRestartedLeader)
