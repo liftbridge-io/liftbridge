@@ -167,6 +167,22 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **Committed data hidden after a crash (#532).** The high watermark is
+  checkpointed every few seconds, so after a `kill -9` it could come back below
+  messages that had been acked. Two cases were affected:
+  - **The leader is the only in-sync replica** (every single-replica stream,
+    and `__cursors` on a single node). These messages stayed invisible until
+    the next publish, and a committed cursor read back as -1. A leader that is
+    the only in-sync replica now marks its whole log committed when its term
+    starts.
+  - **A new cursor partition leader that hadn't yet learned the last commit.**
+    After a failover, it could serve (and cache) an older cursor or -1. It now
+    waits until it has committed its log. Until then, `FetchCursor` answers a
+    retryable `Unavailable`, never a stale cursor.
+  - **The cursor cache** no longer keeps a value read before a leadership
+    change, or one older than a concurrent `SetCursor`.
+  - **Readonly partitions:** a subscriber to a readonly partition no longer
+    waits forever at the end after such a crash.
 - **Go client consumer groups (#539).**
   - **Lost offsets:** a message delivered just as a subscription started
     could have its offset dropped, and a replaced subscription's stream could

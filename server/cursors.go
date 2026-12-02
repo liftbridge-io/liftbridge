@@ -26,9 +26,13 @@ const (
 // Otherwise, it will return an error.
 type cursorManager struct {
 	*Server
-	mu           sync.RWMutex
+	mu sync.Mutex // serializes cursor writes, so the cache follows the log's order
+	// cacheMu guards cache and gen. It's never held across I/O: becoming a
+	// cursor partition leader (on the Raft FSM goroutine) takes it.
+	cacheMu      sync.Mutex
 	cache        *lru.Cache
-	disableCache bool // Used for testing purposes only
+	gen          uint64 // bumped when the cache is purged
+	disableCache bool   // Used for testing purposes only
 }
 
 func newCursorManager(s *Server) *cursorManager {
@@ -83,8 +87,12 @@ func (c *cursorManager) Initialize() error {
 // for any cursor partitions.
 func (c *cursorManager) BecomePartitionLeader() {
 	// Clear the cache when we become leader to avoid serving potentially stale
-	// cursors.
+	// cursors. Bumping gen keeps a read that started before from adding a
+	// value back.
+	c.cacheMu.Lock()
+	c.gen++
 	c.cache.Purge()
+	c.cacheMu.Unlock()
 }
 
 // SetCursor stores a cursor position for a particular stream partition
@@ -127,6 +135,7 @@ func (c *cursorManager) SetCursor(ctx context.Context, streamName, cursorID stri
 	// and in-memory cache even though the cache itself is thread-safe.
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cacheKey := string(cursorKey)
 
 	_, err = c.api.publishInternal(ctx, &client.PublishRequest{
 		Key:       cursorKey,
@@ -136,6 +145,11 @@ func (c *cursorManager) SetCursor(ctx context.Context, streamName, cursorID stri
 		AckPolicy: client.AckPolicy_ALL,
 	})
 	if err != nil {
+		// The write may still commit: drop the cached value, which may now
+		// be older than the log's.
+		c.cacheMu.Lock()
+		c.cache.Remove(cacheKey)
+		c.cacheMu.Unlock()
 		// Pass on the codes that tell a client to retry; anything else
 		// describes the internal cursors stream, not the caller's request.
 		if st, ok := status.FromError(err); ok {
@@ -148,7 +162,9 @@ func (c *cursorManager) SetCursor(ctx context.Context, streamName, cursorID stri
 	}
 
 	// Cache the offset.
-	c.cache.Add(string(cursorKey), cursor.Offset)
+	c.cacheMu.Lock()
+	c.cache.Add(cacheKey, cursor.Offset)
+	c.cacheMu.Unlock()
 
 	return nil
 }
@@ -172,13 +188,22 @@ func (c *cursorManager) GetCursor(ctx context.Context, streamName, cursorID stri
 		return 0, status.New(codes.FailedPrecondition, "Server not cursor partition leader")
 	}
 
+	cacheKey := string(cursorKey)
+	c.cacheMu.Lock()
+	gen := c.gen
 	if !c.disableCache {
-		c.mu.RLock()
-		if offset, ok := c.cache.Get(string(cursorKey)); ok {
-			c.mu.RUnlock()
+		if offset, ok := c.cache.Get(cacheKey); ok {
+			c.cacheMu.Unlock()
 			return offset.(int64), nil
 		}
-		c.mu.RUnlock()
+	}
+	c.cacheMu.Unlock()
+
+	ctx, cancel := ensureTimeout(ctx, defaultCursorTimeout)
+	defer cancel()
+	partition, st = c.waitTermCommitted(ctx, cursorsPartitionID)
+	if st != nil {
+		return 0, st
 	}
 
 	// Find the latest offset for the cursor in the log.
@@ -187,12 +212,51 @@ func (c *cursorManager) GetCursor(ctx context.Context, streamName, cursorID stri
 		return 0, status.New(codes.Internal, err.Error())
 	}
 
-	// Cache the offset.
-	c.mu.Lock()
-	c.cache.Add(string(cursorKey), offset)
-	c.mu.Unlock()
+	// Cache the offset, unless the cache was purged meanwhile (a leader
+	// change) or a write cached a newer value.
+	c.cacheMu.Lock()
+	if c.gen == gen {
+		c.cache.ContainsOrAdd(cacheKey, offset)
+	}
+	c.cacheMu.Unlock()
 
 	return offset, nil
+}
+
+// waitTermCommitted waits until this server leads the cursors partition and
+// has committed everything it had when it started leading, and returns the
+// partition. Before that, its HW can be below cursors committed in an earlier
+// term (restored from a checkpoint after a crash, or not yet learned from the
+// previous leader), and reading up to it would return an older cursor, or none
+// (#532). A paused partition (cursor partitions pause when idle) is resumed.
+func (c *cursorManager) waitTermCommitted(ctx context.Context, id int32) (*partition, *status.Status) {
+	resumed := false
+	for {
+		// Resuming replaces the partition object: look it up each time.
+		partition := c.metadata.GetPartition(cursorsStream, id)
+		if partition == nil {
+			return nil, status.Newf(codes.Internal, "Cursors partition %d does not exist", id)
+		}
+		if leader, _ := partition.GetLeader(); leader != c.config.Clustering.ServerID {
+			return nil, status.New(codes.FailedPrecondition, "Server not cursor partition leader")
+		}
+		if partition.TermCommitted() {
+			return partition, nil
+		}
+		if partition.IsPaused() && !resumed {
+			if err := c.api.resumeStream(ctx, cursorsStream, id); err != nil {
+				return nil, status.Convert(err)
+			}
+			resumed = true
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil, status.New(codes.Unavailable,
+				"Cursor partition leader has not committed its log yet, retry")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func (c *cursorManager) getCursorsPartitionID(cursorKey []byte) (int32, *status.Status) {
