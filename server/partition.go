@@ -32,6 +32,15 @@ const recvChannelSize = 64 * 1024
 // truncation made it unnecessary; it's removed when found.
 const legacyFollowerMarker = "follower-untruncated"
 
+// testOnBecomeLeader, if set, is called when a partition starts leading (for
+// unit tests).
+var testOnBecomeLeader func(*partition)
+
+// lostDataMarker is a file in a partition directory marking that this server
+// was the partition's only in-sync replica and lost its data (see
+// partition.lostData).
+const lostDataMarker = "lost-data"
+
 const (
 	// replicaRetryMinBackoff and replicaRetryMaxBackoff bound the backoff a
 	// follower uses when a request to the partition leader fails.
@@ -158,27 +167,33 @@ type groupMember struct {
 // leader's log by fetching messages from it. All partition access should go
 // through exported methods.
 type partition struct {
-	mu                            sync.RWMutex
-	closeMu                       sync.Mutex
-	sub                           *nats.Subscription // Subscription to partition NATS subject
-	leaderReplSub                 *nats.Subscription // Subscription for replication requests from followers
-	leaderOffsetSub               *nats.Subscription // Subscription for leader epoch offset requests from followers
-	log                           commitlog.CommitLog
-	srv                           *Server
-	lastDropWarn                  atomic.Int64 // UnixNano of the last dropped-message warning
-	isLeading                     bool
-	isFollowing                   bool
-	isClosed                      bool
-	followerShutdown              sync.WaitGroup // Tracks the follower replication loop so stopFollowing can wait for it
-	closing                       bool           // Set when close() begins; any path that starts a leader/follower term must check it after stopLeadingOrFollowing (which may release mu)
-	replicas                      map[string]struct{}
-	isr                           map[string]*replica
-	minISR                        int
-	replicators                   map[string]*replicator
-	recvChan                      chan *nats.Msg            // Publishes received in the current leader term, waiting to be appended
-	pendingISR                    map[string]*pendingExpand // Replicas this leader asked to add to the ISR, not yet added here
-	fencingEpoch                  uint64                    // Leader epoch being fenced before this server leads (see mustFence)
-	termStartOffset               int64                     // Log end when this server started leading (see TermCommitted)
+	mu               sync.RWMutex
+	closeMu          sync.Mutex
+	sub              *nats.Subscription // Subscription to partition NATS subject
+	leaderReplSub    *nats.Subscription // Subscription for replication requests from followers
+	leaderOffsetSub  *nats.Subscription // Subscription for leader epoch offset requests from followers
+	log              commitlog.CommitLog
+	srv              *Server
+	lastDropWarn     atomic.Int64 // UnixNano of the last dropped-message warning
+	isLeading        bool
+	isFollowing      bool
+	isClosed         bool
+	followerShutdown sync.WaitGroup // Tracks the follower replication loop so stopFollowing can wait for it
+	closing          bool           // Set when close() begins; any path that starts a leader/follower term must check it after stopLeadingOrFollowing (which may release mu)
+	replicas         map[string]struct{}
+	isr              map[string]*replica
+	minISR           int
+	replicators      map[string]*replicator
+	recvChan         chan *nats.Msg            // Publishes received in the current leader term, waiting to be appended
+	pendingISR       map[string]*pendingExpand // Replicas this leader asked to add to the ISR, not yet added here
+	fencingEpoch     uint64                    // Leader epoch being fenced before this server leads (see mustFence)
+	termStartOffset  int64                     // Log end when this server started leading (see TermCommitted)
+	dir              string                    // Data directory
+	// lostData is set if this server was the partition's only in-sync
+	// replica and rejoined the cluster without its data (lostDataMarker in
+	// its directory): it never leads the partition, which stays offline
+	// until an operator accepts the loss by removing the marker.
+	lostData                      bool
 	commitQueue                   *queue.Queue
 	commitCheck                   chan struct{}
 	recovered                     bool
@@ -296,6 +311,13 @@ func (s *Server) newPartition(protoPartition *proto.Partition, recovered bool, c
 		}
 
 		st.encryptionHandler = encryptionHandler
+	}
+
+	st.dir = file
+	if _, err := os.Stat(filepath.Join(file, lostDataMarker)); err == nil {
+		st.lostData = true
+	} else if !os.IsNotExist(err) {
+		return nil, errors.Wrap(err, "failed to check lost data marker")
 	}
 
 	// Remove a marker left by an earlier version. Its follower reconciles with
@@ -929,6 +951,9 @@ func (p *partition) TermCommitted() bool {
 // becomeLeader is called when the server has become the leader for this
 // partition.
 func (p *partition) becomeLeader(epoch uint64) error {
+	if testOnBecomeLeader != nil {
+		testOnBecomeLeader(p)
+	}
 	if err := p.stopLeadingOrFollowing(); err != nil {
 		return err
 	}
@@ -2099,6 +2124,19 @@ func (p *partition) RemoveFromISR(replica string) error {
 	return nil
 }
 
+// forgetReplica drops what this partition (as leader) knows of the given
+// replica's log: an earlier incarnation of it lost its data, so neither a
+// pending addition to the ISR nor its fetch progress applies any more. It
+// rejoins the ISR only after fetching again.
+func (p *partition) forgetReplica(replica string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.pendingISR, replica)
+	if r, ok := p.replicators[replica]; ok && p.isLeading {
+		r.removedFromISR()
+	}
+}
+
 // AddToISR adds the given replica to the in-sync replicas set. It returns an
 // error if the broker is not a partition replica. On the leader, the replica
 // is no longer pending, its offset starts from what it reported in this term,
@@ -2572,11 +2610,38 @@ func (p *partition) markPendingExpand(r *replicator, inSync bool) (epoch uint64,
 //
 // A partition with no other replica has nobody to diverge from and an ISR that
 // can't grow: it isn't fenced (becoming leader lowers its HW to its log end).
+//
+// A partition marked lost (see lostData) is always fenced, and the fence
+// never acts on it: the server never leads it.
 func (p *partition) mustFence(epoch uint64) bool {
 	if len(p.replicas) <= 1 {
 		return false
 	}
-	return epoch <= atomic.LoadUint64(&p.srv.startupRaftIndex)
+	return p.lostData || epoch <= atomic.LoadUint64(&p.srv.startupRaftIndex)
+}
+
+// markLostData records that this server was the partition's only in-sync
+// replica and lost its data (see lostData).
+func (p *partition) markLostData() error {
+	// Set first: even if writing the marker fails, this server must not
+	// lead the partition (the marker is written again when it retries).
+	p.mu.Lock()
+	p.lostData = true
+	p.mu.Unlock()
+	if err := os.MkdirAll(p.dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(p.dir, lostDataMarker), nil, 0o644); err != nil {
+		return err
+	}
+	return syncDirectory(p.dir)
+}
+
+// LostData reports whether the partition is marked lost (see lostData).
+func (p *partition) LostData() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.lostData
 }
 
 // isFencing reports whether this server is fencing the epoch it leads the

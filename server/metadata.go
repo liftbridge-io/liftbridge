@@ -1283,6 +1283,94 @@ func (m *metadataAPI) ChangeLeader(streamName, leader string, partitionID int32,
 	return nil
 }
 
+// ResetServer records through Raft that the given server lost its data (see
+// ResetServerOp) and returns the index of the entry. Must be called on the
+// metadata leader.
+func (m *metadataAPI) ResetServer(ctx context.Context, serverID string) (uint64, error) {
+	op := &proto.RaftLog{
+		Op:            proto.Op_RESET_SERVER,
+		ResetServerOp: &proto.ResetServerOp{ServerID: serverID},
+	}
+	future, err := m.getRaft().applyOperation(ctx, op, nil)
+	if err != nil {
+		return 0, err
+	}
+	if err := future.Error(); err != nil {
+		return 0, err
+	}
+	return future.Index(), nil
+}
+
+// applyResetServer applies a ResetServerOp at the given index, to every
+// partition the server is a replica of: it's removed from the ISR (if the ISR
+// has other members), where it leads, the leadership moves to the first other
+// ISR member (by ID), and the leader forgets what it knew of the replica's log
+// (a pending ISR addition, its fetch progress). Each partition changed takes
+// the index as its epoch, so ISR or leader changes requested against its
+// earlier state no longer apply. A partition whose ISR is only this server is
+// left alone: the server was its only in-sync replica (see
+// partition.lostData). It returns the partitions changed and those left
+// alone.
+func (m *metadataAPI) applyResetServer(serverID string, index uint64) (changed, alone []*partition, err error) {
+	for _, stream := range m.GetStreams() {
+		for _, p := range stream.GetPartitions() {
+			if p.GetEpoch() >= index {
+				continue // Applied already
+			}
+			isr := p.GetISR()
+			in := false
+			others := make([]string, 0, len(isr))
+			for _, id := range isr {
+				if id == serverID {
+					in = true
+				} else {
+					others = append(others, id)
+				}
+			}
+			if !in {
+				if containsString(p.GetReplicas(), serverID) {
+					p.forgetReplica(serverID)
+					p.SetEpoch(index)
+					changed = append(changed, p)
+				}
+				continue
+			}
+			if len(others) == 0 {
+				alone = append(alone, p)
+				continue
+			}
+			leader, _ := p.GetLeader()
+			if err := p.RemoveFromISR(serverID); err != nil {
+				return changed, alone, errors.Wrapf(err, "failed to remove %s from ISR of partition %s", serverID, p)
+			}
+			if leader == serverID {
+				sort.Strings(others)
+				if err := p.SetLeader(others[0], index); err != nil {
+					return changed, alone, errors.Wrapf(err, "failed to change leader of partition %s", p)
+				}
+				m.stats.Lock()
+				if m.stats.brokerLeaderLoad[serverID] > 0 {
+					m.stats.brokerLeaderLoad[serverID]--
+				}
+				m.stats.brokerLeaderLoad[others[0]]++
+				m.stats.Unlock()
+			}
+			p.SetEpoch(index)
+			changed = append(changed, p)
+		}
+	}
+	return changed, alone, nil
+}
+
+func containsString(values []string, value string) bool {
+	for _, v := range values {
+		if v == value {
+			return true
+		}
+	}
+	return false
+}
+
 // ChangeGroupCoordinator changes the consumer group's coordinator to the given
 // broker if the given epoch is greater than the current epoch.
 func (m *metadataAPI) ChangeGroupCoordinator(groupID, coordinator string, newEpoch uint64) error {

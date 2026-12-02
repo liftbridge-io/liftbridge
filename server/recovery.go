@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -74,6 +75,23 @@ type recoveryState struct {
 	// stopped is set once the server is stopping: recovery no longer starts
 	// anything.
 	stopped bool
+	// joinHold is set for a server that joins the cluster without Raft state
+	// (a new server, or one that lost its data): everything it applies is
+	// replayed recovered (not started) until it has applied joinIndex, the
+	// index the metadata leader answered its join with. That's past any reset
+	// of the state an earlier incarnation of the same server had (see
+	// ResetServerOp), so no partition starts from that state.
+	joinHold bool
+	// joinIndex is the join's index (0 until the join is answered).
+	joinIndex uint64
+}
+
+// holdUntil is the index replay runs to while joinHold is set.
+func (r *recoveryState) holdUntil() uint64 {
+	if r.joinIndex == 0 {
+		return math.MaxUint64
+	}
+	return r.joinIndex
 }
 
 // isRecorded reports whether the entry is one of those recorded at startup.
@@ -331,6 +349,28 @@ func (s *Server) finishRecovery(epoch uint64) error {
 	if r.stopped || (!r.active && !r.retryStart) {
 		return nil
 	}
+	if r.joinHold {
+		if r.joinIndex == 0 || !s.fsmAppliedThrough(r.joinIndex) {
+			// Not past the join yet: keep replaying (see joinHold).
+			r.active = true
+			r.until = r.holdUntil()
+			return nil
+		}
+		// Every epoch up to the join may have been led by an earlier
+		// incarnation of this server, with data it no longer has.
+		s.raiseStartupRaftIndex(r.joinIndex)
+		if err := s.markLostData(); err != nil {
+			r.retryStart = true
+			s.watchRecovery()
+			return err
+		}
+		if err := s.removeJoiningMarker(); err != nil {
+			r.retryStart = true
+			s.watchRecovery()
+			return err
+		}
+		r.joinHold = false
+	}
 	wasActive := r.active
 	r.firstApply = false
 	r.active = false
@@ -422,12 +462,7 @@ func (s *Server) installSnapshot(snap *proto.MetadataSnapshot) error {
 			}
 		}
 	}
-	for {
-		cur := atomic.LoadUint64(&s.startupRaftIndex)
-		if maxEpoch <= cur || atomic.CompareAndSwapUint64(&s.startupRaftIndex, cur, maxEpoch) {
-			break
-		}
-	}
+	s.raiseStartupRaftIndex(maxEpoch)
 
 	s.logger.Debugf("fsm: Installed Raft snapshot, recovered %d streams", len(snap.Streams))
 	r.active = true
@@ -437,6 +472,154 @@ func (s *Server) installSnapshot(snap *proto.MetadataSnapshot) error {
 	// (which would treat the snapshot as not applied).
 	if err := s.finishRecovery(r.applied); err != nil {
 		s.logger.Errorf("Failed to start partitions of installed snapshot, retrying: %v", err)
+	}
+	return nil
+}
+
+// raiseStartupRaftIndex raises startupRaftIndex to the given index (see
+// partition.mustFence).
+func (s *Server) raiseStartupRaftIndex(index uint64) {
+	for {
+		cur := atomic.LoadUint64(&s.startupRaftIndex)
+		if index <= cur || atomic.CompareAndSwapUint64(&s.startupRaftIndex, cur, index) {
+			return
+		}
+	}
+}
+
+// fsmAppliedThrough reports whether the FSM has applied every command up to
+// the given index. The index may be a configuration entry (the join's), which
+// the FSM never sees: then Raft must have applied it, with no command left in
+// between (see recoveryState.caughtUp). Must hold fsmMu.
+func (s *Server) fsmAppliedThrough(index uint64) bool {
+	r := &s.recovery
+	if r.applied >= index {
+		return true
+	}
+	v := s.raft.Load()
+	if v == nil {
+		return false
+	}
+	node := v.(*raftNode)
+	if node.AppliedIndex() < index {
+		return false
+	}
+	first, err := node.store.FirstIndex()
+	if err != nil {
+		return false
+	}
+	for i := r.applied + 1; i <= index; i++ {
+		if i < first {
+			continue // Compacted: covered by a snapshot, so applied
+		}
+		l := &raft.Log{}
+		if err := node.store.GetLog(i, l); err == raft.ErrLogNotFound {
+			continue // Covered by an installed snapshot, so applied
+		} else if err != nil {
+			return false
+		}
+		if l.Type == raft.LogCommand {
+			return false // Still to be applied
+		}
+	}
+	return true
+}
+
+// setJoinIndex records the index the metadata leader answered this server's
+// join with (see recoveryState.joinHold), and ends replay if it's applied.
+func (s *Server) setJoinIndex(index uint64) {
+	if index == 0 {
+		return // No boundary: keep holding (the join loop asks again)
+	}
+	s.fsmMu.Lock()
+	defer s.fsmMu.Unlock()
+	r := &s.recovery
+	if !r.joinHold {
+		return
+	}
+	r.joinIndex = index
+	if r.active {
+		r.until = index
+	}
+	// The index may be a configuration entry, which no apply reaches: the
+	// watchdog ends replay once Raft applied it (see fsmAppliedThrough).
+	// Without anything applied yet, the first apply takes the index.
+	r.active = true
+	s.watchRecovery()
+	if s.fsmAppliedThrough(index) {
+		if err := s.finishRecovery(r.applied); err != nil {
+			s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
+		}
+	}
+}
+
+// joiningMarker is a file in the data directory of a server that joins the
+// cluster without its data: until it's past its join (see
+// recoveryState.joinHold), every start joins again and holds its partitions.
+const joiningMarker = "joining-without-data"
+
+func (s *Server) joiningMarkerPath() string {
+	return filepath.Join(s.config.DataDir, joiningMarker)
+}
+
+// writeJoiningMarker durably records that this server joins without its data.
+func (s *Server) writeJoiningMarker() error {
+	if err := os.MkdirAll(s.config.DataDir, 0o755); err != nil {
+		return errors.Wrap(err, "failed to create data directory")
+	}
+	if err := os.WriteFile(s.joiningMarkerPath(), nil, 0o644); err != nil {
+		return errors.Wrap(err, "failed to write the joining marker")
+	}
+	return errors.Wrap(syncDirectory(s.config.DataDir), "failed to write the joining marker")
+}
+
+// removeJoiningMarker records that this server is past its join.
+func (s *Server) removeJoiningMarker() error {
+	if err := os.Remove(s.joiningMarkerPath()); err != nil && !os.IsNotExist(err) {
+		return errors.Wrap(err, "failed to remove the joining marker")
+	}
+	return errors.Wrap(syncDirectory(s.config.DataDir), "failed to remove the joining marker")
+}
+
+// joinHolding reports whether this server holds its partitions until it's
+// past its join (see recoveryState.joinHold).
+func (s *Server) joinHolding() bool {
+	s.fsmMu.Lock()
+	defer s.fsmMu.Unlock()
+	return s.recovery.joinHold
+}
+
+// syncDirectory makes changes to a directory's entries durable.
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	d.Close()
+	return err
+}
+
+// markLostData marks the partitions this server leads as the only ISR member
+// after joining without its data (see partition.lostData): they had no other
+// in-sync replica to move to. Must hold fsmMu.
+func (s *Server) markLostData() error {
+	self := s.config.Clustering.ServerID
+	for _, stream := range s.metadata.GetStreams() {
+		for _, p := range stream.GetPartitions() {
+			leader, _ := p.GetLeader()
+			isr := p.GetISR()
+			if leader != self || len(isr) != 1 || isr[0] != self || len(p.GetReplicas()) <= 1 {
+				continue
+			}
+			if err := p.markLostData(); err != nil {
+				return errors.Wrapf(err, "failed to mark partition %s as lost", p)
+			}
+			s.logger.Errorf("Partition %s: this server was its only in-sync replica and rejoined "+
+				"without its data. The partition stays offline: any committed messages are only on "+
+				"replicas that were out of sync. To accept the loss and lead it empty, remove %s from "+
+				"its data directory and restart this server", p, lostDataMarker)
+		}
 	}
 	return nil
 }

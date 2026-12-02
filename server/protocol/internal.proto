@@ -22,6 +22,7 @@ enum Op {
     LEAVE_CONSUMER_GROUP              = 12;
     REPORT_CONSUMER_GROUP_COORDINATOR = 13;
     CHANGE_CONSUMER_GROUP_COORDINATOR = 14;
+    RESET_SERVER                      = 15;
 }
 
 message RaftLog {
@@ -39,6 +40,14 @@ message RaftLog {
     JoinConsumerGroupOp              joinConsumerGroupOp              = 12;
     LeaveConsumerGroupOp             leaveConsumerGroupOp             = 13;
     ChangeConsumerGroupCoordinatorOp changeConsumerGroupCoordinatorOp = 14;
+    ResetServerOp                    resetServerOp                    = 15;
+}
+
+// ResetServerOp records that a server lost its data (it rejoined the metadata
+// Raft group without state): it's removed from every ISR that has other
+// members, and the partitions it leads move to another ISR member.
+message ResetServerOp {
+    string serverID = 1;
 }
 
 message CreateStreamOp {
@@ -207,6 +216,7 @@ message RaftJoinRequest {
 // RaftJoinResponse is a response to a RaftJoinRequest.
 message RaftJoinResponse {
     string error = 1; // Error string, omitted if no error. 
+    uint64 index = 2; // Raft index the joining server must apply before starting partitions: its admission, after any reset of its earlier state.
 }
 
 message MetadataSnapshot {

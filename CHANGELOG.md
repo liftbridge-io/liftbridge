@@ -167,6 +167,23 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **A server that lost its data directory lost committed messages when it
+  rejoined (#563).** A server that came back with an empty data directory and
+  the same server ID kept its ISR memberships and leaderships. It could lead
+  with an empty log, and the next publish then dropped the replicas that held
+  the data and overwrote the partition from offset 0.
+  - **The fix:** the metadata leader recognizes such a server when it joins.
+    Before admitting it, it removes the server from every ISR that has other
+    members and moves its leaderships. The server starts its partitions only
+    after that (also after a restart in between), then catches up and rejoins
+    the ISRs.
+  - **Where it was the only in-sync replica,** the partition stays offline
+    (marked with a `lost-data` file) instead of leading empty, which would
+    truncate out-of-sync replicas that still have older messages.
+  - **Not covered yet:** a wiped server started with `raft.bootstrap.seed` or
+    `raft.bootstrap.peers` bootstraps instead of joining.
+  - **Upgrade:** the fix adds a metadata operation that servers built before
+    it can't apply. Upgrade every server before one rejoins without its data.
 - **Committed data hidden after a crash (#532).** The high watermark is
   checkpointed every few seconds, so after a `kill -9` it could come back below
   messages that had been acked. Two cases were affected:

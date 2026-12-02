@@ -74,6 +74,7 @@ func (s *Server) getAuthzEnforcer() *authzEnforcer {
 type Server struct {
 	started            int32  // Atomic: Start completed
 	startupRaftIndex   uint64 // Atomic: leader epochs this server may have led with state it no longer has (Raft log end at startup, raised by snapshot installs)
+	joiningWithoutData bool   // Set at startup if this server joins the cluster without its data (see joiningMarker)
 	fencesMu           sync.Mutex
 	fences             map[fenceKey]struct{} // Leader epochs being fenced (see fenceRestartedLeader)
 	fenceSlots         chan struct{}         // Limits concurrent fence attempts

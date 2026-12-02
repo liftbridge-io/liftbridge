@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -303,8 +304,10 @@ func (s *Server) setupMetadataRaft() (*raftNode, error) {
 			return nil, err
 		}
 		s.logger.Debug("Successfully bootstrapped metadata Raft group")
-	} else if !existingState {
-		// Attempt to join the cluster if we're not bootstrapping.
+	} else if !existingState || s.joiningWithoutData {
+		// Attempt to join the cluster if we're not bootstrapping (and
+		// again after a restart before an earlier join finished, see
+		// joiningMarker).
 		req, err := proto.MarshalRaftJoinRequest(&proto.RaftJoinRequest{
 			NodeID:   s.config.Clustering.ServerID,
 			NodeAddr: s.config.Clustering.ServerID, // NATS transport uses ID for addr.
@@ -331,6 +334,16 @@ func (s *Server) setupMetadataRaft() (*raftNode, error) {
 				time.Sleep(time.Second)
 				continue
 			}
+			if resp.Index == 0 {
+				// No index: the server can't tell when it's past its
+				// reset (see recoveryState.joinHold). Ask again.
+				time.Sleep(time.Second)
+				continue
+			}
+			if testAfterJoin != nil {
+				testAfterJoin(s, resp.Index)
+			}
+			s.setJoinIndex(resp.Index)
 			joined = true
 			break
 		}
@@ -559,6 +572,30 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		s.recovery.firstApply = true
 		s.fsmMu.Unlock()
 	}
+	// Without state, a server that doesn't bootstrap joins (see
+	// setupMetadataRaft). It holds its partitions until past its join, and
+	// records that durably first: Raft persists state (a term, entries) as
+	// soon as the metadata leader reaches it, so after a restart before the
+	// join finished it would otherwise start as a member in good standing.
+	joining := !existingState && !s.config.Clustering.RaftBootstrapSeed &&
+		len(s.config.Clustering.RaftBootstrapPeers) == 0
+	if joining {
+		if err := s.writeJoiningMarker(); err != nil {
+			tr.Close()
+			logStore.Close()
+			return nil, false, err
+		}
+	} else if _, err := os.Stat(s.joiningMarkerPath()); err == nil {
+		joining = true
+	} else if !os.IsNotExist(err) {
+		tr.Close()
+		logStore.Close()
+		return nil, false, fmt.Errorf("failed to check the joining marker: %w", err)
+	}
+	s.joiningWithoutData = joining
+	s.fsmMu.Lock()
+	s.recovery.joinHold = joining
+	s.fsmMu.Unlock()
 
 	// Instantiate the Raft node.
 	node, err := raft.NewRaft(config, s, cacheStore, logStore, snapshots, tr)
@@ -624,6 +661,9 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 		if node.State() != raft.Leader {
 			return
 		}
+		if testDropJoin != nil && testDropJoin(s) {
+			return
+		}
 		req, err := proto.UnmarshalRaftJoinRequest(msg.Data)
 		if err != nil {
 			s.logger.Warn("Invalid join request for metadata Raft group")
@@ -632,14 +672,58 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 
 		resp := &proto.RaftJoinResponse{}
 
-		// No-op if the request came from ourselves.
+		// The request came from ourselves: this server became the metadata
+		// leader while joining. If it's still holding (see joinHold), it
+		// lost its state like any other joiner: reset it.
 		if req.NodeID == s.config.Clustering.ServerID {
+			if s.joinHolding() {
+				ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
+				index, err := s.metadata.ResetServer(ctx, req.NodeID)
+				cancel()
+				if err != nil {
+					resp.Error = fmt.Sprintf("failed to reset server %s that lost its state: %v", req.NodeID, err)
+				} else {
+					resp.Index = index
+				}
+			}
 			r, err := proto.MarshalRaftJoinResponse(resp)
 			if err != nil {
 				panic(err)
 			}
 			msg.Respond(r)
 			return
+		}
+
+		// A server only asks to join when it has no Raft state (or restarted
+		// before an earlier join finished). If it's already a member, it lost
+		// its state (and its partition data, kept in the same data
+		// directory): remove it from every ISR before it rejoins, or a
+		// failover could elect it with none of the committed messages (#563).
+		// A retry after a lost response looks the same: the reset then also
+		// applies to partitions created since the server's first admission,
+		// which it rejoins after catching up, like any other.
+		var resetIndex uint64
+		member, err := isMember(node, req.NodeID)
+		if err != nil {
+			resp.Error = fmt.Sprintf("failed to read the Raft configuration: %v", err)
+			r, _ := proto.MarshalRaftJoinResponse(resp)
+			msg.Respond(r)
+			return
+		}
+		if member {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
+			index, err := s.metadata.ResetServer(ctx, req.NodeID)
+			cancel()
+			if err != nil {
+				resp.Error = fmt.Sprintf("failed to reset server %s that lost its state: %v", req.NodeID, err)
+				s.logger.Errorf("Failed to add server %s to metadata Raft group: %s", req.NodeID, resp.Error)
+				r, _ := proto.MarshalRaftJoinResponse(resp)
+				msg.Respond(r)
+				return
+			}
+			s.logger.Warnf("Server %s rejoined the metadata Raft group without state: it lost its data. "+
+				"Removed it from every ISR; it rejoins them once it has caught up", req.NodeID)
+			resetIndex = index
 		}
 
 		// Add the node to the cluster with appropriate suffrage. This is
@@ -664,6 +748,13 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 			// down: don't wait forever.
 			if err := newTimeoutFuture(time.Now().Add(defaultRaftApplyTimeout), future).Error(); err != nil {
 				resp.Error = err.Error()
+			} else {
+				// The joining server starts its partitions once it has
+				// applied up to here (see recoveryState.joinHold).
+				resp.Index = future.Index()
+				if resetIndex > resp.Index {
+					resp.Index = resetIndex
+				}
 			}
 		}
 
@@ -724,3 +815,25 @@ func computeDeadline(ctx context.Context) time.Time {
 	}
 	return time.Now().Add(defaultRaftApplyTimeout)
 }
+
+// isMember reports whether the given server is in the Raft configuration.
+func isMember(node *raft.Raft, id string) (bool, error) {
+	future := node.GetConfiguration()
+	if err := future.Error(); err != nil {
+		return false, err
+	}
+	for _, srv := range future.Configuration().Servers {
+		if srv.ID == raft.ServerID(id) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// testDropJoin, if set and true for a server, makes it drop join requests
+// (for unit tests).
+var testDropJoin func(*Server) bool
+
+// testAfterJoin, if set, is called when a join is answered, before the server
+// records the answer (for unit tests).
+var testAfterJoin func(*Server, uint64)
