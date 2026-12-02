@@ -69,7 +69,10 @@ $ liftbridge --raft-bootstrap-seed --clustering-secret dev-secret \
     --clustering-seeds 127.0.0.1:9393,127.0.0.1:9394
 ```
 
-Then the second:
+A seed that can connect to other servers (it has a secret) waits for one of
+them to answer before it bootstraps: if one already has cluster state, the
+seed lost its data and joins that cluster instead of starting a second one.
+So it waits for the second server:
 
 ```shell
 $ liftbridge --data-dir /tmp/liftbridge/server-2 --port 9293 --clustering-secret dev-secret \

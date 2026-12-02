@@ -38,13 +38,14 @@ Every node needs:
 - `clustering.secret`: a shared secret, required for any node that connects to
   others (even on loopback): anything that could route in without it could
   join the cluster, read its traffic and take part in its Raft group.
-- A unique `clustering.server.id`, and `clustering.raft.bootstrap.seed` on one
-  node only (or `clustering.raft.bootstrap.peers` on all of them).
+- A unique `clustering.server.id`, and either `clustering.raft.bootstrap.peers`
+  (the IDs of all the nodes) on all of them, or `clustering.raft.bootstrap.seed`
+  on one node only.
 
 ```yaml
 clustering:
   server.id: a
-  raft.bootstrap.seed: true     # on node a only
+  raft.bootstrap.peers: [a, b, c]   # on every node
   listen: 0.0.0.0:9393
   seeds:
     - node-a:9393
@@ -52,6 +53,24 @@ clustering:
     - node-c:9393
   secret: <shared secret>
 ```
+
+Prefer `raft.bootstrap.peers` for the nodes a cluster is created with:
+
+- The nodes can start in any order.
+- A node that comes back without its data (a lost volume) rejoins the cluster
+  safely, without the cluster counting it as having the messages it lost (see
+  [the replication
+  protocol](./replication_protocol.md#server-that-lost-its-data)).
+- Keep the list fixed. Nodes added later join without bootstrap flags.
+  Bootstrapping several new nodes with a longer list could form a second
+  cluster while they outnumber the nodes that have state.
+
+A node started with `raft.bootstrap.seed` and no data asks the other nodes in
+`clustering.seeds` before bootstrapping. If one has cluster state, it joins
+instead. It bootstraps only once all of them answered that they have none, and
+waits (logging why) while any hasn't. A seed whose `clustering.seeds` lists no
+other node asks for 5 seconds (nodes that list it answer by then) and then
+bootstraps. A seed with no secret (it can't have routes) bootstraps at once.
 
 Behind NAT or in containers, set `clustering.advertise` to the address other
 nodes should dial. In Kubernetes, use a StatefulSet with a headless service

@@ -23,6 +23,7 @@ enum Op {
     REPORT_CONSUMER_GROUP_COORDINATOR = 13;
     CHANGE_CONSUMER_GROUP_COORDINATOR = 14;
     RESET_SERVER                      = 15;
+    ADMIT_SERVER                      = 16;
 }
 
 message RaftLog {
@@ -41,13 +42,24 @@ message RaftLog {
     LeaveConsumerGroupOp             leaveConsumerGroupOp             = 13;
     ChangeConsumerGroupCoordinatorOp changeConsumerGroupCoordinatorOp = 14;
     ResetServerOp                    resetServerOp                    = 15;
+    AdmitServerOp                    admitServerOp                    = 16;
 }
 
-// ResetServerOp records that a server lost its data (it rejoined the metadata
-// Raft group without state): it's removed from every ISR that has other
-// members, and the partitions it leads move to another ISR member.
+// ResetServerOp records that a server lost its data: it joined the metadata
+// Raft group without state after it was admitted (see AdmitServerOp). It's
+// removed from every ISR that has other members, the partitions it leads move
+// to another ISR member, and its join (nonce) is recorded.
 message ResetServerOp {
     string serverID = 1;
+    string nonce    = 2; // The join's nonce (see RaftJoinRequest)
+}
+
+// AdmitServerOp records that a server takes part in the cluster: its first
+// join, or a server with state that wasn't recorded (a bootstrapping seed, a
+// member from before admissions existed). It never resets anything.
+message AdmitServerOp {
+    string serverID = 1;
+    string nonce    = 2; // The join's nonce (see RaftJoinRequest)
 }
 
 message CreateStreamOp {
@@ -209,8 +221,10 @@ message ConsumerGroup {
 
 // RaftJoinRequest is a request to join a Raft group.
 message RaftJoinRequest {
-    string nodeID   = 1; // ID of the joining node.
-    string nodeAddr = 2; // Address of the joining node.
+    string nodeID    = 1; // ID of the joining node.
+    string nodeAddr  = 2; // Address of the joining node.
+    string nonce     = 3; // Identifies this join: a retry with the same nonce gets the first answer
+    bool   admitOnly = 4; // The node has its state: admit it if it isn't, never reset it
 }
 
 // RaftJoinResponse is a response to a RaftJoinRequest.
@@ -220,8 +234,15 @@ message RaftJoinResponse {
 }
 
 message MetadataSnapshot {
-    repeated Stream        streams = 1;
-    repeated ConsumerGroup groups  = 2;
+    repeated Stream         streams  = 1;
+    repeated ConsumerGroup  groups   = 2;
+    repeated AdmittedServer admitted = 3; // Servers that take part in the cluster (see AdmitServerOp)
+}
+
+message AdmittedServer {
+    string serverID = 1;
+    string nonce    = 2; // Nonce of the join that admitted (or last reset) it
+    uint64 index    = 3; // Raft index of that entry
 }
 
 message ReplicationRequest {

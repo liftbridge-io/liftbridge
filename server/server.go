@@ -72,9 +72,13 @@ func (s *Server) getAuthzEnforcer() *authzEnforcer {
 // Server is the main Liftbridge object. Create it by calling New or
 // RunServerWithConfig.
 type Server struct {
-	started            int32  // Atomic: Start completed
-	startupRaftIndex   uint64 // Atomic: leader epochs this server may have led with state it no longer has (Raft log end at startup, raised by snapshot installs)
-	joiningWithoutData bool   // Set at startup if this server joins the cluster without its data (see joiningMarker)
+	started            int32       // Atomic: Start completed
+	startupRaftIndex   uint64      // Atomic: leader epochs this server may have led with state it no longer has (Raft log end at startup, raised by snapshot installs)
+	joiningWithoutData bool        // Set at startup if this server joins the cluster without its data (see joiningMarker)
+	joinFirstTime      bool        // Set at startup if this server joins the cluster for the first time (see joinDecision)
+	joinNonce          string      // Identifies this server's join in progress (see RaftJoinRequest)
+	raftBootstrap      bool        // Set at startup if this server bootstraps the metadata Raft group (see joinDecision)
+	raftHadState       atomic.Bool // Set at startup if this server had metadata Raft state on disk (see serveStateProbe)
 	fencesMu           sync.Mutex
 	fences             map[fenceKey]struct{} // Leader epochs being fenced (see fenceRestartedLeader)
 	fenceSlots         chan struct{}         // Limits concurrent fence attempts
@@ -208,6 +212,17 @@ func (s *Server) Start() (err error) {
 
 	if err := s.createNATSConns(); err != nil {
 		return errors.Wrap(err, "failed to connect to NATS")
+	}
+
+	// Answer servers starting without state whether this one has some, before
+	// the metadata recovery (see clusterExists).
+	hadState, err := s.hasRaftState()
+	if err != nil {
+		return errors.Wrap(err, "failed to check metadata Raft state")
+	}
+	s.raftHadState.Store(hadState)
+	if err := s.serveStateProbe(); err != nil {
+		return errors.Wrap(err, "failed to subscribe to state probes")
 	}
 
 	listenAddress := s.config.GetListenAddress()

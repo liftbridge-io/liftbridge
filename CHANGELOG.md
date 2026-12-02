@@ -180,10 +180,29 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   - **Where it was the only in-sync replica,** the partition stays offline
     (marked with a `lost-data` file) instead of leading empty, which would
     truncate out-of-sync replicas that still have older messages.
-  - **Not covered yet:** a wiped server started with `raft.bootstrap.seed` or
-    `raft.bootstrap.peers` bootstraps instead of joining.
-  - **Upgrade:** the fix adds a metadata operation that servers built before
+  - **Admission:** the metadata records the servers that take part in the
+    cluster (their first join, or a bootstrapping server asking once it
+    runs). Only a new join from an admitted server resets it. Each join
+    carries a nonce, so a retried join whose answer was lost gets the same
+    answer.
+  - **Servers started with bootstrap flags:**
+    - **Peers mode** (`raft.bootstrap.peers`): a server without state
+      bootstraps and also joins in the background, holding its partitions
+      until it's admitted.
+    - **Seed mode** (`raft.bootstrap.seed`): a server without state asks the
+      other servers in `clustering.seeds` first. If one has cluster state, it
+      joins instead of starting a second cluster. It bootstraps only once all
+      of them answered that they have none (an answer counts only from the
+      seed's address), and waits (logging why) while any hasn't. A seed with
+      no other seeds asks for 5 seconds; a seed with no secret bootstraps at
+      once.
+  - **Shipped deployments:** `k8s/` and `docker/dev-cluster` now start the
+    servers a cluster is created with in peers mode. In k8s, the fixed
+    `INITIAL_REPLICAS` sets that list; pods added later join.
+  - **Upgrade:** the fix adds metadata operations that servers built before
     it can't apply. Upgrade every server before one rejoins without its data.
+    Members of an existing cluster ask to be admitted once they run the new
+    build.
 - **Committed data hidden after a crash (#532).** The high watermark is
   checkpointed every few seconds, so after a `kill -9` it could come back below
   messages that had been acked. Two cases were affected:

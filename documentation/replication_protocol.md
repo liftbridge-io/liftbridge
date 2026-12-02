@@ -121,11 +121,15 @@ the partition's `Epoch`.
 
 A server whose data directory is lost (disk replaced, volume recreated) and that
 comes back with the same `clustering.server.id` has none of the messages it was
-counted as having. If it joins the cluster (it's started without
-`raft.bootstrap.seed` or `raft.bootstrap.peers`), the metadata leader
-recognizes it: a server only asks to join when it has no state, so a join from
-an existing member means it lost its data. Before admitting it, the metadata
-leader commits one entry that, for every partition the server is a replica of:
+counted as having.
+
+The metadata records which servers take part in the cluster: each server is
+admitted once, by its first join (or, for a server that bootstrapped the
+cluster, by asking once it runs). A server asks to join only when it has no
+Raft state. Each join carries a nonce, so a retry whose first answer was lost
+gets the same answer. A new join from an admitted server means it lost its
+data. Before letting it back, the metadata leader commits one entry that, for
+every partition the server is a replica of:
 
 - removes it from the ISR, if the ISR has other members;
 - moves the leadership, if it led the partition, to another ISR member;
@@ -139,9 +143,14 @@ it's done joins again. It then catches up as a follower and rejoins each ISR
 like any other. Until it does, an ISR can be below the minimum ISR size, and
 publishes that need it wait.
 
-A server started with `raft.bootstrap.seed` or `raft.bootstrap.peers` doesn't
-join when it has no state: it bootstraps. A wiped one isn't recognized yet
-(#563).
+Servers started with bootstrap flags join as well when they have no state:
+
+- `raft.bootstrap.peers`: the server bootstraps (its configuration is the
+  cluster's) and also joins.
+- `raft.bootstrap.seed`: the server asks the other servers in
+  `clustering.seeds` first. If one has state, it joins instead of
+  bootstrapping. It bootstraps only once all of them answered that they have
+  none.
 
 A partition whose only ISR member was that server has no copy of its committed
 messages left in sync. Leading it with an empty log would truncate any replica

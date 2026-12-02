@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
 	"math"
 	"os"
@@ -174,6 +176,7 @@ func (s *Server) restoreMetadata(snap *proto.MetadataSnapshot) error {
 			return err
 		}
 	}
+	s.metadata.restoreAdmitted(snap.Admitted)
 	return nil
 }
 
@@ -562,15 +565,39 @@ func (s *Server) joiningMarkerPath() string {
 	return filepath.Join(s.config.DataDir, joiningMarker)
 }
 
-// writeJoiningMarker durably records that this server joins without its data.
-func (s *Server) writeJoiningMarker() error {
+// writeJoiningMarker durably records that this server joins without its data,
+// with the nonce that identifies the join (see RaftJoinRequest).
+func (s *Server) writeJoiningMarker(nonce string) error {
 	if err := os.MkdirAll(s.config.DataDir, 0o755); err != nil {
 		return errors.Wrap(err, "failed to create data directory")
 	}
-	if err := os.WriteFile(s.joiningMarkerPath(), nil, 0o644); err != nil {
+	if err := os.WriteFile(s.joiningMarkerPath(), []byte(nonce), 0o644); err != nil {
 		return errors.Wrap(err, "failed to write the joining marker")
 	}
 	return errors.Wrap(syncDirectory(s.config.DataDir), "failed to write the joining marker")
+}
+
+// readJoiningMarker returns the nonce of the join in progress (see
+// writeJoiningMarker), giving one to a marker without.
+func (s *Server) readJoiningMarker() (string, error) {
+	data, err := os.ReadFile(s.joiningMarkerPath())
+	if err != nil {
+		return "", errors.Wrap(err, "failed to read the joining marker")
+	}
+	if nonce := strings.TrimSpace(string(data)); nonce != "" {
+		return nonce, nil
+	}
+	nonce := newJoinNonce()
+	return nonce, s.writeJoiningMarker(nonce)
+}
+
+// newJoinNonce returns a random join nonce.
+func newJoinNonce() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
 }
 
 // removeJoiningMarker records that this server is past its join.

@@ -117,6 +117,11 @@ start_topology() { # single | cluster3
   TOPOLOGY=$1 SESSION=$1-r$REP PIDS=""
   # Every node runs NATS internally and meshes over loopback routes.
   local seeds="127.0.0.1:9393,127.0.0.1:9394,127.0.0.1:9395" secret="bench-$$"
+  if [ "$1" = single ]; then
+    # A seed waits for the other seeds to answer before bootstrapping: a
+    # single node lists only itself.
+    seeds="127.0.0.1:9393"
+  fi
   start_node n1 9292 --raft-bootstrap-seed --clustering-listen 127.0.0.1:9393 --clustering-seeds "$seeds" --clustering-secret "$secret"
   if [ "$1" = cluster3 ]; then
     sleep 2

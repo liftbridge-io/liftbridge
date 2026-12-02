@@ -64,7 +64,7 @@ func overrideFromFlags(c *cli.Context, config *server.Config) error {
 		config.Clustering.RaftBootstrapSeed = c.Bool("raft-bootstrap-seed")
 	}
 	if c.IsSet("raft-bootstrap-peers") {
-		config.Clustering.RaftBootstrapPeers = c.StringSlice("raft-bootstrap-peers")
+		config.Clustering.RaftBootstrapPeers = splitList(c.StringSlice("raft-bootstrap-peers"))
 	}
 	if c.IsSet("data-dir") {
 		config.DataDir = c.String("data-dir")

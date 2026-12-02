@@ -34,7 +34,7 @@ const legacyFollowerMarker = "follower-untruncated"
 
 // testOnBecomeLeader, if set, is called when a partition starts leading (for
 // unit tests).
-var testOnBecomeLeader func(*partition)
+var testOnBecomeLeader testHook[func(*partition)]
 
 // lostDataMarker is a file in a partition directory marking that this server
 // was the partition's only in-sync replica and lost its data (see
@@ -951,8 +951,8 @@ func (p *partition) TermCommitted() bool {
 // becomeLeader is called when the server has become the leader for this
 // partition.
 func (p *partition) becomeLeader(epoch uint64) error {
-	if testOnBecomeLeader != nil {
-		testOnBecomeLeader(p)
+	if f := testOnBecomeLeader.get(); f != nil {
+		f(p)
 	}
 	if err := p.stopLeadingOrFollowing(); err != nil {
 		return err

@@ -43,6 +43,12 @@ func cleanupStorage(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Test seeds start before their peers: don't make them wait for one to
+// answer the state probe (see clusterExists, tested explicitly).
+func init() {
+	skipSeedProbe = true
+}
+
 func getTestConfig(id string, bootstrap bool, port int) *Config {
 	config := NewDefaultConfig()
 	config.Clustering.RaftBootstrapSeed = bootstrap
@@ -1955,6 +1961,9 @@ func TestRaftLogListener(t *testing.T) {
 		protoLog := &proto.RaftLog{}
 		err := protoLog.Unmarshal(log.Data)
 		require.NoError(t, err)
+		if protoLog.Op == proto.Op_RESET_SERVER {
+			return // The seed admitting itself (see ResetServerOp)
+		}
 
 		logs = append(logs, protoLog)
 		if len(logs) == 2 {
