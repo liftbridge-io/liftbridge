@@ -355,21 +355,26 @@ func (s *Server) setupMetadataRaft() (*raftNode, error) {
 //     lost its data (and its partition data, kept in the same directory), so
 //     it's removed from every ISR before it rejoins, or a failover could
 //     elect it with none of the committed messages (#563).
-func (s *Server) admitJoin(req *proto.RaftJoinRequest) (uint64, error) {
+//
+// It also reports whether the join admitted the server for the first time (it
+// had no data to lose, so it may vote, see voteFenceTransport).
+func (s *Server) admitJoin(req *proto.RaftJoinRequest) (uint64, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultRaftApplyTimeout)
 	defer cancel()
 	adm, admitted := s.metadata.Admission(req.NodeID)
 	switch {
 	case !admitted:
-		return s.metadata.AdmitServer(ctx, req.NodeID, req.Nonce)
+		index, err := s.metadata.AdmitServer(ctx, req.NodeID, req.Nonce)
+		return index, err == nil, err
 	case req.Nonce != "" && adm.nonce == req.Nonce:
-		return adm.index, nil
+		return adm.index, !adm.reset, nil
 	case req.AdmitOnly:
-		return adm.index, nil
+		return adm.index, false, nil
 	default:
 		s.logger.Warnf("Server %s rejoined the metadata Raft group without state: it lost its data. "+
 			"Removing it from every ISR; it rejoins them once it has caught up", req.NodeID)
-		return s.metadata.ResetServer(ctx, req.NodeID, req.Nonce, adm.nonce)
+		index, err := s.metadata.ResetServer(ctx, req.NodeID, req.Nonce, adm.nonce)
+		return index, false, err
 	}
 }
 
@@ -395,6 +400,151 @@ func (s *Server) ensureAdmitted() {
 		}
 		if err := s.joinCluster(true, true, nonce); err == nil {
 			return
+		}
+	}
+}
+
+// establishedServerExists asks the other servers for stateProbeLoneWindow
+// whether any is an established member (with Raft state, not joining itself),
+// for a peers-mode server starting without state: if one is, the cluster
+// exists and this server lost its data.
+func (s *Server) establishedServerExists() (bool, error) {
+	inbox := nats.NewInbox()
+	sub, err := s.ncRaft.SubscribeSync(inbox)
+	if err != nil {
+		return false, err
+	}
+	defer sub.Unsubscribe()
+	started := time.Now()
+	for time.Since(started) < stateProbeLoneWindow {
+		select {
+		case <-s.shutdownCh:
+			return false, errors.New("server is stopping")
+		default:
+		}
+		if err := s.ncRaft.PublishRequest(s.stateProbeSubject(), inbox, nil); err != nil {
+			return false, err
+		}
+		deadline := time.Now().Add(stateProbeInterval)
+		for {
+			msg, err := sub.NextMsg(time.Until(deadline))
+			if err != nil {
+				break
+			}
+			a, ok := parseStateAnswer(msg.Data)
+			if !ok || a.id == s.config.Clustering.ServerID {
+				continue
+			}
+			if a.established() {
+				s.logger.Warnf("Server %s is an established member: the cluster exists and this peer "+
+					"lost its data. Joining it instead of bootstrapping", a.id)
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// stateAnswer is a server's answer to a state probe (see serveStateProbe).
+type stateAnswer struct {
+	hasState bool
+	id       string
+	port     string
+	ips      []string
+	holding  bool
+}
+
+// established reports whether the answering server is an established member:
+// it has Raft state and isn't joining without its data.
+func (a stateAnswer) established() bool {
+	return a.hasState && !a.holding
+}
+
+// parseStateAnswer parses "<state> <id> <port> <ips|-> <holding>".
+func parseStateAnswer(data []byte) (stateAnswer, bool) {
+	f := strings.Fields(string(data))
+	if len(f) < 2 {
+		return stateAnswer{}, false
+	}
+	a := stateAnswer{hasState: f[0] == "1", id: f[1]}
+	if len(f) > 2 {
+		a.port = f[2]
+	}
+	if len(f) > 3 && f[3] != "-" {
+		a.ips = strings.Split(f[3], ",")
+	}
+	if len(f) > 4 {
+		a.holding = f[4] == "1"
+	}
+	return a, true
+}
+
+// releaseFenceForNewPeers lets a peers-mode server that joins without state
+// vote once a majority of the peers (counting itself) answered the state probe
+// as joining too, and no server answered as an established member (one with
+// state that isn't joining itself) in the same round: the peers are forming a
+// new cluster, and the first election needs their votes. (If a majority of the
+// peers lost their data at once, they're taken for a new cluster: Raft can't
+// recover from that.) Otherwise the server stays fenced until it's past its
+// join.
+func (s *Server) releaseFenceForNewPeers() {
+	var others []string
+	for _, id := range s.config.Clustering.RaftBootstrapPeers {
+		if id != s.config.Clustering.ServerID {
+			others = append(others, id)
+		}
+	}
+	inbox := nats.NewInbox()
+	sub, err := s.ncRaft.SubscribeSync(inbox)
+	if err != nil {
+		s.logger.Errorf("Failed to probe the other peers: %v", err)
+		return
+	}
+	defer sub.Unsubscribe()
+	isPeer := map[string]bool{}
+	for _, id := range others {
+		isPeer[id] = true
+	}
+	// A majority of the peers, counting this one.
+	quorum := (len(others)+1)/2 + 1
+	for s.voteFenced.Load() {
+		select {
+		case <-s.shutdownCh:
+			return
+		default:
+		}
+		if err := s.ncRaft.PublishRequest(s.stateProbeSubject(), inbox, nil); err != nil {
+			s.logger.Warnf("Failed to probe the other peers: %v", err)
+		}
+		var (
+			joining     = map[string]bool{}
+			established = false
+			deadline    = time.Now().Add(stateProbeInterval)
+		)
+		for {
+			msg, err := sub.NextMsg(time.Until(deadline))
+			if err != nil {
+				break
+			}
+			a, ok := parseStateAnswer(msg.Data)
+			if !ok || a.id == s.config.Clustering.ServerID {
+				continue
+			}
+			if a.established() {
+				established = true
+			} else if isPeer[a.id] {
+				joining[a.id] = true
+			}
+		}
+		if !established && len(joining)+1 >= quorum {
+			s.logger.Infof("A majority of the peers is joining too (a new cluster): this server may vote")
+			s.voteFenced.Store(false)
+			return
+		}
+		select {
+		case <-s.shutdownCh:
+			return
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -445,6 +595,9 @@ func (s *Server) joinCluster(unlimited, admitOnly bool, nonce string) error {
 		if admitOnly {
 			s.logger.Debug("Admitted to metadata Raft group")
 			return nil
+		}
+		if resp.Fresh && !s.markFresh() {
+			continue
 		}
 		if f := testAfterJoin.get(); f != nil {
 			f(s, resp.Index)
@@ -684,13 +837,20 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 		}
 	}
 	if joining {
-		nonce, err := s.readJoiningMarker()
+		nonce, fresh, err := s.readJoiningMarker()
 		if err != nil {
 			tr.Close()
 			logStore.Close()
 			return nil, false, err
 		}
 		s.joinNonce = nonce
+		// A server that joins without its data doesn't vote until it's past
+		// its join, unless it was admitted for the first time (see
+		// voteFenceTransport).
+		s.voteFenced.Store(!fresh)
+		if !fresh && len(s.config.Clustering.RaftBootstrapPeers) > 0 {
+			s.startGoroutine(s.releaseFenceForNewPeers)
+		}
 	}
 	s.raftBootstrap = bootstrap
 	s.joiningWithoutData = joining
@@ -699,7 +859,8 @@ func (s *Server) createRaftNode() (*raftNode, bool, error) {
 	s.fsmMu.Unlock()
 
 	// Instantiate the Raft node.
-	node, err := raft.NewRaft(config, s, cacheStore, logStore, snapshots, tr)
+	fenced := newVoteFenceTransport(tr, s.voteFenced.Load, s.shutdownCh)
+	node, err := raft.NewRaft(config, s, cacheStore, logStore, snapshots, fenced)
 	if err != nil {
 		tr.Close()
 		logStore.Close()
@@ -772,7 +933,8 @@ func (s *Server) newClusterJoinRequestHandler(node *raft.Raft) func(*nats.Msg) {
 		}
 
 		resp := &proto.RaftJoinResponse{}
-		index, err := s.admitJoin(req)
+		index, fresh, err := s.admitJoin(req)
+		resp.Fresh = fresh
 		if err != nil {
 			resp.Error = fmt.Sprintf("failed to admit server %s: %v", req.NodeID, err)
 		} else if req.AdmitOnly || req.NodeID == s.config.Clustering.ServerID {
@@ -918,6 +1080,19 @@ func (s *Server) joinDecision(existingState bool) (bootstrap, joining, writeMark
 	case existingState:
 		return false, marker, false, nil
 	case peers:
+		// Bootstrapping a server that lost its data (its configuration may
+		// be only the initial peers, a minority of the cluster since) could
+		// let it elect itself or the other wiped peers: if an established
+		// server answers, join instead (see establishedServerExists).
+		if !skipSeedProbe {
+			established, err := s.establishedServerExists()
+			if err != nil {
+				return false, false, false, err
+			}
+			if established {
+				return false, true, !marker, nil
+			}
+		}
 		return true, true, !marker, nil
 	case marker:
 		return false, true, false, nil
@@ -980,8 +1155,19 @@ func (s *Server) serveStateProbe() error {
 		} else if v := s.raft.Load(); v != nil && v.(*raftNode).LastIndex() > 0 {
 			state = "1"
 		}
+		// Holding: joining without its data (the joining marker exists), read
+		// from disk so it's right before this server's Raft starts.
+		holding := "0"
+		if _, err := os.Stat(s.joiningMarkerPath()); err == nil {
+			holding = "1"
+		}
 		port, ips := s.routeEndpoints()
-		m.Respond([]byte(state + " " + s.config.Clustering.ServerID + " " + port + " " + strings.Join(ips, ",")))
+		ipList := strings.Join(ips, ",")
+		if ipList == "" {
+			ipList = "-"
+		}
+		m.Respond([]byte(state + " " + s.config.Clustering.ServerID + " " + port + " " +
+			ipList + " " + holding))
 	})
 	return err
 }
@@ -1055,18 +1241,18 @@ func (s *Server) clusterExists() (bool, error) {
 			if err != nil {
 				break // Interval over
 			}
-			var state, id, port, ipList string
-			if n, _ := fmt.Sscan(string(msg.Data), &state, &id, &port, &ipList); n < 2 || id == self {
+			ans, ok := parseStateAnswer(msg.Data)
+			if !ok || ans.id == self {
 				continue
 			}
-			if state == "1" {
+			id := ans.id
+			if ans.hasState {
 				s.logger.Warnf("Server %s has metadata Raft state: the cluster exists and this seed "+
 					"lost its data. Joining it instead of bootstrapping a new one", id)
 				return true, nil
 			}
-			ips := strings.Split(ipList, ",")
 			for i, seed := range seeds {
-				if !answered[i] && seedIs(seed, port, ips) {
+				if !answered[i] && seedIs(seed, ans.port, ans.ips) {
 					answered[i] = true
 				}
 			}

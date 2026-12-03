@@ -199,6 +199,16 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   - **Shipped deployments:** `k8s/` and `docker/dev-cluster` now start the
     servers a cluster is created with in peers mode. In k8s, the fixed
     `INITIAL_REPLICAS` sets that list; pods added later join.
+  - **Votes:** a server that lost its data has also forgotten its metadata
+    log and votes. It doesn't vote, campaign or take a leadership transfer
+    until it has caught up, unless it's a new server or part of a new peers
+    cluster. Otherwise its vote could elect a server missing committed
+    metadata. A cluster whose servers with data can't make a quorum without
+    it waits instead: for example a 2-node cluster with one node wiped. See
+    the replication protocol docs for the escape hatch.
+  - **Peers mode:** a peers-mode server without state also asks the other
+    servers first, and joins without bootstrapping if an established member
+    answers. Its peers list may be a minority of a cluster that grew.
   - **Upgrade:** the fix adds metadata operations that servers built before
     it can't apply. Upgrade every server before one rejoins without its data.
     Members of an existing cluster ask to be admitted once they run the new

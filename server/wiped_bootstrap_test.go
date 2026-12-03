@@ -344,7 +344,7 @@ func TestLostJoinAnswerDoesNotReset(t *testing.T) {
 
 // Ensure a wiped seed doesn't bootstrap a second cluster when the only other
 // server answering is itself wiped (it has no state either) while the one with
-// state is slow to start: it waits for every other seed to answer.
+// state is slow to start: it waits for every other seed to answer, then joins.
 func TestWipedSeedWaitsForEverySeed(t *testing.T) {
 	defer cleanupStorage(t)
 	c := startWipeCluster(t, []string{"a", "b", "c"}, nil)
@@ -392,16 +392,21 @@ func TestWipedSeedWaitsForEverySeed(t *testing.T) {
 		t.Fatal("the wiped seed never started")
 	}
 	c.servers["a"] = s
-	c.servers["b"] = <-bDone
 	defer c.stopAll()
 	require.False(t, s.raftBootstrap, "the wiped seed bootstrapped a second cluster")
-	c.joined("a")
-	c.joined("b")
-	client = c.client()
-	defer client.Close()
-	publishN(t, client, "foo", 20, 1)
-	got := readAll(t, client, "foo")
-	require.Len(t, got, 21, "committed messages lost: %v", got)
+	// Two of the three servers lost their data (a majority): the one left may
+	// lack committed entries, so the wiped servers don't vote for it (see
+	// voteFenceTransport) and the cluster waits for an operator.
+	time.Sleep(3 * time.Second)
+	require.NotEqual(t, raft.Leader, c.servers["c"].getRaft().State(),
+		"a server was elected with the votes of servers that lost their data")
+	select {
+	case b := <-bDone:
+		if b != nil {
+			b.Stop()
+		}
+	case <-time.After(90 * time.Second):
+	}
 }
 
 // Ensure a wiped seed whose clustering.seeds lists no other server (the others

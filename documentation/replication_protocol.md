@@ -145,12 +145,37 @@ publishes that need it wait.
 
 Servers started with bootstrap flags join as well when they have no state:
 
-- `raft.bootstrap.peers`: the server bootstraps (its configuration is the
-  cluster's) and also joins.
+- `raft.bootstrap.peers`: the server asks the other servers first. If an
+  established member answers, it joins without bootstrapping: its peers list
+  may be a minority of the cluster since. Otherwise it bootstraps (a new
+  cluster) and also joins.
 - `raft.bootstrap.seed`: the server asks the other servers in
   `clustering.seeds` first. If one has state, it joins instead of
   bootstrapping. It bootstraps only once all of them answered that they have
   none.
+
+A server that lost its data has also forgotten its metadata Raft log and the
+votes it cast. Until it's past its join, it neither votes nor campaigns, and
+refuses leadership transfers: otherwise it could help elect a server that lacks
+committed metadata. Two exceptions:
+
+- A server admitted for the first time had nothing to lose, so it votes once
+  it's admitted.
+- In peers mode, when a majority of the peers (counting itself) is joining too
+  and no established member answers, a new cluster is forming, and the first
+  election needs their votes. A majority of the peers losing their data at
+  once looks the same: Raft can't recover from that safely anyway.
+
+Waiting instead of voting means the cluster has no leader while the servers
+that kept their data can't make a quorum without the wiped one. For example:
+
+- a 2-node cluster with one node wiped;
+- a 3-node cluster with one wiped and another down, until it's back.
+
+As an escape hatch, an operator who accepts that the cluster may lose committed
+metadata can let such a server vote: append ` fresh` to the first line of its
+`joining-without-data` file (after the nonce) and restart it. It's still reset
+when it rejoins.
 
 A partition whose only ISR member was that server has no copy of its committed
 messages left in sync. Leading it with an empty log would truncate any replica
