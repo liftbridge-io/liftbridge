@@ -802,6 +802,45 @@ func TestSubscribePartitionPaused(t *testing.T) {
 	}
 }
 
+func TestSubscribeToAutoPausedPartition(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	s := runServerWithConfig(t, config)
+	defer s.Stop()
+	getMetadataLeader(t, 10*time.Second, s)
+
+	client, err := lift.Connect([]string{"localhost:5050"})
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const name = "foo"
+	require.NoError(t, client.CreateStream(ctx, name, lift.AutoPauseTime(time.Second)))
+	_, err = client.Publish(ctx, name, []byte("message"))
+	require.NoError(t, err)
+
+	partition := s.metadata.GetPartition(name, 0)
+	require.Eventually(t, func() bool {
+		partition.mu.RLock()
+		defer partition.mu.RUnlock()
+		return partition.paused && partition.isClosed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	conn, err := grpc.Dial("localhost:5050", grpc.WithInsecure())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	sub, err := proto.NewAPIClient(conn).Subscribe(ctx, &proto.SubscribeRequest{
+		Stream:        name,
+		StartPosition: proto.StartPosition_EARLIEST,
+	})
+	require.NoError(t, err)
+	_, err = sub.Recv()
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+}
+
 // Ensure subscribe sends an Internal error when the partition is closed.
 func TestSubscribePartitionClosed(t *testing.T) {
 	defer cleanupStorage(t)
