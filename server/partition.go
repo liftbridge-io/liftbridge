@@ -488,6 +488,12 @@ func (p *partition) Delete() error {
 func (p *partition) Subscribe(ctx context.Context, req *client.SubscribeRequest) (
 	*subscription, *status.Status) {
 
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.paused {
+		return nil, status.New(codes.FailedPrecondition, "Partition is paused")
+	}
+
 	var (
 		previousSubscriber *groupMember
 		groupID            string
