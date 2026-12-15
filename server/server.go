@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -416,27 +417,73 @@ func (s *Server) getConnectionAddress() HostPort {
 	return address
 }
 
-// recoverAndPersistState recovers any existing server metadata state from disk
-// to initialize the server then writes the metadata back to disk.
+// recoverAndPersistState recovers the server id from disk when a previous
+// state file has one. Otherwise it persists the configured id atomically.
+// A recovered id is left on disk as-is so a restart does not rewrite it.
 func (s *Server) recoverAndPersistState() error {
 	// Attempt to recover state.
 	file := filepath.Join(s.config.DataDir, stateFile)
 	data, err := os.ReadFile(file)
-	if err == nil {
+	if err == nil && len(data) > 0 {
 		// Recovered previous state.
 		state := &proto.ServerState{}
-		if err := state.Unmarshal(data); err == nil {
+		if err := state.Unmarshal(data); err == nil && state.ServerID != "" {
 			s.config.Clustering.ServerID = state.ServerID
+			return nil
 		}
 	}
 
-	// Persist server state.
+	// Persist server state atomically.
 	state := &proto.ServerState{ServerID: s.config.Clustering.ServerID}
 	data, err = state.Marshal()
 	if err != nil {
 		panic(err)
 	}
-	return os.WriteFile(file, data, 0600)
+	return writeFileAtomic(file, data, 0600)
+}
+
+// writeFileAtomic writes data to path by creating a temp file in the same
+// directory, syncing it, and renaming it into place. The directory is synced
+// so the rename itself survives a power cut.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	renamed = true
+	// Directory handles cannot be flushed on Windows. The rename is the
+	// durability point there (see syncDirectory for the Unix path).
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	return syncDirectory(dir)
 }
 
 // startEmbeddedNATS starts the NATS server embedded in this process, which is
