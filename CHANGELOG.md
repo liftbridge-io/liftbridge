@@ -167,6 +167,10 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **The server-level `streams.concurrency.control` setting had no effect**:
+  new streams didn't inherit it, so only a stream's own setting applied
+  (#519). Streams now inherit it; the internal cursors and activity streams
+  keep it off, because they publish without an expected offset.
 - **A server that lost its data directory lost committed messages when it
   rejoined (#563).** A server that came back with an empty data directory and
   the same server ID kept its ISR memberships and leaderships. It could lead

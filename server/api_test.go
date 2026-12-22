@@ -2376,3 +2376,37 @@ func TestPublishAsyncSerializesConcurrentStreamSends(t *testing.T) {
 	require.NoError(t, session.send(&proto.PublishResponse{CorrelationId: "after-close"}))
 	require.Len(t, stream.sent, 2)
 }
+
+// Ensure the server-level streams.concurrency.control setting applies to
+// user streams but not to internal ones, which publish without an expected
+// offset (#519).
+func TestServerConcurrencyControlSeedsUserStreamsOnly(t *testing.T) {
+	defer cleanupStorage(t)
+
+	config := getTestConfig("a", true, 5050)
+	config.Streams.ConcurrencyControl = true
+	config.CursorsStream.Partitions = 1
+	config.ActivityStream.Enabled = true
+	s := runServerWithConfig(t, config)
+	defer s.Stop()
+	getMetadataLeader(t, 10*time.Second, s)
+
+	client, err := lift.Connect([]string{"localhost:5050"})
+	require.NoError(t, err)
+	defer client.Close()
+
+	require.NoError(t, client.CreateStream(context.Background(), "foo"))
+	waitForPartition(t, 5*time.Second, "foo", 0, s)
+	require.True(t, s.metadata.GetPartition("foo", 0).log.IsConcurrencyControlEnabled())
+
+	require.NoError(t, client.SetCursor(context.Background(), "abc", "foo", 0, 1))
+	require.NoError(t, client.SetCursor(context.Background(), "abc", "foo", 0, 2))
+	offset, err := client.FetchCursor(context.Background(), "abc", "foo", 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), offset)
+
+	for _, name := range []string{cursorsStream, activityStream} {
+		waitForPartition(t, 5*time.Second, name, 0, s)
+		require.False(t, s.metadata.GetPartition(name, 0).log.IsConcurrencyControlEnabled(), name)
+	}
+}

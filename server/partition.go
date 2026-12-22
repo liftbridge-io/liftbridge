@@ -243,8 +243,14 @@ func (s *Server) newPartition(protoPartition *proto.Partition, recovered bool, c
 		AutoPauseDisableIfSubscribers: s.config.Streams.AutoPauseDisableIfSubscribers,
 		MinISR:                        s.config.Clustering.MinISR,
 		Encryption:                    s.config.Streams.Encryption,
+		ConcurrencyControl:            s.config.Streams.ConcurrencyControl,
 	}
 	streamsConfig.ApplyOverrides(config)
+	// Internal streams publish without an expected offset, so concurrency
+	// control would reject every publish after the first.
+	if isReservedStream(protoPartition.Stream) {
+		streamsConfig.ConcurrencyControl = false
+	}
 	var (
 		file = filepath.Join(s.config.DataDir, "streams", protoPartition.Stream,
 			strconv.FormatInt(int64(protoPartition.Id), 10))
