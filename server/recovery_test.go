@@ -405,3 +405,80 @@ func TestRestartReconcilesStreamData(t *testing.T) {
 	_, err = os.Stat(filepath.Join(streams, "bar", "junk"))
 	require.True(t, os.IsNotExist(err), "new stream reused another incarnation's data")
 }
+
+// Ensure consumer groups end up the same whether stream deletions are applied
+// live or replayed (which only tombstones the stream until recovery finishes).
+func TestReplayedStreamDeletionMatchesLive(t *testing.T) {
+	createStream := func(name string) *proto.RaftLog {
+		return &proto.RaftLog{Op: proto.Op_CREATE_STREAM, CreateStreamOp: &proto.CreateStreamOp{
+			Stream: &proto.Stream{Name: name, Subject: name, Partitions: []*proto.Partition{{
+				Stream: name, Subject: name, Replicas: []string{"a"}, Isr: []string{"a"}, Leader: "a"}}},
+		}}
+	}
+	deleteStream := func(name string) *proto.RaftLog {
+		return &proto.RaftLog{Op: proto.Op_DELETE_STREAM, DeleteStreamOp: &proto.DeleteStreamOp{Stream: name}}
+	}
+	join := func(consumer string, streams ...string) *proto.RaftLog {
+		return &proto.RaftLog{Op: proto.Op_JOIN_CONSUMER_GROUP, JoinConsumerGroupOp: &proto.JoinConsumerGroupOp{
+			GroupId: "group", ConsumerId: consumer, Streams: streams}}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		entries []*proto.RaftLog // Applied from index 10
+		epoch   uint64
+		members map[string][]string
+	}{
+		{"deleted", []*proto.RaftLog{deleteStream("foo")},
+			10, map[string][]string{"c1": {"bar"}}},
+		{"deleted before a join", []*proto.RaftLog{deleteStream("foo"), join("c2", "bar")},
+			11, map[string][]string{"c1": {"bar"}, "c2": {"bar"}}},
+		{"joined after deletion naming it", []*proto.RaftLog{deleteStream("foo"), join("c2", "foo", "bar")},
+			11, map[string][]string{"c1": {"bar"}, "c2": {"foo", "bar"}}},
+		{"deleted and recreated, not rejoined", []*proto.RaftLog{deleteStream("foo"), createStream("foo")},
+			10, map[string][]string{"c1": {"bar"}}},
+		{"deleted and recreated", []*proto.RaftLog{deleteStream("foo"), createStream("foo"), join("c2", "foo")},
+			12, map[string][]string{"c1": {"bar"}, "c2": {"foo"}}},
+	} {
+		for _, replayed := range []bool{false, true} {
+			mode := "live"
+			if replayed {
+				mode = "replayed"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				s, _ := newCommitSafetyServer(t)
+				apply := func(op *proto.RaftLog, index uint64) {
+					_, err := s.apply(op, index, replayed)
+					require.NoError(t, err)
+				}
+				apply(createStream("bar"), 6)
+				apply(&proto.RaftLog{Op: proto.Op_CREATE_CONSUMER_GROUP,
+					CreateConsumerGroupOp: &proto.CreateConsumerGroupOp{
+						ConsumerGroup: &proto.ConsumerGroup{Id: "group", Coordinator: "a"}}}, 7)
+				apply(join("c1", "foo", "bar"), 8)
+
+				for i, op := range tc.entries {
+					apply(op, uint64(10+i))
+				}
+				group := s.metadata.GetConsumerGroup("group")
+				check := func() {
+					_, epoch := group.GetCoordinator()
+					require.Equal(t, tc.epoch, epoch)
+					members := group.GetMembers()
+					require.Len(t, members, len(tc.members))
+					for consumer, streams := range tc.members {
+						require.ElementsMatch(t, streams, members[consumer])
+					}
+				}
+				check()
+
+				if replayed {
+					_, _, err := s.finishedRecovery(false)
+					require.NoError(t, err)
+				}
+				// Finishing recovery only deletes data.
+				check()
+			})
+		}
+	}
+}

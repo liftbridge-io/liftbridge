@@ -90,7 +90,7 @@ func (s *Server) Apply(l *raft.Log) interface{} {
 	if r.active && r.recorded && !r.isRecorded(l.Index, l.Term) {
 		// Not an entry the server started with (they're done, or were
 		// overwritten): it's new, so replay is over.
-		if err := s.finishRecovery(r.applied); err != nil {
+		if err := s.finishRecovery(); err != nil {
 			s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
 		}
 	}
@@ -103,7 +103,7 @@ func (s *Server) Apply(l *raft.Log) interface{} {
 		// This is the last entry to replay: once applied, start recovered
 		// streams and consumer groups and delete tombstoned streams.
 		defer func() {
-			if err := s.finishRecovery(l.Index); err != nil {
+			if err := s.finishRecovery(); err != nil {
 				s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
 			}
 		}()
@@ -327,11 +327,11 @@ func (s *Server) stoppedRecoveryLogging() {
 // the metadata if reconcile is set (see reconcileStreamData), and starts
 // recovered partitions and consumer groups. A failure doesn't stop the rest;
 // the first error is returned (calling it again retries what's left).
-func (s *Server) finishedRecovery(epoch uint64, reconcile bool) (int, int, error) {
+func (s *Server) finishedRecovery(reconcile bool) (int, int, error) {
 	var firstErr error
 	for _, stream := range s.metadata.GetStreams() {
 		if stream.IsTombstoned() {
-			if err := s.metadata.RemoveTombstonedStream(stream, epoch); err != nil && firstErr == nil {
+			if err := s.metadata.RemoveTombstonedStream(stream); err != nil && firstErr == nil {
 				firstErr = errors.Wrap(err, "failed to delete tombstoned stream")
 			}
 		}

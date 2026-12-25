@@ -167,6 +167,12 @@ This replaces the previous semantic versioning (v1.x.x) to better reflect the pr
   second; up to about 13s if the metadata leader is unresponsive).
 
 ### Bug Fixes
+- **Consumer groups could differ between servers after a stream was deleted
+  (#503).** A server replaying its Raft log applied the deletion to its groups
+  only once replay finished, with another group epoch than the other servers,
+  and any server could apply later group changes before the deletion. Groups
+  now drop a deleted stream as part of the deletion entry on every server; a
+  replaying server still waits to delete the stream's data.
 - **A server that lost its data directory lost committed messages when it
   rejoined (#563).** A server that came back with an empty data directory and
   the same server ID kept its ISR memberships and leaderships. It could lead
