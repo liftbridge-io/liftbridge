@@ -939,7 +939,8 @@ func (m *metadataAPI) removeConsumerGroupMember(groupID, consumerID string) erro
 // if the stream does not exist.
 func (m *metadataAPI) countStreamPartitions(streamName string) int32 {
 	stream := m.GetStream(streamName)
-	if stream == nil {
+	// A tombstoned stream is deleted, only its data is still there.
+	if stream == nil || stream.IsTombstoned() {
 		return 0
 	}
 	return int32(len(stream.GetPartitions()))
@@ -1026,7 +1027,7 @@ func (m *metadataAPI) GetConsumerGroupAssignments(groupID, consumerID string, ep
 // same ID for the stream already exist. If the stream is recovered, this will
 // not start the partitions until recovery completes. Partitions will also not
 // be started if they are currently paused.
-func (m *metadataAPI) AddStream(protoStream *proto.Stream, recovered bool, epoch uint64) (*stream, error) {
+func (m *metadataAPI) AddStream(protoStream *proto.Stream, recovered bool, _ uint64) (*stream, error) {
 	if len(protoStream.Partitions) == 0 {
 		return nil, errors.New("stream has no partitions")
 	}
@@ -1053,7 +1054,7 @@ func (m *metadataAPI) AddStream(protoStream *proto.Stream, recovered bool, epoch
 		if err := existing.Close(); err != nil {
 			return nil, err
 		}
-		m.removeStream(existing, epoch)
+		m.removeStream(existing)
 	}
 
 	// A new stream's data directory may hold data of another incarnation of
@@ -1079,7 +1080,7 @@ func (m *metadataAPI) AddStream(protoStream *proto.Stream, recovered bool, epoch
 
 	for _, partition := range protoStream.Partitions {
 		if err := m.addPartition(stream, partition, recovered, config); err != nil {
-			m.removeStream(stream, epoch)
+			m.removeStream(stream)
 			return nil, err
 		}
 	}
@@ -1639,8 +1640,25 @@ func (m *metadataAPI) resetFailovers() {
 // deletes the associated on-disk data for it. However, if this operation is
 // being applied during Raft recovery, this will only mark the stream with a
 // tombstone. Tombstoned streams will be deleted after the recovery process
-// completes.
+// completes. Either way, consumer groups drop the stream now, with the epoch of
+// the deletion entry, so that they are the same on every server.
 func (m *metadataAPI) RemoveStream(stream *stream, recovered bool, epoch uint64) error {
+	if err := m.removeOrTombstoneStream(stream, recovered); err != nil {
+		return err
+	}
+
+	// Not under m.mu: rebalancing reads stream partition counts. Not in the
+	// background: later entries must see the groups updated.
+	for _, group := range m.GetConsumerGroups() {
+		if err := group.StreamDeleted(stream.GetName(), epoch); err != nil {
+			m.logger.Errorf("Failed to remove stream %s from consumer group %s: %v",
+				stream.GetName(), group.GetID(), err)
+		}
+	}
+	return nil
+}
+
+func (m *metadataAPI) removeOrTombstoneStream(stream *stream, recovered bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1652,7 +1670,7 @@ func (m *metadataAPI) RemoveStream(stream *stream, recovered bool, epoch uint64)
 	if recovered {
 		stream.Tombstone()
 	} else {
-		if err := m.deleteStream(stream, epoch); err != nil {
+		if err := m.deleteStream(stream); err != nil {
 			return err
 		}
 	}
@@ -1676,13 +1694,13 @@ func (m *metadataAPI) RemoveStream(stream *stream, recovered bool, epoch uint64)
 
 // RemoveTombstonedStream closes the tombstoned stream, removes it from the
 // metadata store, and deletes the associated on-disk data for it.
-func (m *metadataAPI) RemoveTombstonedStream(stream *stream, epoch uint64) error {
+func (m *metadataAPI) RemoveTombstonedStream(stream *stream) error {
 	if !stream.IsTombstoned() {
 		return fmt.Errorf("cannot delete stream %s because it is not tombstoned", stream)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.deleteStream(stream, epoch)
+	return m.deleteStream(stream)
 }
 
 // LostLeadership should be called when the server loses metadata leadership.
@@ -1696,7 +1714,7 @@ func (m *metadataAPI) LostLeadership() {
 }
 
 // deleteStream deletes the stream and the associated on-disk data for it.
-func (m *metadataAPI) deleteStream(stream *stream, epoch uint64) error {
+func (m *metadataAPI) deleteStream(stream *stream) error {
 	err := stream.Delete()
 	if err != nil {
 		return errors.Wrap(err, "failed to delete stream")
@@ -1709,14 +1727,13 @@ func (m *metadataAPI) deleteStream(stream *stream, epoch uint64) error {
 		return errors.Wrap(err, "failed to delete stream data directory")
 	}
 
-	m.removeStream(stream, epoch)
+	m.removeStream(stream)
 	return nil
 }
 
-// removeStream removes the stream from the stream store, cancels any
-// in-flight failovers for its partitions, and triggers a rebalance of consumer
-// group assignments.
-func (m *metadataAPI) removeStream(stream *stream, epoch uint64) {
+// removeStream removes the stream from the stream store and cancels any
+// in-flight failovers for its partitions.
+func (m *metadataAPI) removeStream(stream *stream) {
 	delete(m.streams, stream.GetName())
 	for key, failover := range m.partitionFailovers {
 		if key.stream == stream.GetName() {
@@ -1724,13 +1741,6 @@ func (m *metadataAPI) removeStream(stream *stream, epoch uint64) {
 			delete(m.partitionFailovers, key)
 		}
 	}
-	m.startGoroutine(func() {
-		m.consumerGroupsMu.RLock()
-		for _, group := range m.consumerGroups {
-			group.StreamDeleted(stream.GetName(), epoch)
-		}
-		m.consumerGroupsMu.RUnlock()
-	})
 }
 
 func (m *metadataAPI) getStreams() []*stream {

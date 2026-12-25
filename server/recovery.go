@@ -336,7 +336,7 @@ func (s *Server) checkRecovery(node *raftNode) bool {
 	if r.active && !r.caughtUp(node.AppliedIndex(), node.store) {
 		return false
 	}
-	if err := s.finishRecovery(r.applied); err != nil && time.Since(r.lastError) > 10*time.Second {
+	if err := s.finishRecovery(); err != nil && time.Since(r.lastError) > 10*time.Second {
 		s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
 		r.lastError = time.Now()
 	}
@@ -347,7 +347,7 @@ func (s *Server) checkRecovery(node *raftNode) bool {
 // on disk match the metadata (if it covers everything applied before), and
 // starts the recovered streams and consumer groups. A failure is retried by
 // the recovery watchdog. Must hold fsmMu.
-func (s *Server) finishRecovery(epoch uint64) error {
+func (s *Server) finishRecovery() error {
 	r := &s.recovery
 	if r.stopped || (!r.active && !r.retryStart) {
 		return nil
@@ -386,7 +386,7 @@ func (s *Server) finishRecovery(epoch uint64) error {
 	if r.logging {
 		s.stoppedRecoveryLogging()
 	}
-	streams, groups, err := s.finishedRecovery(epoch, r.reconcile)
+	streams, groups, err := s.finishedRecovery(r.reconcile)
 	r.retryStart = err != nil
 	if err != nil {
 		s.watchRecovery()
@@ -476,7 +476,7 @@ func (s *Server) installSnapshot(snap *proto.MetadataSnapshot) error {
 	// The metadata is the snapshot's whatever happens next: a failure to
 	// start partitions is retried (see finishRecovery), not reported to Raft
 	// (which would treat the snapshot as not applied).
-	if err := s.finishRecovery(r.applied); err != nil {
+	if err := s.finishRecovery(); err != nil {
 		s.logger.Errorf("Failed to start partitions of installed snapshot, retrying: %v", err)
 	}
 	return nil
@@ -553,7 +553,7 @@ func (s *Server) setJoinIndex(index uint64) {
 	r.active = true
 	s.watchRecovery()
 	if s.fsmAppliedThrough(index) {
-		if err := s.finishRecovery(r.applied); err != nil {
+		if err := s.finishRecovery(); err != nil {
 			s.logger.Errorf("Failed to finish metadata recovery, retrying: %v", err)
 		}
 	}
