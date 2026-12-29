@@ -225,10 +225,12 @@ func (r *roundRobinPartitioner) Partition(stream string, key, value []byte, meta
 	}
 	r.Unlock()
 	counter.Lock()
-	count := counter.count
-	counter.count++
+	// Keep the counter below the partition count so it never overflows
+	// int32, which would make it negative and give a negative partition.
+	partition := counter.count % partitions
+	counter.count = partition + 1
 	counter.Unlock()
-	return count % partitions
+	return partition
 }
 
 // MessageOptions are used to configure optional settings for a Message.
